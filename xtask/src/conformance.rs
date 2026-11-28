@@ -3715,4 +3715,155 @@ interface OamGlobal { version: string; }
             }
         }
     }
+
+    /// `conformance/host-answers.json` is where a case whose output depends on
+    /// the OS reads the orders it may accept, so the differential cannot fail a
+    /// leg on a host the case's author never measured. This test is what makes
+    /// the file load-bearing rather than decorative:
+    ///
+    /// * every release host (the hosts that run the differential in a release,
+    ///   named in the file's own `releaseHosts`) must have a row -- the bug this
+    ///   guards is a case measured on ONE host shipping expectations that only
+    ///   hold there, which killed the mac leg of the v0.22.0 release;
+    /// * every row must cover every cell of the case's matrix, so a partial
+    ///   regeneration cannot silently shrink what is pinned;
+    /// * each cell's `accepted` set must be exactly the union of what node and
+    ///   oam were measured to produce (the case asserts membership in that
+    ///   union), `divergent` must be exactly "oam produced an order node never
+    ///   did on this host", and every answer must be one of the two orders the
+    ///   scenario can print -- so a hand edit cannot quietly widen or narrow an
+    ///   expectation.
+    ///
+    /// It does NOT check the answers themselves: they are measurements, and a
+    /// measurement that drifts is caught by re-running the probe, not by this
+    /// arithmetic.
+    #[test]
+    fn host_answer_tables_cover_every_release_host() {
+        const ORDERS: [&str; 2] = [
+            "uncaughtException t1|immediate|t2",
+            "uncaughtException t1|t2|immediate",
+        ];
+        let repo = repo_root().unwrap();
+        let path = repo.join("conformance/host-answers.json");
+        let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+            panic!(
+                "{} is a committed artifact and this gate cannot run without it: {e}",
+                path.display()
+            )
+        });
+        let table: Value = serde_json::from_str(&raw).expect("host-answers.json is valid JSON");
+
+        let release_hosts: Vec<&str> = table["releaseHosts"]
+            .as_array()
+            .expect("releaseHosts is a list")
+            .iter()
+            .map(|h| h.as_str().expect("a host string"))
+            .collect();
+        assert!(
+            !release_hosts.is_empty(),
+            "releaseHosts names no host, so nothing is required to be measured"
+        );
+
+        let cases = table["cases"].as_object().expect("cases is an object");
+        assert!(!cases.is_empty(), "the table pins no case");
+        for (case_id, entry) in cases {
+            // The pinned case must exist, or the table pins nothing.
+            let cases_dir = repo.join("conformance/cases");
+            let found = std::fs::read_dir(&cases_dir)
+                .expect("cases dir")
+                .flatten()
+                .any(|e| {
+                    e.file_name()
+                        .to_string_lossy()
+                        .starts_with(&format!("{case_id}-"))
+                });
+            assert!(
+                found,
+                "host-answers.json pins case {case_id} but no {case_id}-*.mjs exists"
+            );
+
+            let matrix = entry["matrix"].as_object().expect("matrix is an object");
+            assert!(!matrix.is_empty(), "case {case_id} has an empty matrix");
+            let hosts = entry["hosts"].as_object().expect("hosts is an object");
+
+            for host in &release_hosts {
+                let row = hosts.get(*host).unwrap_or_else(|| {
+                    panic!(
+                        "case {case_id} has no row for release host {host} -- measure it with \
+                         scripts/conformance-host-probe.mjs, or the case asserts something \
+                         measured on another OS, which is how the mac leg of the v0.22.0 \
+                         release died"
+                    )
+                });
+                let cells = row["cells"].as_object().expect("cells is an object");
+                for cell in matrix.keys() {
+                    assert!(
+                        cells.contains_key(cell),
+                        "case {case_id} host {host} is missing matrix cell {cell}"
+                    );
+                }
+                for (cell, data) in cells {
+                    let accepted: Vec<&str> = data["accepted"]
+                        .as_array()
+                        .unwrap_or_else(|| panic!("{case_id}/{host}/{cell}.accepted is a list"))
+                        .iter()
+                        .map(|a| a.as_str().expect("an answer string"))
+                        .collect();
+                    assert!(
+                        !accepted.is_empty(),
+                        "{case_id}/{host}/{cell} accepts nothing, so the case cannot run it"
+                    );
+                    for answer in &accepted {
+                        assert!(
+                            ORDERS.contains(answer),
+                            "{case_id}/{host}/{cell} accepts {answer:?}, which is not one of the \
+                             two orders the scenario can print"
+                        );
+                    }
+
+                    let keys = |which: &str| -> Vec<String> {
+                        data[which]
+                            .as_object()
+                            .unwrap_or_else(|| {
+                                panic!("{case_id}/{host}/{cell}.{which} is an object")
+                            })
+                            .keys()
+                            .cloned()
+                            .collect()
+                    };
+                    let node_keys = keys("node");
+                    let oam_keys = keys("oam");
+                    let mut union: Vec<String> =
+                        node_keys.iter().chain(oam_keys.iter()).cloned().collect();
+                    union.sort();
+                    union.dedup();
+                    let mut sorted_accepted: Vec<String> =
+                        accepted.iter().map(|s| s.to_string()).collect();
+                    sorted_accepted.sort();
+                    assert_eq!(
+                        sorted_accepted, union,
+                        "{case_id}/{host}/{cell}.accepted must be exactly the union of what node \
+                         and oam produced -- any other set asserts an order nothing printed, or \
+                         drops one something did"
+                    );
+
+                    // `divergent` means oam answered an order node never did on
+                    // THIS host: real, recorded, and not a leg failure (the
+                    // union is what the case accepts). A mismatch here means the
+                    // flag and the measurements disagree.
+                    let oam_differs = oam_keys.iter().any(|a| !node_keys.contains(a));
+                    let flagged = data["divergent"]
+                        .as_bool()
+                        .unwrap_or_else(|| panic!("{case_id}/{host}/{cell}.divergent is a bool"));
+                    assert_eq!(
+                        flagged,
+                        oam_differs,
+                        "{case_id}/{host}/{cell}.divergent is {flagged} but the measurements say \
+                         oam {} answer an order node never did",
+                        if oam_differs { "does" } else { "does not" }
+                    );
+                }
+            }
+        }
+    }
 }

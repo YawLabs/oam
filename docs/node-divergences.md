@@ -5218,13 +5218,13 @@ Measured on Windows against v26.13.1 (`test-process-timeout-options.js` passes;
 `test-process-timeout.js` and `test-process-timeout-blocked.js` fail on the report and
 escalation lines above).
 
-### 69. One cell of the deferred-tick-batch boundary: a timer armed in a check-phase callback
+### 69. The deferred-tick-batch boundary: which cells oam misses, per host
 
 A `process.nextTick` batch whose first tick throws, with an `uncaughtException` listener to
 catch it, leaves the rest of the batch queued; Node runs it at its next tick point, which is
 the close of the `InternalCallbackScope` around the callback that interrupted it. When an
 immediate was already queued, whether that immediate or the rest of the batch runs first is
-decided there, and oam's loop agrees with Node on every variant measured except one (#495).
+decided there.
 
 The repro: a timer armed inside a `setImmediate` callback that then busy-waits, so the timer
 is due when a later iteration's timers phase runs.
@@ -5254,32 +5254,45 @@ immediate runs first, it drains instead from `processImmediate`'s `runNextTicks`
 close, so it reaches the check phase with the batch still queued and runs the immediate
 first.
 
-The boundary was mapped with a 20-cell probe (arming callback: the main script, a timer, an
-immediate, an I/O completion, a tick; the arming callback busy-waits or not; the timer body
-busy-waits or not), 30 runs per cell on each runtime. Two things fall out of the full run:
+**The boundary is not the same on every host, and node flips on cells where nothing
+busy-waits.** A 20-cell probe (arming callback: the main script, a timer, an immediate, an
+I/O completion, a tick; the arming callback busy-waits or not; the timer body busy-waits or
+not) run 200x per cell per runtime on each of the three release hosts
+(v26.13.1 throughout) gives:
 
-- **Node itself flips on 3 cells** -- the ones where nothing busy-waits (a timer armed from
-  the main script, an I/O completion or a tick: immediate first in 27-28 of 30 runs, `t2`
-  first in the other 2-3). Those cells have no fixed answer to match, and single-run probes
-  of them (including the "60/60" readings recorded on #495) are sampling, not a rule.
-- **Every cell where something busy-waits is deterministic on both runtimes**, and oam
-  matches node on 16 of those 17 cells. So the divergence is exactly one cell: the timer
-  armed inside a `setImmediate` callback that busy-waits, 30/30 on both runtimes, opposite
-  orders.
+| cell | windows-aarch64 | darwin-arm64 | linux-x64 |
+|---|---|---|---|
+| `immediate-arm-busy` | node `t2` first; **oam `immediate` first** | node `t2` first; **oam `immediate` first** | node `t2` first; **oam `immediate` first** |
+| `io-arm-busy` | node `t2` first; oam `t2` first | node `immediate` first; **oam `t2` first** | node `immediate` first; **oam `t2` first** |
+| `timer-arm-busy` | both `immediate` first | node `immediate` first (196/200, `t2` 4/200); oam `immediate` first (199/200) | both `immediate` first |
+| `entry` / `io` / `tick` (nothing busy-waits) | node flips (167/33, 192/8, 172/28 immediate-first); oam `immediate` first | node `immediate` first | node `immediate` first |
+| `timer-both-busy` / `immediate-body-busy` | node mostly `t2` first (199/1, 196/4); oam `t2` first | both `t2` first | both `t2` first |
+
+So the divergence is **`immediate-arm-busy` on every host** (a timer armed inside a
+`setImmediate` callback that busy-waits) **plus `io-arm-busy` on macOS and Linux** (a timer
+armed from an I/O completion that busy-waits): on Windows both runtimes answer `io-arm-busy`
+`t2` first, while on macOS and Linux *node itself* answers it `immediate` first and oam does
+not. The earlier reading of "exactly one divergent cell" was a Windows-only measurement.
+`timer-arm-busy` is additionally not deterministic on macOS (node and oam each flip a few
+runs in 200, independently).
 
 Not fixed, and no rule was found to fix it with: the pump's decision inputs at that point
 (`last_ran`, what `peek_due` returns, whether the deadline had already passed, and the kind
 of callback that armed the timer) are identical for cells node answers differently, so no
 predicate over them separates the two. `check_phase_first` in
 `crates/oam_engine/src/modules.rs` has been rewritten twice for this boundary (#493, #494)
-and each rewrite traded one wrong variant for another. Matching this cell needs the
+and each rewrite traded one wrong variant for another. Matching the cells needs the
 `InternalCallbackScope` modelled as a construct -- a scope opened per callback that drains
 the batch on close when a tick was already scheduled when it opened -- not a further
 condition on the existing check.
 
-`conformance/cases/690-deferred-tick-batch-vs-immediate.mjs` pins the 19 cells that do
-match (the divergent cell is absent: the differential has no known-divergence allowance, so
-asserting it would fail every gate leg).
+`conformance/cases/690-deferred-tick-batch-vs-immediate.mjs` asserts every cell the host it
+runs on accepts, read from `conformance/host-answers.json` (the per-host measured answer
+sets, generated by `scripts/conformance-host-probe.mjs`). A cell the two runtimes answer
+differently on a host has no parity to assert, so it is accepted as a set there and marked
+`divergent` in the table rather than failing the leg -- which is what a hardcoded
+expectation did: measured on windows-aarch64, it made node fail its own case on macOS and
+killed the mac leg of the v0.22.0 release.
 
 ### 60. `process.abort()`: exit code 134, not an abort
 
