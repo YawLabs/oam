@@ -9,12 +9,12 @@ These are from one machine and are not a leaderboard -- run them on yours:
 
 ```sh
 cargo run -p xtask -- bench --release            # oam only
-cargo run -p xtask -- bench --release --compare  # also node and bun, on PATH
+cargo run -p xtask -- bench --release --compare  # also node, bun and deno, whichever are on PATH
 ```
 
-`--release` is load-bearing, and a prior `cargo build --release` does not imply it: without the flag the harness builds and measures the DEBUG oam binary against release `node.exe` and `bun.exe`, which is not a comparison. Every run stamps its profile on the `Commit ... | <profile> | host ...` line below -- if that reads `debug`, discard the numbers and re-run with `--release`.
+`--release` is load-bearing, and a prior `cargo build --release` does not imply it: without the flag the harness builds and measures the DEBUG oam binary against the installed release builds of the other runtimes, which is not a comparison. Every run stamps its profile on the `Commit ... | <profile> | host ...` line below -- if that reads `debug`, discard the numbers and re-run with `--release`.
 
-The oam binary is copied out of `target/` and exec'd once before timing starts. A build directory is not a stable place to measure from: a concurrent `cargo build` replaces the binary mid-run, and fresh bytes are cold where the installed `node.exe` and `bun.exe` they are compared against are warm -- an asymmetry that lands entirely on the one binary under test. Staging gives the run a private copy nothing else is writing to. It is a file copy, needs no privileges, and changes no result when nothing is rebuilding concurrently. If you hand-roll a `target/release/oam` invocation while a build is running, that is why yours will disagree.
+The oam binary is copied out of `target/` and exec'd once before timing starts. A build directory is not a stable place to measure from: a concurrent `cargo build` replaces the binary mid-run, and fresh bytes are cold where the installed runtimes it is compared against are warm -- an asymmetry that lands entirely on the one binary under test. Staging gives the run a private copy nothing else is writing to. It is a file copy, needs no privileges, and changes no result when nothing is rebuilding concurrently. If you hand-roll a `target/release/oam` invocation while a build is running, that is why yours will disagree.
 
 The script-timed cases (`url-parse`, `http-throughput`, `http-keepalive-latency`, `fs-read`, `json-parse` and `crypto-hash`) time themselves inside the runtime under test and print the figure, so process start is not in it. `cold-start`, `mcp-cold-start`, `mcp-first-call-latency` and `ts-cold-start` are timed by the harness from outside, from process spawn or from the request it sends, and `mcp-idle-rss` is a memory reading the harness takes from outside. A runtime that is not on PATH is skipped, never estimated. The profile and host are recorded in the line below, because a debug build against release Node is not a comparison; set `BENCH_HARDWARE_CLASS` (free text naming a class of machine, never a host) to have the hardware recorded beside them.
 
@@ -24,12 +24,12 @@ Where another runtime wins, the table says so -- see [docs/why-oam.md](docs/why-
 
 `--case <name>` (repeatable) measures only those cases and merges them into the committed files instead of rewriting them: the `Commit` line below keeps describing the last full run, every re-measured row is stamped with its own commit and listed under the table, and the TypeScript section carries its own stamp. It is how one case gets re-measured after a change without re-stamping numbers that did not move.
 
-Commit `acec008` | release | host windows-aarch64
+Commit `077332c9` | release | host windows-aarch64
 
 ## Runtimes
 
-- **oam** oam 0.9.0
-- **node** v22.22.2
+- **oam** oam 0.22.0
+- **node** v26.13.1
 - **bun** 1.3.14
 
 ## Results
@@ -38,47 +38,46 @@ Milliseconds, except where a row's label names another unit. Lower is better.
 
 | Case | oam | node | bun | vs node |
 |---|--:|--:|--:|--:|
-| cold-start | 59.58 | 113.42 | 307.97 | 0.53x |
-| url-parse | 6.53 | 9.30 | 5.43 | 0.70x |
-| http-throughput | 47.78 | 107.75 | 33.98 | 0.44x |
-| http-keepalive-latency | 0.25 | 0.25 | 0.07 | 1.01x |
-| fs-read | 30.05 | 28.91 | 38.73 | 1.04x |
-| json-parse | 74.50 | 115.99 | 91.15 | 0.64x |
-| crypto-hash | 223.89 | 292.29 | 38.99 | 0.77x |
-| mcp-cold-start | 35.00 | 250.87 | 483.19 | 0.14x |
-| mcp-idle-rss (MB) | 25.23 | 61.34 | 98.43 | 0.41x |
-| mcp-first-call-latency | 0.34 | 2.40 | 5.04 | 0.14x |
+| cold-start | 30.03 | 66.83 | 45.39 | 0.45x |
+| url-parse | 6.30 | 4.14 | 4.02 | 1.52x |
+| http-throughput | 1886.79 | 60.46 | 29.38 | 31.21x |
+| http-keepalive-latency | 9.58 | 0.07 | 0.06 | 129.34x |
+| fs-read | 30.58 | 29.19 | 24.88 | 1.05x |
+| json-parse | 57.81 | 45.27 | 70.87 | 1.28x |
+| crypto-hash | 157.22 | 165.07 | 27.50 | 0.95x |
+| mcp-cold-start | 51.83 | 192.78 | 148.71 | 0.27x |
+| mcp-idle-rss (MB) | 35.45 | 69.41 | 98.39 | 0.51x |
+| mcp-first-call-latency | 0.21 | 2.38 | 3.22 | 0.09x |
 
-Re-measured by a filtered run (`--case`), so from a different tree than the `Commit` line above: http-keepalive-latency/oam at `031e7e8` (oam 0.17.1), http-keepalive-latency/node at `031e7e8` (v22.22.2), http-keepalive-latency/bun at `031e7e8` (1.3.14).
+Re-measured by a filtered run (`--case`), so from a different tree than the `Commit` line above: http-throughput/oam at `077332c9+wip` (oam 0.22.0), http-keepalive-latency/oam at `077332c9+wip` (oam 0.22.0).
 
 ## TypeScript load path
 
-Commit `e9358cd` | release | host windows-aarch64 | oam 0.13.0 | v22.22.2
+Commit `077332c9` | release | host windows-aarch64 | oam 0.22.0
 
-`ts-cold-start`: wall-clock from process spawn to the first stdout line of `main.ts`, the entry of a generated graph of 20 `.ts` modules (interfaces, generics, enums, `import type`, a few inner functions each) that import each other in a chain plus a fan-out from the entry. oam runs it as `oam run --no-check main.ts` in three cache states, one row each; node runs it once, as installed, for reference. Median over 20 runs per row, the rows sampled round-robin, one run of each row per round. Milliseconds, lower is better. Each label was checked rather than assumed: a no-cache run that leaves a `.v8c` blob, a cold run that leaves none, or a row whose first line disagrees with another row's fails the case instead of publishing. The stamp above is this section's own -- `--case ts-cold-start` re-measures it alone, without touching the table above.
+`ts-cold-start`: wall-clock from process spawn to the first stdout line of `main.ts`, the entry of a generated graph of 20 `.ts` modules (interfaces, generics, enums, `import type`, a few inner functions each) that import each other in a chain plus a fan-out from the entry. oam runs it as `oam run main.ts --no-check` in three cache states, one row each; node runs it once, as installed, for reference. Median over 20 runs per row, the rows sampled round-robin, one run of each row per round. Milliseconds, lower is better. Each label was checked rather than assumed: a no-cache run that leaves a `.v8c` blob, a cold run that leaves none, a warm run that adds or rewrites one, or a row whose first line disagrees with another row's fails the row instead of publishing. The stamp above is this section's own -- `--case ts-cold-start --compare` re-measures it alone, without touching the table above (without `--compare` the run is refused rather than drop the node row).
 
 | Row | Median | Min | Max | p95 |
 |---|--:|--:|--:|--:|
-| oam no-cache | 32.59 | 29.92 | 56.91 | 55.40 |
-| oam cold | 32.80 | 30.30 | 55.96 | 55.76 |
-| oam warm | 24.38 | 23.10 | 72.06 | 48.64 |
-| node | 187.09 | 174.62 | 227.78 | 227.36 |
+| oam no-cache | 41.79 | 37.53 | 74.87 | 67.88 |
+| oam cold | 40.67 | 37.94 | 49.62 | 42.67 |
+| oam warm | 32.27 | 30.95 | 267.80 | 46.06 |
 
 - **oam no-cache** -- `OAM_CODE_CACHE=0`, fresh `OAM_CACHE_DIR` every run: the `.ts` -> JS transpile (oxc) plus a full V8 compile; no bytecode is produced, written or read. The floor without the cache.
 - **oam cold** -- caches on, fresh `OAM_CACHE_DIR` every run: a project's first run, which also serializes and writes the bytecode. Its gap above no-cache is the price of producing the cache.
-- **oam warm** -- caches on, one `OAM_CACHE_DIR` primed by an untimed run and reused: every run after the first. Its gap below no-cache is what consuming the cache saves. Both caches are warm on this row: the V8 bytecode cache and, since the transpile cache shipped, the oxc output for project files too (`OAM_TRANSPILE_CACHE`, on by default, content-addressed by source text plus transpile settings). The measurement above predates the transpile cache and so still describes a row that re-ran oxc every time; re-measure with `--case ts-cold-start` before quoting this row.
-- **node** -- `node --experimental-transform-types main.ts` as installed, `NODE_COMPILE_CACHE` unset. Strip-only mode (`--experimental-strip-types`) rejects the fixture's enums with `ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX`, so the reference is transform mode.
+- **oam warm** -- caches on, one `OAM_CACHE_DIR` primed by an untimed run and reused: every run after the first. Its gap below no-cache is what consuming the cache saves. Both caches are warm on this row: the V8 bytecode cache and, since the transpile cache shipped, the oxc output for project files too (`OAM_TRANSPILE_CACHE`, on by default, content-addressed by source text plus transpile settings).
+- **node** -- no row: node was not on PATH, `--compare` was not passed, or neither `--experimental-strip-types` nor `--experimental-transform-types` ran the fixture; the run's console output says which.
 
 ## Cases
 
-- **cold-start** -- wall-clock time from process spawn to exit (`console.log('ok')`). Measured by the harness, not JS.
+- **cold-start** -- wall-clock time from process spawn to exit (`console.log('ok')`), taken the instant the process's output pipes close. Measured by the harness, not JS.
 - **url-parse** -- 10,000 `new URL()` constructions across 5 representative URLs.
 - **http-throughput** -- node:http server + fetch client, 200 sequential requests on loopback.
 - **http-keepalive-latency** -- milliseconds PER REQUEST of a small fetch on one warm pooled connection: node:http server on loopback, 50 warm-up fetches, then 10 batches of 200 sequential fetches of a 2-byte body; the median batch per run. The transport's per-request work, without connection setup (#183).
 - **fs-read** -- `fs.readFileSync` of a 4KB file, 1,000 iterations.
 - **json-parse** -- `JSON.parse(JSON.stringify(obj))` round-trip on a 100-user payload, 1,000 iterations.
 - **crypto-hash** -- `crypto.createHash('sha256').update(64KB).digest()`, 1,000 iterations.
-- **mcp-cold-start** -- wall-clock from process spawn to the first MCP `initialize` response via stdio. oam uses the built-in `oam:mcp` virtual module; other runtimes use `@modelcontextprotocol/sdk` (same noop tool, same transport).
+- **mcp-cold-start** -- wall-clock from process spawn to the first MCP `initialize` response via stdio. oam uses the built-in `oam:mcp` virtual module; other runtimes use `@modelcontextprotocol/sdk` (same noop tool, same transport, version 1.29.0).
 - **mcp-idle-rss** -- resident set size (MB) after `initialize` completes and the server is idle, waiting for the next request. Measures runtime memory overhead of a hosted MCP server.
 - **mcp-first-call-latency** -- wall-clock from sending `tools/call` to receiving the response, on an already-initialized server. Measures warm-path dispatch latency (no cold-start cost).
 - **ts-cold-start** -- wall-clock from process spawn to the first stdout line of a generated 20-module TypeScript graph, one row per bytecode-cache state for oam with node as the reference. Published in the TypeScript load path section above, which carries its own stamp.
