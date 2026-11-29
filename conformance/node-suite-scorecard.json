@@ -1,7 +1,7 @@
 {
   "schema": "oam-node-suite/1",
-  "commit": "548f987a+wip",
-  "oamVersion": "oam 0.21.2",
+  "commit": "3c465e67",
+  "oamVersion": "oam 0.22.0",
   "nodeVersion": "v26.13.1",
   "host": "windows-aarch64",
   "corpus": "test/parallel: assert, buffer, events, path, process, querystring, stream, string_decoder, timers, url, util",
