@@ -4247,6 +4247,7 @@ cat > "$MX_REPORT" <<'JSON'
     { "name": "memory", "state": "verified" },
     { "name": "fetch", "state": "upstream", "why": "node refused the call too" },
     { "name": "redis", "state": "skip", "why": "no redis-server" },
+    { "name": "puppeteer", "state": "demoted", "why": "Failed to launch!\n\n\nTROUBLESHOOTING: x\n; both" },
     { "name": "ctxlint", "state": "boot", "why": "boot-only by design" }
   ]
 }
@@ -4257,6 +4258,10 @@ elif ! grep -qx 'warn NOT EXERCISED on this build: fetch (UPSTREAM: node refused
   fail "the upstream fetch row was not named on its own line:$(printf '\n%s' "$MX_OUT")"
 elif ! grep -qx 'warn NOT EXERCISED on this build: redis (SKIP: no redis-server)' <<<"$MX_OUT"; then
   fail "the skipped redis row was not named on its own line:$(printf '\n%s' "$MX_OUT")"
+elif ! grep -qx 'warn NOT EXERCISED on this build: puppeteer (DEMOTED: Failed to launch! TROUBLESHOOTING: x ; both)' <<<"$MX_OUT"; then
+  fail "a multi-line reason was not folded onto its row's one line:$(printf '\n%s' "$MX_OUT")"
+elif [ "$(grep -c 'NOT EXERCISED' <<<"$MX_OUT")" != 3 ]; then
+  fail "expected exactly three NOT EXERCISED lines:$(printf '\n%s' "$MX_OUT")"
 elif grep -qE 'NOT EXERCISED.*(memory|ctxlint)' <<<"$MX_OUT"; then
   fail "a verified or boot-only row was named as not exercised:$(printf '\n%s' "$MX_OUT")"
 elif grep -q '^fail' <<<"$MX_OUT"; then

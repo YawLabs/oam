@@ -1636,7 +1636,10 @@ matrix_unanswered(){
     const report = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
     for (const s of report.sidecars ?? []) {
       if (["upstream", "demoted", "skip"].includes(s.state)) {
-        console.log(`${s.name} (${s.state.toUpperCase()}${s.why ? `: ${s.why}` : ""})`);
+        // One line per row, whatever the reason holds: a multi-line one (a
+        // browser launch error) was four warns, two of them empty (v0.22.0).
+        const why = s.why ? String(s.why).replace(/\s*[\r\n]\s*/g, " ").trim() : "";
+        console.log(`${s.name} (${s.state.toUpperCase()}${why ? `: ${why}` : ""})`);
       }
     }
   ' "$1" 2>/dev/null
