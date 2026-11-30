@@ -1,0 +1,49 @@
+# SHA-256 of every rusty_v8 prebuilt asset an oam build links, per locked v8
+# version. Read by scripts/lib/v8-mirror.sh:
+#
+#   v8_seed_verified          -- downloads each asset from RUSTY_V8_MIRROR
+#                                (.cargo/config.toml), refuses it unless it
+#                                hashes to the line here, and only then places it
+#                                where v8's build.rs looks before downloading
+#                                ($CARGO_HOME/.rusty_v8/<escaped URL>). The
+#                                build then copies the verified file and runs no
+#                                downloader of its own.
+#   assert_v8_linked_digests  -- after a build, hashes the static lib cargo
+#                                linked (target/<profile>/build/gn_out/obj) and
+#                                the src_binding_*.rs it compiled, against the
+#                                lines here.
+#
+# Why: v8's build.rs keys its download cache on the URL alone (build.rs:651,
+# :735-736 -- the ".sum" it writes holds the URL, not a hash), so before this
+# file nothing checked the bytes of a 200 MB static library and a generated
+# Rust source file that are both compiled into oam.
+#
+# Three lines per target triple: the .gz the mirror serves, the static lib it
+# decompresses to (what the receipt check hashes in target/), and the
+# src_binding. Only the release profile with no feature suffix: that is the one
+# asset pair oam's builds fetch (lib/v8-mirror.sh, v8_mirror_asset_names).
+#
+# Regenerate on every v8 bump, together with the re-mirror described in
+# .cargo/config.toml: scripts/v8-asset-digests.sh <X.Y.Z> (it hashes the
+# mirror's bytes and refuses unless GitHub's own asset digest on BOTH the
+# YawLabs mirror release and denoland's original release equals what it
+# measured). Only the locked version is pinned; the generator replaces every
+# data line and keeps this header.
+b557b1b0ac8895858b50af9153328fee4840ab621f01b97623c5482509120141  v150.0.0/rusty_v8_release_x86_64-pc-windows-msvc.lib.gz
+204fbb20d73b3800070cb0b3671848cf4848527c2b7e307d2034ed948f57a67e  v150.0.0/rusty_v8_release_x86_64-pc-windows-msvc.lib
+574c7abef53a0f065f615cb0c9e2f4041d22f21da3b7d94bca45ca3147750e58  v150.0.0/src_binding_release_x86_64-pc-windows-msvc.rs
+644cec9bf7b872757a2929d373931423973e4bc7fd1d5fec632176fba8d6e943  v150.0.0/rusty_v8_release_aarch64-pc-windows-msvc.lib.gz
+c76565c720596a8969c0ef97227ae133d23cc533a2a1c5f315ef47d042f84844  v150.0.0/rusty_v8_release_aarch64-pc-windows-msvc.lib
+574c7abef53a0f065f615cb0c9e2f4041d22f21da3b7d94bca45ca3147750e58  v150.0.0/src_binding_release_aarch64-pc-windows-msvc.rs
+2ea45775863073b1d8fa58069f33c5354f4dd00609226c5a3543d01601783428  v150.0.0/librusty_v8_release_aarch64-apple-darwin.a.gz
+b8c0200f2c0c81bfd91741dabdd6e410f2924953154ce57bb8ffd9d2b87e25e6  v150.0.0/librusty_v8_release_aarch64-apple-darwin.a
+ca5adf0cf89c9a70ad460ae73648b2fe89b74aa113b3cb7f757b6a02b758394f  v150.0.0/src_binding_release_aarch64-apple-darwin.rs
+67cf065003b2f12f8333bbeaec0b053bc2f7a445bf5a8eec71de774d0d56af24  v150.0.0/librusty_v8_release_x86_64-apple-darwin.a.gz
+0d0f9d66909e8763b7baa17d16296884439b9628cef63a8972ec22abcd96ab1c  v150.0.0/librusty_v8_release_x86_64-apple-darwin.a
+ca5adf0cf89c9a70ad460ae73648b2fe89b74aa113b3cb7f757b6a02b758394f  v150.0.0/src_binding_release_x86_64-apple-darwin.rs
+4b94cf5b59edeeaefaa523bf35f4e7daa2a57795299a0e1c12fc959df1fe4b0d  v150.0.0/librusty_v8_release_x86_64-unknown-linux-gnu.a.gz
+d2d37defd68d7c3cd542ce69131f1732f59d5d06978fd8a694ad9fa52836d850  v150.0.0/librusty_v8_release_x86_64-unknown-linux-gnu.a
+7727826ae479bdb645e807239fb12d1f8e2e23de7a6cf16f5ee592690d1d8506  v150.0.0/src_binding_release_x86_64-unknown-linux-gnu.rs
+7301ffb0890f236b30abbcba94b009f33fb39522be6a45d766038c30401094eb  v150.0.0/librusty_v8_release_aarch64-unknown-linux-gnu.a.gz
+2b205e12c223d0acd13ee659671ca076fe7cb3b8899e0aae1694091e36ab4e2f  v150.0.0/librusty_v8_release_aarch64-unknown-linux-gnu.a
+7727826ae479bdb645e807239fb12d1f8e2e23de7a6cf16f5ee592690d1d8506  v150.0.0/src_binding_release_aarch64-unknown-linux-gnu.rs

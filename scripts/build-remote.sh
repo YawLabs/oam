@@ -100,6 +100,50 @@ die(){  echo "[remote] FATAL: $*" >&2; exit 1; }
 
 host_triple(){ rustc -vV | awk '/^host:/ {print $2}'; }
 
+# The rusty_v8 prebuilt's content pins, same as ci-local.sh on the release box
+# (why in the lib's header). v8_seed_remote runs in remote_prep, before any
+# dispatch builds; v8_assert_remote <cargo-output-dir>... after each build that
+# links a binary. v8_mirror_asset_urls inside the seed also refuses a
+# RUSTY_V8_MIRROR in this host's environment that is not the committed one.
+# The lib is sourced inside the two entry points, like lib/rust-pin.sh in
+# remote_prep: a dispatch that never builds (and the suite's fixture trees,
+# which carry no scripts/lib) must not need it.
+v8_pins_lib() {
+  # shellcheck source=lib/v8-mirror.sh
+  . scripts/lib/v8-mirror.sh || die "cannot source scripts/lib/v8-mirror.sh"
+}
+
+# v8_remote_triples -- every triple a dispatch on this host builds: the host's,
+# plus the Rosetta x64 leg's on a mac unless OAM_SKIP_MAC_X64=1.
+v8_remote_triples() {
+  local t
+  t="$(host_triple)" || return 1
+  [ -n "$t" ] || return 1
+  printf '%s\n' "$t"
+  case "$t" in
+    aarch64-apple-darwin)
+      [ "${OAM_SKIP_MAC_X64:-0}" = "1" ] || printf '%s\n' x86_64-apple-darwin ;;
+  esac
+}
+
+v8_seed_remote() {
+  local ver triples
+  v8_pins_lib
+  ver="$(v8_locked_version)" || die "could not read the locked v8 version from Cargo.lock"
+  triples="$(v8_remote_triples)" || die "could not read the host triple from 'rustc -vV'"
+  # shellcheck disable=SC2086 # one triple per word, by construction
+  v8_seed_verified "$ver" $triples \
+    || die "the rusty_v8 prebuilt could not be verified against .cargo/rusty_v8-assets.sha256 (reason above) -- nothing unverified was kept"
+}
+
+v8_assert_remote() {
+  local ver
+  v8_pins_lib
+  ver="$(v8_locked_version)" || die "could not read the locked v8 version from Cargo.lock"
+  assert_v8_linked_digests "$ver" "$@" \
+    || die "the V8 static lib or binding this build linked does not match .cargo/rusty_v8-assets.sha256 (reason above) -- delete <dir>/build/gn_out and rebuild"
+}
+
 # with_timeout <secs> <cmd...>: GNU timeout (Linux) or brew-coreutils gtimeout
 # (mac) when present; otherwise runs unbounded. Callers that care about the
 # unbounded case warn separately.
@@ -232,6 +276,9 @@ remote_prep() {
       die "rustc on PATH is ${found_rust:-absent}, but rust-toolchain.toml pins $pinned_rust -- 'rustup toolchain install' in the repo root should have made it first on PATH. The gate must run on exactly the pinned toolchain; see scripts/lib/rust-pin.sh" ;;
   esac
 
+  # The verified V8 prebuilt, before any dispatch's cargo runs v8's build.rs.
+  v8_seed_remote
+
   # Rust needs a system linker driver. The yaw builder image ships
   # build-essential; a fresh image without it fails here with the fix named.
   command -v cc >/dev/null 2>&1 || command -v clang >/dev/null 2>&1 \
@@ -290,6 +337,7 @@ run_gate() {
 
 run_test() {
   cargo build --workspace
+  v8_assert_remote target/debug
   # The http_server_wire flood tests dial ~300 sockets at once and the server
   # answers every one, to prove a server no longer stops at 256 connections.
   # A stock POSIX soft limit sits below that (macOS ships 256), so without
@@ -356,6 +404,7 @@ build_host_release() {
   triple="$(host_triple)"
   case "$triple" in *windows*) ext=".exe" ;; esac
   cargo build --release -p oam_cli
+  v8_assert_remote target/release
   mkdir -p dist
   # A new file, never an overwrite: macOS caches a binary's signature per
   # vnode, and a signed Mach-O rewritten in place is SIGKILLed on its next exec.
@@ -422,6 +471,12 @@ build_mac_x64() {
   AR_x86_64_apple_darwin="$tools/ar" \
   CARGO_TARGET_DIR=target/x64-host \
     cargo +"$rosetta_rust-x86_64-apple-darwin" build --release --target x86_64-apple-darwin -p oam_cli
+  # The lib linked into the shipped binary (the --target dir), and, when the
+  # build put one there, the host-dir lib oam_engine's build script linked to
+  # generate the startup snapshot the binary embeds.
+  local v8_dirs=(target/x64-host/x86_64-apple-darwin/release)
+  [ -d target/x64-host/release/build/gn_out/obj ] && v8_dirs+=(target/x64-host/release)
+  v8_assert_remote "${v8_dirs[@]}"
   mkdir -p dist
   rm -f "dist/oam-x86_64-apple-darwin"
   cp "target/x64-host/x86_64-apple-darwin/release/oam" "dist/oam-x86_64-apple-darwin"

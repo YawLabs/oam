@@ -965,6 +965,12 @@ assert_release_unpublished "preflight"
     fail "the YawLabs mirror does not serve the locked v8 $v8_mirror_ver release (non-200 URLs above) -- every leg would die on a fail-closed 404. Re-mirror per the comment in .cargo/config.toml (tag first, then assets, --verify-tag), or if Cargo.lock intentionally moved back, restore the matching fork release"
   fi
   ok "the YawLabs mirror serves v$v8_mirror_ver for every leg's target triple"
+  # And the committed digest manifest pins every one of those assets: each leg
+  # refuses an asset with no pinned SHA-256, so a manifest that lags Cargo.lock
+  # would otherwise surface on the first leg's seed, minutes in.
+  v8_digests_cover "$v8_mirror_ver" "${v8_mirror_triples[@]}" \
+    || fail ".cargo/rusty_v8-assets.sha256 does not pin every v$v8_mirror_ver asset the legs fetch (missing names above) -- regenerate it with scripts/v8-asset-digests.sh $v8_mirror_ver and commit it"
+  ok "every v$v8_mirror_ver asset the legs fetch has a pinned SHA-256"
 }
 
 # --- preflight, slow half: the build Mac, the release key, Windows signing ----
@@ -1418,7 +1424,18 @@ step "Build oam-aarch64-pc-windows-msvc.exe (local, native)"
 # oam_bin_stages lists both. Renaming frees them without touching any process
 # -- see scripts/lib/build-locks.sh.
 free_locked_bin target/release
+# The two Windows assets are built HERE, not by a gate, so the V8 content pins
+# (lib/v8-mirror.sh) are applied here too: the verified prebuilt is seeded for
+# both triples before either build, and each build's linked lib and compiled
+# binding are hashed before the binary is copied, signed or smoked. Not under
+# the local gate's control: OAM_SKIP_LOCAL_GATE=1 skips ci-local.sh, not this.
+# The locked version is read again here, not reused from the preflight.
+v8_build_ver="$(v8_locked_version)" || fail "could not read the locked v8 version from Cargo.lock"
+v8_seed_verified "$v8_build_ver" aarch64-pc-windows-msvc x86_64-pc-windows-msvc \
+  || fail "the rusty_v8 prebuilt for the Windows assets could not be verified against .cargo/rusty_v8-assets.sha256 (reason above) -- nothing unverified was kept"
 cargo build --release -p oam_cli
+assert_v8_linked_digests "$v8_build_ver" target/release \
+  || fail "the V8 the native Windows build linked does not match .cargo/rusty_v8-assets.sha256 (reason above) -- run 'cargo clean -p v8 --release' and re-run; the asset was not copied or signed"
 # After the build as well as before it: cargo read the sources for minutes.
 assert_head_is_tag "after the native Windows build"
 cp target/release/oam.exe "$RELEASE_DIR/oam-aarch64-pc-windows-msvc.exe"
@@ -1451,6 +1468,8 @@ else
   # to target/x64-host/release (mirrored in scripts/gc-target.sh's TREES).
   CARGO_TARGET_DIR=target/x64-host \
     cargo +"$pinned_rust-x86_64-pc-windows-msvc" build --release -p oam_cli
+  assert_v8_linked_digests "$v8_build_ver" target/x64-host/release \
+    || fail "the V8 the win-x64 build linked does not match .cargo/rusty_v8-assets.sha256 (reason above) -- run 'CARGO_TARGET_DIR=target/x64-host cargo clean -p v8 --release' and re-run; the asset was not copied or signed"
   assert_head_is_tag "after the win-x64 build"
   cp target/x64-host/release/oam.exe "$RELEASE_DIR/oam-x86_64-pc-windows-msvc.exe"
   sign_win_asset "$RELEASE_DIR/oam-x86_64-pc-windows-msvc.exe"

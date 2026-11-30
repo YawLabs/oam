@@ -1,28 +1,36 @@
 # shellcheck shell=bash
 # =============================================================================
-# The two assertions behind .cargo/config.toml's RUSTY_V8_MIRROR hedge:
+# The checks behind .cargo/config.toml's RUSTY_V8_MIRROR hedge:
 #
-#   assert_v8_mirror_sum   -- a just-built tree REALLY fetched from the
-#                             YawLabs mirror (reads the .sum receipt that
-#                             v8's build.rs writes beside each artifact).
-#   v8_mirror_asset_urls   -- the exact URLs a build of a given target-triple
-#                             set would fetch for a given locked v8 version.
+#   v8_mirror_asset_urls      -- the exact URLs a build of a given
+#                                target-triple set would fetch for a given
+#                                locked v8 version (the release preflight
+#                                probes them).
+#   v8_seed_verified          -- BEFORE cargo: fetch those assets, keep only
+#                                bytes matching .cargo/rusty_v8-assets.sha256,
+#                                and put them where v8's build.rs takes them
+#                                from instead of downloading.
+#   assert_v8_linked_digests  -- AFTER cargo: the lib a tree linked and the
+#                                binding it compiled match the same pins.
+#   v8_digests_cover          -- the pins cover every asset of a triple set.
 #
 # Why they exist: the config [env] entry does NOT override a pre-set
 # environment variable, so one stray RUSTY_V8_MIRROR in a leg's environment
-# silently bypasses the hedge while every build stays green -- the .sum receipt
-# is the only place the truth lands. And the mirror path embeds CARGO_PKG_VERSION
-# (the LOCKED v8 version, per Cargo.lock), so a `cargo update -p v8` invalidates
-# the fork's release with no Cargo.toml edit; checking the fork BEFORE the legs
-# start costs seconds instead of failing deep inside a gate run. Both compare
-# against the value COMMITTED in .cargo/config.toml, never the environment's,
-# and both refuse when the environment overrides it.
+# silently bypasses the hedge while every build stays green. And the mirror
+# path embeds CARGO_PKG_VERSION (the LOCKED v8 version, per Cargo.lock), so a
+# `cargo update -p v8` invalidates the fork's release with no Cargo.toml edit;
+# checking the fork BEFORE the legs start costs seconds instead of failing deep
+# inside a gate run. Every check compares against the value COMMITTED in
+# .cargo/config.toml, never the environment's, and refuses when the
+# environment overrides it. The content pins (second half of the file) are why
+# an origin check alone is not enough.
 #
 # Same convention as lib/build-locks.sh: sourced, never executed. All
 # functions RETURN status rather than exiting; the caller owns fail()/ok().
-# The assert_ variant prints ok() lines on success and nothing on failure, so
-# it is safe under ci-local.sh's `set -e` as a bare statement (set -e stops on an UNCAUGHT
-# non-zero; an `if !` test is caught by definition).
+# The assert_ variant prints ok() lines on success and nothing on stdout on
+# failure, so it is safe under ci-local.sh's `set -e` as a bare statement
+# (set -e stops on an UNCAUGHT non-zero; an `if !` test is caught by
+# definition).
 # =============================================================================
 
 # v8_mirror_config_base -- the base URL committed in .cargo/config.toml (the
@@ -112,35 +120,326 @@ v8_mirror_asset_urls() {
   done
 }
 
-# assert_v8_mirror_sum [profile]... -- 0 with one ok() per receipt when EVERY
-# existing receipt for the named profiles (default: debug release) records a
-# fetch from the committed mirror base, 1 with nothing printed otherwise --
-# including when none of those receipts exists, and when RUSTY_V8_MIRROR is
-# set in this environment to anything but the committed base. A receipt is
-# ${CARGO_TARGET_DIR:-target}/<profile>/build/gn_out/obj/rusty_v8.sum, which
-# v8's build.rs writes with the URL it downloaded. It is rewritten only on a
-# re-download (it is also what stops re-downloads), so it records the origin
-# of the prebuilt this tree links, not of the latest build; a forced
-# re-download is what refreshes it. Pass only the profiles just built: a
-# stale receipt for another profile proves nothing about this build.
-assert_v8_mirror_sum() {
-  local base f url root="${CARGO_TARGET_DIR:-target}" profile seen=0
+# =============================================================================
+# Content pins: the bytes, not just the origin.
+#
+# The origin checks (the committed base above, the release preflight's URL
+# probe) say WHERE the prebuilt comes from. Nothing in v8's build.rs
+# checks WHAT it got: its download cache is keyed on the URL (the .sum receipt
+# holds the URL, build.rs:735-736), so a swapped asset on the mirror would link
+# with every check above green -- and the src_binding_*.rs fetched next to the
+# lib is Rust source compiled into oam. The functions below pin both to
+# .cargo/rusty_v8-assets.sha256:
+#
+#   v8_seed_verified          -- BEFORE cargo: fetch each asset, refuse it
+#                                unless its SHA-256 matches, and only then put
+#                                it where build.rs looks before it downloads
+#                                ($CARGO_HOME/.rusty_v8/<escaped URL>,
+#                                build.rs:657-666). The build copies that file
+#                                and never runs its own downloader (which tries
+#                                `deno eval` first, then python, then curl).
+#   assert_v8_linked_digests  -- AFTER cargo: hash the static lib in each given
+#                                cargo output dir and the src_binding the build
+#                                compiled. This covers what the seed cannot: a
+#                                lib already in target/ from an earlier
+#                                download, which build.rs never fetches again
+#                                while its receipt names the same URL.
+#
+# Both refuse while the environment points v8's build somewhere the pins do
+# not cover (RUSTY_V8_ARCHIVE, RUSTY_V8_SRC_BINDING_PATH, V8_FROM_SOURCE,
+# V8_FORCE_DEBUG), and on a manifest with no line, or more than one line, for
+# an asset.
+# =============================================================================
+
+# v8_digest_manifest -- path of the committed digest manifest (repo-relative;
+# the callers run from the repo root, like v8_mirror_config_base).
+v8_digest_manifest() {
+  printf '%s\n' ".cargo/rusty_v8-assets.sha256"
+}
+
+# v8_sha256 <file> -- the lowercase hex SHA-256 of <file>, or 1.
+v8_sha256() {
+  local out
+  [ -f "${1:-}" ] || return 1
+  if command -v sha256sum >/dev/null 2>&1; then
+    out="$(sha256sum "$1")" || return 1
+  elif command -v shasum >/dev/null 2>&1; then
+    out="$(shasum -a 256 "$1")" || return 1
+  else
+    echo "v8_sha256: neither sha256sum nor shasum is on PATH" >&2
+    return 1
+  fi
+  out="${out%% *}"
+  case "$out" in
+    *[!0-9a-f]*) return 1 ;;
+  esac
+  [ "${#out}" = 64 ] || return 1
+  printf '%s\n' "$out"
+}
+
+# v8_expected_digest <version> <asset-name> [manifest] -- the pinned SHA-256
+# of v<version>/<asset-name>. Fails, with the reason on stderr, when the
+# manifest is missing, has no line for the asset, has several, or holds a
+# value that is not 64 lowercase hex digits.
+v8_expected_digest() {
+  local version="${1:-}" name="${2:-}" manifest="${3:-}" hits
+  [ -n "$manifest" ] || manifest="$(v8_digest_manifest)"
+  if [ -z "$version" ] || [ -z "$name" ]; then
+    echo "v8_expected_digest: version and asset name required" >&2
+    return 1
+  fi
+  [ -f "$manifest" ] || { echo "v8_expected_digest: no digest manifest at $manifest" >&2; return 1; }
+  # tr: a CRLF checkout must not turn every digest into a near-miss.
+  hits="$(tr -d '\r' < "$manifest" | awk -v k="v${version}/${name}" 'substr($0, 1, 1) != "#" && $2 == k { print $1 }')"
+  if [ -z "$hits" ]; then
+    echo "v8_expected_digest: $manifest pins no digest for v${version}/${name} -- regenerate it with scripts/v8-asset-digests.sh ${version}" >&2
+    return 1
+  fi
+  case "$hits" in
+    *$'\n'*) echo "v8_expected_digest: $manifest has more than one line for v${version}/${name}" >&2; return 1 ;;
+    *[!0-9a-f]*) echo "v8_expected_digest: $manifest's digest for v${version}/${name} is not lowercase hex" >&2; return 1 ;;
+  esac
+  [ "${#hits}" = 64 ] || { echo "v8_expected_digest: $manifest's digest for v${version}/${name} is not 64 hex digits" >&2; return 1; }
+  printf '%s\n' "$hits"
+}
+
+# v8_prebuilt_env_bypass -- 0, naming the variable on stderr, when the
+# environment makes v8's build.rs take its lib or binding from somewhere the
+# pins do not cover; 1 otherwise. (RUSTY_V8_MIRROR is v8_mirror_env_bypass's.)
+v8_prebuilt_env_bypass() {
+  local v
+  for v in RUSTY_V8_ARCHIVE RUSTY_V8_SRC_BINDING_PATH V8_FROM_SOURCE V8_FORCE_DEBUG; do
+    if [ -n "${!v:-}" ]; then
+      echo "$v is set in this environment -- v8's build.rs then takes its prebuilt from outside the pinned mirror assets (.cargo/rusty_v8-assets.sha256). Unset it" >&2
+      return 0
+    fi
+  done
+  return 1
+}
+
+# v8_cargo_home -- the directory v8's build.rs resolves as cargo home
+# (home::cargo_home(): CARGO_HOME, else ~/.cargo), in this shell's spelling.
+v8_cargo_home() {
+  local h="${CARGO_HOME:-}"
+  if [ -z "$h" ]; then
+    [ -n "${HOME:-}" ] || { echo "v8_cargo_home: neither CARGO_HOME nor HOME is set" >&2; return 1; }
+    h="$HOME/.cargo"
+  fi
+  # A Windows-spelled CARGO_HOME (C:\...) under Git Bash.
+  if command -v cygpath >/dev/null 2>&1; then
+    h="$(cygpath -u "$h")" || return 1
+  fi
+  printf '%s\n' "$h"
+}
+
+# v8_seed_name <url> -- build.rs's replace_non_alphanumeric(url): the file
+# name it looks for under $CARGO_HOME/.rusty_v8 before downloading.
+v8_seed_name() {
+  printf '%s\n' "${1:-}" | LC_ALL=C sed 's/[^A-Za-z0-9]/_/g'
+}
+
+# v8__ok <msg> -- the caller's ok() when it defines one, else plain stdout.
+v8__ok() {
+  if declare -F ok >/dev/null 2>&1; then ok "$@"; else echo "  [ok] $*"; fi
+}
+
+# v8_seed_verified <version> <target>... -- for every asset a build of the
+# given triples fetches (v8_mirror_asset_urls), make sure the cargo-home seed
+# exists and hashes to the pinned digest: a seed that already matches stays; a
+# seed that does not is deleted and fetched again; a fresh download is moved
+# into place only after it matches. Returns 1, with the reason on stderr and
+# the rejected bytes deleted, on the first asset that cannot be verified.
+# Prints one ok() per asset on success.
+v8_seed_verified() {
+  local version="${1:-}" urls url name want got dir seed tmp
+  [ -n "$version" ] || { echo "v8_seed_verified: version required" >&2; return 1; }
+  shift
+  [ "$#" -gt 0 ] || { echo "v8_seed_verified: at least one target triple required" >&2; return 1; }
+  v8_prebuilt_env_bypass && return 1
+  urls="$(v8_mirror_asset_urls "$version" "$@")" || return 1
+  dir="$(v8_cargo_home)" || return 1
+  dir="$dir/.rusty_v8"
+  mkdir -p "$dir" || { echo "v8_seed_verified: cannot create $dir" >&2; return 1; }
+  while IFS= read -r url; do
+    [ -n "$url" ] || continue
+    name="${url##*/}"
+    want="$(v8_expected_digest "$version" "$name")" || return 1
+    seed="$dir/$(v8_seed_name "$url")"
+    if [ -f "$seed" ]; then
+      got="$(v8_sha256 "$seed")" || { echo "v8_seed_verified: cannot hash $seed" >&2; return 1; }
+      if [ "$got" = "$want" ]; then
+        v8__ok "v8 asset matches its pinned SHA-256 (cached): v${version}/${name}"
+        continue
+      fi
+      echo "v8_seed_verified: cached $seed hashes to $got, not the pinned $want -- deleting it and fetching again" >&2
+      rm -f "$seed" || { echo "v8_seed_verified: cannot delete $seed" >&2; return 1; }
+    fi
+    tmp="$seed.partial.$$"
+    rm -f "$tmp"
+    if ! curl -fsSL --retry 2 -o "$tmp" "$url"; then
+      rm -f "$tmp"
+      echo "v8_seed_verified: download failed: $url" >&2
+      return 1
+    fi
+    if ! got="$(v8_sha256 "$tmp")"; then
+      rm -f "$tmp"
+      echo "v8_seed_verified: cannot hash the download of $url" >&2
+      return 1
+    fi
+    if [ "$got" != "$want" ]; then
+      rm -f "$tmp"
+      echo "v8_seed_verified: $url hashes to $got, not the pinned $want (.cargo/rusty_v8-assets.sha256) -- refused and deleted. The mirror is not serving the bytes that were pinned" >&2
+      return 1
+    fi
+    mv -f "$tmp" "$seed" || { rm -f "$tmp"; echo "v8_seed_verified: cannot move the verified download into $seed" >&2; return 1; }
+    v8__ok "v8 asset matches its pinned SHA-256 (fetched): v${version}/${name}"
+  done <<<"$urls"
+}
+
+# v8_lib_stem -- the static lib this shell's OS links: rusty_v8 (.lib) under
+# Git Bash / MSYS / Cygwin on Windows, librusty_v8 (.a) everywhere else. A
+# cargo output dir shared with WSL also holds the other OS's lib; that one is
+# not what this build linked, so it is not this check's to judge.
+v8_lib_stem() {
+  case "$(uname -s)" in
+    MINGW* | MSYS* | CYGWIN*) printf '%s\n' rusty_v8 ;;
+    *) printf '%s\n' librusty_v8 ;;
+  esac
+}
+
+# v8_host_path <path> -- a path a build script printed, in this shell's
+# spelling (a Windows C:\... under Git Bash).
+v8_host_path() {
+  if command -v cygpath >/dev/null 2>&1; then cygpath -u "$1"; else printf '%s\n' "$1"; fi
+}
+
+# v8_digest_lib_name <version> <stem> <digest> [manifest] -- the pinned
+# decompressed lib (v<version>/<stem>_release_<triple>.lib|.a) whose digest is
+# <digest>, or 1. How a linked lib is identified: by its bytes, because a lib
+# build.rs copied from a cargo-home seed has NO .sum receipt beside it
+# (download_file returns before writing one) -- only a real download writes it.
+v8_digest_lib_name() {
+  local version="${1:-}" stem="${2:-}" digest="${3:-}" manifest="${4:-}" hits
+  [ -n "$manifest" ] || manifest="$(v8_digest_manifest)"
+  [ -n "$version" ] && [ -n "$stem" ] && [ -n "$digest" ] && [ -f "$manifest" ] || return 1
+  hits="$(tr -d '\r' < "$manifest" | awk -v d="$digest" -v p="v${version}/${stem}_release_" '
+    substr($0, 1, 1) != "#" && $1 == d && index($2, p) == 1 && $2 !~ /\.gz$/ {
+      sub(/^v[^\/]*\//, "", $2); print $2
+    }')"
+  [ -n "$hits" ] || return 1
+  case "$hits" in *$'\n'*) return 1 ;; esac
+  printf '%s\n' "$hits"
+}
+
+# v8_build_outputs <cargo-output-dir> -- every saved stdout of a v8 build
+# script under that dir: <dir>/build/v8/<hash>/run/stdout (cargo >= 1.100)
+# and <dir>/build/v8-<hash>/output (older cargo).
+v8_build_outputs() {
+  local f
+  for f in "$1"/build/v8/*/run/stdout "$1"/build/v8-*/output; do
+    if [ -f "$f" ]; then printf '%s\n' "$f"; fi
+  done
+  return 0
+}
+
+# assert_v8_linked_digests <version> <cargo-output-dir>... -- 0 with ok()
+# lines when, in EVERY given dir (target/debug, target/release,
+# target/<triple>/release, ...):
+#   * the static lib this OS links (v8_lib_stem) is there, and hashes to a
+#     pinned v<version> lib -- identified by its bytes, so a lib copied from a
+#     seed (no .sum receipt) and one downloaded earlier (a receipt) are judged
+#     the same way, by what they are;
+#   * at least one v8 build-script output in the dir names that lib's asset
+#     ("static lib URL: .../<lib>.gz"), and for every such run the binding it
+#     told rustc to compile (cargo:rustc-env=RUSTY_V8_SRC_BINDING_PATH=...)
+#     hashes to its pinned digest, and was NOT downloaded by build.rs (a
+#     "Downloading .../src_binding_*" line): a run that downloaded compiled
+#     bytes nobody hashed, whatever the file holds now, so it fails until
+#     `cargo clean -p v8` makes build.rs copy the verified seed instead.
+# Reading the path from the run's own output, not a registry glob, is what
+# covers a binding redirected by a cargo config [env] table, and a registry
+# copy another target dir rewrote after this one compiled. 1, with the reason
+# on stderr, otherwise. Prints nothing on stdout unless every check passed.
+assert_v8_linked_digests() {
+  local version="${1:-}" base dir obj stem ext lib got libname triple want out outs bind seen msg
   local -a oks=()
-  base="$(v8_mirror_config_base)" || return 1
-  v8_mirror_env_bypass "$base" && return 1
-  [ "$#" -gt 0 ] || set -- debug release
-  for profile in "$@"; do
-    f="$root/$profile/build/gn_out/obj/rusty_v8.sum"
-    [ -f "$f" ] || continue
-    seen=1
-    url="$(head -n1 "$f")"
-    case "$url" in
-      "$base"/*) oks+=("$url") ;;
-      *) return 1 ;;
+  [ -n "$version" ] || { echo "assert_v8_linked_digests: version required" >&2; return 1; }
+  shift
+  [ "$#" -gt 0 ] || { echo "assert_v8_linked_digests: at least one cargo output dir required" >&2; return 1; }
+  v8_prebuilt_env_bypass && return 1
+  base="$(v8_mirror_config_base)" || { echo "assert_v8_linked_digests: no RUSTY_V8_MIRROR in .cargo/config.toml" >&2; return 1; }
+  if v8_mirror_env_bypass "$base"; then
+    echo "assert_v8_linked_digests: RUSTY_V8_MIRROR is set in this environment ($RUSTY_V8_MIRROR) and overrides .cargo/config.toml's $base -- unset it" >&2
+    return 1
+  fi
+  stem="$(v8_lib_stem)"
+  case "$stem" in rusty_v8) ext=lib ;; *) ext=a ;; esac
+  for dir in "$@"; do
+    obj="$dir/build/gn_out/obj"
+    lib="$obj/$stem.$ext"
+    if [ ! -f "$lib" ]; then
+      echo "assert_v8_linked_digests: no $stem.$ext in $obj -- the prebuilt was never fetched into this output dir" >&2
+      return 1
+    fi
+    got="$(v8_sha256 "$lib")" || { echo "assert_v8_linked_digests: cannot hash $lib" >&2; return 1; }
+    if ! libname="$(v8_digest_lib_name "$version" "$stem" "$got")"; then
+      echo "assert_v8_linked_digests: $lib hashes to $got, which is no pinned v${version} lib in $(v8_digest_manifest) -- the linked V8 is not a pinned prebuilt. Delete $obj and rebuild" >&2
+      return 1
+    fi
+    oks+=("linked V8 matches its pinned SHA-256: $lib (v${version}/${libname})")
+    triple="${libname#"${stem}_release_"}"
+    triple="${triple%".$ext"}"
+    want="$(v8_expected_digest "$version" "src_binding_release_${triple}.rs")" || return 1
+    outs="$(v8_build_outputs "$dir")"
+    seen=0
+    while IFS= read -r out; do
+      [ -n "$out" ] || continue
+      # Only the runs that produced THIS lib (a dir can hold host and target
+      # runs, and stale ones from older fingerprints).
+      tr -d '\r' < "$out" | grep -q "^static lib URL: .*/${libname}\.gz\$" || continue
+      seen=1
+      if tr -d '\r' < "$out" | grep -q '^Downloading .*/src_binding_'; then
+        echo "assert_v8_linked_digests: $out shows v8's build.rs DOWNLOADED its src_binding itself (no hash check) -- run 'cargo clean -p v8' for $dir and rebuild, so build.rs copies the verified seed" >&2
+        return 1
+      fi
+      bind="$(tr -d '\r' < "$out" | sed -n 's/^cargo:rustc-env=RUSTY_V8_SRC_BINDING_PATH=//p' | tail -n1)"
+      if [ -z "$bind" ]; then
+        echo "assert_v8_linked_digests: $out names no RUSTY_V8_SRC_BINDING_PATH -- cannot tell which binding was compiled" >&2
+        return 1
+      fi
+      bind="$(v8_host_path "$bind")"
+      got="$(v8_sha256 "$bind")" || { echo "assert_v8_linked_digests: cannot hash $bind (named by $out)" >&2; return 1; }
+      if [ "$got" != "$want" ]; then
+        echo "assert_v8_linked_digests: $bind (the binding $out compiled) hashes to $got, not the pinned $want -- the compiled V8 binding is not the pinned one" >&2
+        return 1
+      fi
+      oks+=("V8 src_binding matches its pinned SHA-256: $bind")
+    done <<<"$outs"
+    if [ "$seen" = 0 ]; then
+      echo "assert_v8_linked_digests: no v8 build-script output under $dir/build names ${libname}.gz -- cannot tell which binding was compiled" >&2
+      return 1
+    fi
+  done
+  for msg in "${oks[@]}"; do
+    v8__ok "$msg"
+  done
+}
+
+# v8_digests_cover <version> <target>... -- 0 when the manifest pins every
+# asset a build of the given triples fetches, plus each decompressed lib; 1
+# with each missing name on stderr. Local and instant: the release preflight's
+# check that a `cargo update -p v8` did not outrun the manifest.
+v8_digests_cover() {
+  local version="${1:-}" names name rc=0
+  [ -n "$version" ] || { echo "v8_digests_cover: version required" >&2; return 1; }
+  shift
+  names="$(v8_mirror_asset_names "$version" "$@")" || return 1
+  while IFS= read -r name; do
+    [ -n "$name" ] || continue
+    v8_expected_digest "$version" "$name" >/dev/null || rc=1
+    case "$name" in
+      *.gz) v8_expected_digest "$version" "${name%.gz}" >/dev/null || rc=1 ;;
     esac
-  done
-  [ "$seen" = "1" ] || return 1
-  for url in "${oks[@]}"; do
-    ok "v8 fetched from the mirror: $url"
-  done
+  done <<<"$names"
+  return "$rc"
 }
