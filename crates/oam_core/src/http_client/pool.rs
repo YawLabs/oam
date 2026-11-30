@@ -89,15 +89,26 @@ type H2Sender = http2::SendRequest<ReqBody>;
 /// arm64: 0 reproduces the gap (across the gate-off runs: GET+302 doubles
 /// 7-59, POST-after-200+FIN failures 6-31, GET doubles 0-26 per 1,000),
 /// 1 ms onward measured at node's 0/0 across all three open rows, so 1 ms
-/// is the smallest clean window. tokio's timer rounds the wait up to its ms
-/// tick, which matches the constant. No env knob: the sweep is done, and a
-/// gate a deployment can silently disable is a gate that rots.
+/// is the smallest clean window. The window is waited out by yielding, not
+/// on a timer (see [`yield_until`]): a timer's park rounds a 1 ms wait up to
+/// the OS timer tick, about 10-16 ms on Windows (#506). No env knob: the
+/// sweep is done, and a gate a deployment can silently disable is a gate
+/// that rots.
 ///
 /// h1 only: an [`H2Entry`] carries no park time (no `parked_at`), so an h2
 /// reuse is unchanged -- gating one would add a field, not a flag. The cost
-/// falls only on a connection parked within the window: 1,000 sequential
-/// fetches measured 0.5 s -> 2.7 s with the gate (+2.2 ms per just-parked
-/// reuse), still under node's 4.3 s for the same run.
+/// falls only on a connection parked within the window. With the yielding
+/// wait, back-to-back fetches on one pooled connection measured 1.3-1.4 ms
+/// per request against 1.0-1.3 ms spaced past the window (Windows arm64,
+/// 2026-11-29); with the timer wait it was 10.1 ms (#506).
+///
+/// Measured the same day: the window can no longer be shown to matter on
+/// loopback. With FRESH_GATE set to 0, #155's three e2e tests still passed
+/// (3 runs), and a sweep of 400 fresh origins (so #312's learning never
+/// applies) that answers `200` and closes, then POSTs onto the just-parked
+/// connection, lost no POST and read none twice -- the same as node, 0.22.0
+/// and this wait. The gate stays: it is what #155's tables were measured
+/// with, and a slower link or a busier host widens the race it covers.
 const FRESH_GATE: Duration = Duration::from_millis(1);
 
 /// How long a connection has to sit idle before it has shown it is staying
@@ -159,6 +170,27 @@ fn fresh_delay(parked_at: Instant, now: Instant, window: Duration) -> Option<Dur
     // `then`, not `then_some`: the subtraction must not evaluate when the
     // entry is already window-old (Duration subtraction panics on overflow).
     (age < window).then(|| window - age)
+}
+
+/// Wait until `deadline` -- or until `done` says the wait is over -- by
+/// yielding to the scheduler, never by arming a timer, so the wait lasts
+/// what the window says and not the OS timer tick a timer's park rounds up
+/// to.
+///
+/// Each yield drives the I/O driver, which is what lets a connection's own
+/// dispatcher read a FIN that lands meanwhile: `yield_now` defers the task
+/// (tokio's `context::defer`), and a worker with nothing else to run polls
+/// the driver with a zero timeout (`park_yield`) before it wakes deferred
+/// tasks; one with other work polls the driver every `event_interval`
+/// ticks. The cost is a worker kept busy for the rest of the window -- at
+/// most [`FRESH_GATE`], and only for a connection parked within it.
+async fn yield_until(deadline: Instant, mut done: impl FnMut() -> bool) {
+    loop {
+        tokio::task::yield_now().await;
+        if done() || Instant::now() >= deadline {
+            return;
+        }
+    }
 }
 
 /// hyper-util's `pool_idle_timeout`, the reqwest default oam inherited.
@@ -629,11 +661,15 @@ impl Pool {
     /// connection before every write, `EagerTcp`'s peek asks the kernel), so
     /// a server's FIN that was in flight lands, its EOF read closes the
     /// sender, and the re-check here drops it -- the request dials fresh
-    /// instead of writing into the close. A sleep, not a `yield_now` spin:
-    /// a spin keeps every worker draining runnable queues so none parks on
-    /// the epoll driver, which is what delivers the FIN's readiness -- the
-    /// very turn this gate exists to create. An entry already window-old
-    /// (the steady-state reuse) waits nothing.
+    /// instead of writing into the close. An entry already window-old (the
+    /// steady-state reuse) waits nothing.
+    ///
+    /// The wait is [`yield_until`], not a timer: a 1 ms `tokio::time::sleep`
+    /// lasts a whole OS timer tick wherever the scheduler's park rounds its
+    /// timeout up to one -- about 10-16 ms on Windows unless something raises
+    /// the timer resolution -- so every back-to-back reuse paid that, not the
+    /// window (fetch and `http.get` on loopback: 10.08 ms per request against
+    /// 1.06 ms with the requests spaced past the window, node 0.41 ms).
     async fn reuse_h1(&self, key: &PoolKey) -> Option<Conn> {
         loop {
             let now = Instant::now();
@@ -671,9 +707,7 @@ impl Pool {
                 continue;
             }
             if let Some(delay) = fresh_delay(entry.parked_at, now, FRESH_GATE) {
-                tokio::time::sleep(delay).await;
-                // Hands the run queue to a dispatcher woken at the deadline.
-                tokio::task::yield_now().await;
+                yield_until(now + delay, || entry.is_dead()).await;
                 if entry.is_dead() {
                     // The close landed during the wait -> drop.
                     if !entry.stats.closed_here() {
