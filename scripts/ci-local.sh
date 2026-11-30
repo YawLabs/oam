@@ -196,10 +196,12 @@ ko()  { echo -e "${RED}  [fail]${NC} $*" >&2; exit 1; }
 # shellcheck source=lib/build-locks.sh
 . scripts/lib/build-locks.sh
 
-# The RUSTY_V8_MIRROR hedge's build-time assertion (why in the lib's header):
-# after the build below, the .sum receipt must show v8 really fetched from the
-# YawLabs mirror -- a pre-set env var bypasses config [env], and only the
-# receipt records which URL was used.
+# The rusty_v8 prebuilt's content pins (why in the lib's header): before the
+# first cargo step, every asset this host's build fetches is downloaded from the
+# YawLabs mirror and kept only if it matches .cargo/rusty_v8-assets.sha256;
+# after the build, the lib it linked and the binding it compiled are hashed
+# against the same file. A pre-set RUSTY_V8_MIRROR / RUSTY_V8_ARCHIVE /
+# V8_FROM_SOURCE fails both.
 # shellcheck source=lib/v8-mirror.sh
 . scripts/lib/v8-mirror.sh
 
@@ -498,6 +500,18 @@ rust_oracle_preflight() {
 }
 rust_oracle_preflight
 
+# Before ANY cargo step (fmt runs no build script, but clippy at step 3 runs
+# v8's): put the verified prebuilt where v8's build.rs takes it from, so no
+# build in this run downloads a lib or binding nobody hashed (lib/v8-mirror.sh).
+# Not ledger-skipped: a cached seed costs one hash per asset, and the ledger
+# key cannot see $CARGO_HOME.
+V8_LOCKED="$(v8_locked_version)" || ko "could not read the locked v8 version from Cargo.lock"
+V8_HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
+[ -n "$V8_HOST_TRIPLE" ] || ko "could not read the host triple from 'rustc -vV'"
+if ! v8_seed_verified "$V8_LOCKED" "$V8_HOST_TRIPLE"; then
+  ko "the rusty_v8 prebuilt for $V8_HOST_TRIPLE could not be verified against .cargo/rusty_v8-assets.sha256 (reason above) -- nothing unverified was kept"
+fi
+
 say "1/14 Control bytes (raw C0 in tracked text)"
 # FIRST because it is the cheapest gate in the file (~1s over 859 tracked
 # files) and because a finding here invalidates everything after it: a raw
@@ -656,13 +670,14 @@ if linker_msgs="$(grep -nE 'LNK[0-9]{4}|linker (stdout|stderr):' "$BUILD_LOG")";
 else
   ok "no linker diagnostics"
 fi
-# The mirror hedge's receipt for the profile this step built (debug only; a
-# release receipt left by an older build says nothing about this one). The
-# receipt is rewritten only on a re-download, so it records where the prebuilt
-# this tree links came from. The `!` catches the assert's 1, so this stays
-# safe under set -e.
-if ! assert_v8_mirror_sum debug; then
-  ko "the debug rusty_v8.sum does not record a fetch from the YawLabs mirror in .cargo/config.toml, or RUSTY_V8_MIRROR is set in this environment to something else -- v8 built (or would build) from another origin (a pre-set RUSTY_V8_MIRROR bypasses .cargo/config.toml's [env]), or the prebuilt never downloaded. Unset it and clean the v8 build state (see .cargo/config.toml)"
+# The bytes this step linked, for the profile it built (debug only; a release
+# lib left by an older build says nothing about this one). The seed above
+# covers what this run fetched; this covers a lib already in target/ from an
+# earlier download, which v8's build.rs never fetches again while its receipt
+# names the same URL. The `!` catches the assert's 1, so this stays safe under
+# set -e.
+if ! assert_v8_linked_digests "$V8_LOCKED" "$DEBUG_DIR"; then
+  ko "the V8 static lib or binding this build linked does not match .cargo/rusty_v8-assets.sha256 (reason above) -- delete $DEBUG_DIR/build/gn_out and rebuild; if it fails again, the mirror or the cargo registry is serving bytes that were never pinned"
 fi
 
 if [ "$SKIP_TESTS" -eq 0 ]; then

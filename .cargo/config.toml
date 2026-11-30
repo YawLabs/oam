@@ -121,7 +121,16 @@ RUST_TEST_THREADS = "4"
 # clone, `git fetch https://github.com/denoland/rusty_v8.git
 # refs/tags/v<X.Y.Z>` && `git push origin refs/tags/v<X.Y.Z>`, then
 # `gh release create v<X.Y.Z> --repo YawLabs/rusty_v8 --verify-tag <tmp>/*`
-# (--verify-tag aborts if the tag step was skipped). config [env] does not
-# override an already-set environment variable, so a CI override still
-# wins.
+# (--verify-tag aborts if the tag step was skipped). Then pin the bytes:
+# `scripts/v8-asset-digests.sh <X.Y.Z>` rewrites .cargo/rusty_v8-assets.sha256
+# (it refuses unless both releases' GitHub digests match what it measured),
+# and that file goes in the same commit as the Cargo.lock bump. Every build
+# that gates or ships -- scripts/ci-local.sh, scripts/build-remote.sh (the mac
+# and linux legs) and scripts/release-local.sh (the two Windows assets) --
+# seeds the prebuilt through scripts/lib/v8-mirror.sh's v8_seed_verified,
+# which refuses an asset whose SHA-256 is not pinned there, and afterwards
+# hashes the lib it linked and the binding it compiled
+# (assert_v8_linked_digests); v8's build.rs itself checks nothing but the URL.
+# config [env] does not override an already-set environment variable, so an
+# environment override still wins at the cargo level -- the gates refuse it.
 RUSTY_V8_MIRROR = "https://github.com/YawLabs/rusty_v8/releases/download"

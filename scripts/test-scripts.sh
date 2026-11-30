@@ -1719,7 +1719,7 @@ printf '#!/usr/bin/env bash\nheld="$(oam_park_bin \\\n  target/release oam_core 
 eq "$(park_pkg_sites "$PP")" 'scripts/lib/b.sh: call site the check cannot read: 2:held="$(oam_park_bin \'
 
 # =============================================================================
-group "v8-mirror.sh -- the RUSTY_V8_MIRROR hedge's receipts and URLs"
+group "v8-mirror.sh -- the RUSTY_V8_MIRROR hedge's URLs and content pins"
 # =============================================================================
 # The hedge fails CLOSED at build time (a stale mirror 404s the build), so
 # what these pin is the parts that must not fail SILENTLY: the base URL read
@@ -1767,61 +1767,259 @@ case "$AU_OUT|$AU_ERR" in
   *) fail "expected rc=1, empty stdout and a stderr reason naming the env value; stdout+rc: [$AU_OUT], stderr: [$AU_ERR]" ;;
 esac
 
-# The receipt fixture carries the committed config the assertion compares
-# against. ms_assert runs the assertion in a child bash with ok() stubbed to
-# echo (so a pass is visible) and CARGO_TARGET_DIR unset (so the receipts are
-# read from the fixture's own target/ whatever the suite's environment says).
-MS_ROOT="$SUITE_TMP/mirror-sum"
-MS_FIX="$MS_ROOT/target/debug/build/gn_out/obj"
-MS_REL="$MS_ROOT/target/release/build/gn_out/obj"
-MS_MIRROR="https://github.com/YawLabs/rusty_v8/releases/download"
-MS_STRAY="https://github.com/denoland/rusty_v8/releases/download"
-MS_ASSET="v150.0.0/rusty_v8_release_x86_64-pc-windows-msvc.lib.gz"
-mkdir -p "$MS_FIX" "$MS_ROOT/.cargo"
-printf '[env]\nRUSTY_V8_MIRROR = "%s"\n' "$MS_MIRROR" > "$MS_ROOT/.cargo/config.toml"
-ms_assert(){ # ms_assert <env RUSTY_V8_MIRROR, "" for unset> [profile]...
-  bash -c 'ok(){ echo "ok: $*"; }; . "$1" || exit 9; cd "$2" || exit 9; unset CARGO_TARGET_DIR
-    if [ -n "$3" ]; then export RUSTY_V8_MIRROR="$3"; else unset RUSTY_V8_MIRROR; fi
-    shift 3; assert_v8_mirror_sum "$@" 2>&1; echo "rc=$?"' \
-    _ "$REPO_DIR/scripts/lib/v8-mirror.sh" "$MS_ROOT" "$@"
+# The content pins (v8_seed_verified, assert_v8_linked_digests,
+# v8_digests_cover), offline: a file:// "mirror" stands in for the fork, with
+# its own committed config, digest manifest and CARGO_HOME, so nothing here
+# reads or writes the real ~/.cargo or the network. pf_run runs one command in
+# a child bash from the fixture root, with ok() stubbed to echo (so a pass is
+# visible), every variable that redirects v8's build cleared, and CARGO_HOME
+# pointed at the fixture; extra NAME=value words before `--` are exported.
+PF_ROOT="$SUITE_TMP/v8-pin"
+PF_M="$PF_ROOT/mirror"
+PF_VER="1.0.0"
+PF_T="x86_64-pc-windows-msvc"
+PF_LIB="rusty_v8_release_${PF_T}.lib"
+PF_BIND="src_binding_release_${PF_T}.rs"
+mkdir -p "$PF_M/v$PF_VER" "$PF_ROOT/.cargo" "$PF_ROOT/home"
+printf 'the static lib bytes\n' > "$PF_ROOT/lib.raw"
+gzip -c "$PF_ROOT/lib.raw" > "$PF_M/v$PF_VER/$PF_LIB.gz"
+printf 'pub const BINDING: u8 = 1;\n' > "$PF_M/v$PF_VER/$PF_BIND"
+if command -v cygpath >/dev/null 2>&1; then
+  PF_BASE="file:///$(cygpath -m "$PF_M")"
+else
+  PF_BASE="file://$PF_M"
+fi
+printf '[env]\nRUSTY_V8_MIRROR = "%s"\n' "$PF_BASE" > "$PF_ROOT/.cargo/config.toml"
+pf_manifest(){ # (re)write the fixture manifest from the fixture mirror's bytes
+  {
+    echo "# fixture"
+    printf '%s  v%s/%s\n' "$(v8_sha256 "$PF_M/v$PF_VER/$PF_LIB.gz")" "$PF_VER" "$PF_LIB.gz"
+    printf '%s  v%s/%s\n' "$(v8_sha256 "$PF_ROOT/lib.raw")" "$PF_VER" "$PF_LIB"
+    printf '%s  v%s/%s\n' "$(v8_sha256 "$PF_M/v$PF_VER/$PF_BIND")" "$PF_VER" "$PF_BIND"
+  } > "$PF_ROOT/.cargo/rusty_v8-assets.sha256"
 }
+pf_manifest
+pf_run(){ # pf_run [NAME=value]... -- <command...>; prints stdout+stderr, then rc=N
+  bash -c 'ok(){ echo "ok: $*"; }; . "$1" || exit 9; cd "$2" || exit 9; shift 2
+    unset RUSTY_V8_MIRROR RUSTY_V8_ARCHIVE RUSTY_V8_SRC_BINDING_PATH V8_FROM_SOURCE V8_FORCE_DEBUG CARGO_TARGET_DIR
+    export CARGO_HOME="$PWD/home"
+    while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do export "$1"; shift; done
+    shift
+    "$@" 2>&1; echo "rc=$?"' \
+    _ "$REPO_DIR/scripts/lib/v8-mirror.sh" "$PF_ROOT" "$@"
+}
+PF_SEED="$PF_ROOT/home/.rusty_v8/$(v8_seed_name "$PF_BASE/v$PF_VER/$PF_LIB.gz")"
+PF_SEED_BIND="$PF_ROOT/home/.rusty_v8/$(v8_seed_name "$PF_BASE/v$PF_VER/$PF_BIND")"
 
-it "v8-mirror: a receipt recording a non-mirror URL fails the assertion (prints nothing)"
-printf '%s/%s\n' "$MS_STRAY" "$MS_ASSET" > "$MS_FIX/rusty_v8.sum"
-eq "$(ms_assert "")" "rc=1"
+it "v8-pin: the seed file name is build.rs's replace_non_alphanumeric(url)"
+eq "$(v8_seed_name 'https://github.com/YawLabs/rusty_v8/releases/download/v150.0.0/rusty_v8_release_x86_64-pc-windows-msvc.lib.gz')" \
+  "https___github_com_YawLabs_rusty_v8_releases_download_v150_0_0_rusty_v8_release_x86_64_pc_windows_msvc_lib_gz"
 
-it "v8-mirror: a stray env base plus a receipt recording that same stray base fails the assertion"
-eq "$(ms_assert "$MS_STRAY")" "rc=1"
+it "v8-pin: a verified fetch is placed where build.rs looks, byte for byte"
+PF_OUT="$(pf_run -- v8_seed_verified "$PF_VER" "$PF_T")"
+if [ "${PF_OUT##*$'\n'}" = "rc=0" ] && cmp -s "$PF_SEED" "$PF_M/v$PF_VER/$PF_LIB.gz" \
+   && cmp -s "$PF_SEED_BIND" "$PF_M/v$PF_VER/$PF_BIND" \
+   && [ "$(grep -c '(fetched)' <<<"$PF_OUT")" = 2 ]; then pass
+else fail "expected two verified fetches in place; got: $PF_OUT"; fi
 
-it "v8-mirror: a receipt recording the mirror URL passes the assertion"
-printf '%s/%s\n' "$MS_MIRROR" "$MS_ASSET" > "$MS_FIX/rusty_v8.sum"
-eq "$(ms_assert "")" "ok: v8 fetched from the mirror: $MS_MIRROR/$MS_ASSET"$'\n'"rc=0"
+it "v8-pin: a second run trusts nothing it did not hash -- it re-hashes the cached seeds"
+PF_OUT="$(pf_run -- v8_seed_verified "$PF_VER" "$PF_T")"
+if [ "${PF_OUT##*$'\n'}" = "rc=0" ] && [ "$(grep -c '(cached)' <<<"$PF_OUT")" = 2 ]; then pass
+else fail "expected two cached verifications; got: $PF_OUT"; fi
 
-it "v8-mirror: an env var equal to the committed base is not a bypass"
-eq "$(ms_assert "$MS_MIRROR" | tail -n1)" "rc=0"
+it "v8-pin: a tampered cached seed is deleted and replaced by a verified fetch"
+printf 'swapped' > "$PF_SEED"
+PF_OUT="$(pf_run -- v8_seed_verified "$PF_VER" "$PF_T")"
+if [ "${PF_OUT##*$'\n'}" = "rc=0" ] && cmp -s "$PF_SEED" "$PF_M/v$PF_VER/$PF_LIB.gz" \
+   && grep -q 'deleting it and fetching again' <<<"$PF_OUT"; then pass
+else fail "expected the swapped seed replaced; got: $PF_OUT"; fi
 
-it "v8-mirror: a mirror receipt still fails while the env overrides the committed base"
-eq "$(ms_assert "$MS_STRAY")" "rc=1"
+it "v8-pin: a mirror serving unpinned bytes fails closed, keeping neither a seed nor a partial file"
+rm -rf "$PF_ROOT/home/.rusty_v8"
+cp "$PF_M/v$PF_VER/$PF_LIB.gz" "$PF_ROOT/lib.gz.good"
+printf 'not the pinned lib' | gzip -c > "$PF_M/v$PF_VER/$PF_LIB.gz"
+PF_OUT="$(pf_run -- v8_seed_verified "$PF_VER" "$PF_T")"
+PF_LEFT="$(find "$PF_ROOT/home/.rusty_v8" -type f 2>/dev/null)"
+if [ "${PF_OUT##*$'\n'}" = "rc=1" ] && [ -z "$PF_LEFT" ] && ! grep -q '^ok:' <<<"$PF_OUT" \
+   && grep -q 'refused and deleted' <<<"$PF_OUT"; then pass
+else fail "expected rc=1 and nothing left behind; got: $PF_OUT / left: $PF_LEFT"; fi
+mv -f "$PF_ROOT/lib.gz.good" "$PF_M/v$PF_VER/$PF_LIB.gz"
 
-it "v8-mirror: a mirror debug receipt with a stray release receipt fails by default, passes for 'debug' alone"
-mkdir -p "$MS_REL"
-printf '%s/%s\n' "$MS_STRAY" "$MS_ASSET" > "$MS_REL/rusty_v8.sum"
-MS_ALL="$(ms_assert "")"
-MS_DBG="$(ms_assert "" debug | tail -n1)"
-if [ "$MS_ALL" = "rc=1" ] && [ "$MS_DBG" = "rc=0" ]; then pass
-else fail "default: [$MS_ALL], debug: [$MS_DBG]"; fi
-rm -f "$MS_REL/rusty_v8.sum"
+it "v8-pin: an asset the manifest does not pin is refused before anything is fetched"
+PF_OUT="$(pf_run -- v8_seed_verified "$PF_VER" aarch64-pc-windows-msvc)"
+if [ "${PF_OUT##*$'\n'}" = "rc=1" ] && grep -q 'pins no digest' <<<"$PF_OUT" \
+   && [ -z "$(find "$PF_ROOT/home/.rusty_v8" -name '*aarch64*' 2>/dev/null)" ]; then pass
+else fail "expected a refusal naming the missing pin; got: $PF_OUT"; fi
 
-it "v8-mirror: no receipt for the named profile fails the assertion"
-eq "$(ms_assert "" release)" "rc=1"
+it "v8-pin: a manifest with two lines for one asset is refused, not resolved"
+cp "$PF_ROOT/.cargo/rusty_v8-assets.sha256" "$PF_ROOT/manifest.good"
+grep "$PF_LIB.gz" "$PF_ROOT/manifest.good" | sed 's/^./0/' >> "$PF_ROOT/.cargo/rusty_v8-assets.sha256"
+PF_OUT="$(pf_run -- v8_seed_verified "$PF_VER" "$PF_T")"
+case "$PF_OUT" in
+  *"more than one line"*"rc=1") pass ;;
+  *) fail "expected a duplicate-line refusal; got: $PF_OUT" ;;
+esac
+cp "$PF_ROOT/manifest.good" "$PF_ROOT/.cargo/rusty_v8-assets.sha256"
 
-it "v8-mirror: receipts are read under CARGO_TARGET_DIR when it is set"
-MS_CTD="$SUITE_TMP/mirror-sum-ctd"
-mkdir -p "$MS_CTD/debug/build/gn_out/obj"
-printf '%s/%s\n' "$MS_STRAY" "$MS_ASSET" > "$MS_CTD/debug/build/gn_out/obj/rusty_v8.sum"
-MS_OUT="$(bash -c 'ok(){ :; }; . "$1" || exit 9; cd "$2" || exit 9; unset RUSTY_V8_MIRROR; CARGO_TARGET_DIR="$3" assert_v8_mirror_sum debug 2>&1; echo "rc=$?"' \
-  _ "$REPO_DIR/scripts/lib/v8-mirror.sh" "$MS_ROOT" "$MS_CTD")"
-eq "$MS_OUT" "rc=1"
+it "v8-pin: a CRLF manifest still matches (a Windows checkout must not turn every pin into a miss)"
+sed 's/$/\r/' "$PF_ROOT/manifest.good" > "$PF_ROOT/.cargo/rusty_v8-assets.sha256"
+eq "$(pf_run -- v8_seed_verified "$PF_VER" "$PF_T" | tail -n1)" "rc=0"
+cp "$PF_ROOT/manifest.good" "$PF_ROOT/.cargo/rusty_v8-assets.sha256"
+
+it "v8-pin: the seed refuses every variable that takes v8's build outside the pins"
+PF_BAD=""
+for PF_V in RUSTY_V8_ARCHIVE=/x RUSTY_V8_SRC_BINDING_PATH=/x V8_FROM_SOURCE=1 V8_FORCE_DEBUG=1 RUSTY_V8_MIRROR=https://stray.invalid/dl; do
+  PF_OUT="$(pf_run "$PF_V" -- v8_seed_verified "$PF_VER" "$PF_T")"
+  [ "${PF_OUT##*$'\n'}" = "rc=1" ] || PF_BAD="$PF_BAD [$PF_V: $PF_OUT]"
+done
+if [ -z "$PF_BAD" ]; then pass; else fail "not refused:$PF_BAD"; fi
+
+# The linked-lib fixture: a cargo output dir holding what a seeded build
+# leaves -- the decompressed lib (named for the lib THIS OS links, so the
+# suite means the same thing on every host), no .sum receipt, and the v8
+# build script's saved stdout naming the binding it compiled.
+PF_STEM="$(v8_lib_stem)"
+case "$PF_STEM" in rusty_v8) PF_EXT=lib ;; *) PF_EXT=a ;; esac
+PF_LLIB="${PF_STEM}_release_${PF_T}.${PF_EXT}"
+PF_OUTDIR="$PF_ROOT/target/debug"
+PF_OBJ="$PF_OUTDIR/build/gn_out/obj"
+PF_GEN="$PF_ROOT/home/registry/src/index.example/v8-$PF_VER/gen"
+PF_RUN="$PF_OUTDIR/build/v8/0123456789abcdef/run"
+mkdir -p "$PF_OBJ" "$PF_GEN" "$PF_RUN"
+cp "$PF_ROOT/lib.raw" "$PF_OBJ/$PF_STEM.$PF_EXT"
+cp "$PF_M/v$PF_VER/$PF_BIND" "$PF_GEN/$PF_BIND"
+# The pins for the lib this OS links, beside the seed tests' .lib pins.
+printf '%s  v%s/%s\n' "$(v8_sha256 "$PF_ROOT/lib.raw")" "$PF_VER" "$PF_LLIB" >> "$PF_ROOT/manifest.good"
+sort -u "$PF_ROOT/manifest.good" -o "$PF_ROOT/manifest.good"
+cp "$PF_ROOT/manifest.good" "$PF_ROOT/.cargo/rusty_v8-assets.sha256"
+pf_stdout(){ # pf_stdout <lib asset> <binding path> [downloaded] -- write the run's saved stdout
+  {
+    printf 'cargo:rerun-if-env-changed=RUSTY_V8_SRC_BINDING_PATH\n'
+    if [ "${3:-}" = downloaded ]; then
+      printf 'Downloading https://mirror.invalid/v%s/%s\n' "$PF_VER" "$PF_BIND"
+    else
+      printf 'Copying /seed/%s to "%s"\n' "$PF_BIND" "$2"
+    fi
+    printf 'cargo:rustc-env=RUSTY_V8_SRC_BINDING_PATH=%s\n' "$2"
+    printf 'static lib URL: https://mirror.invalid/v%s/%s.gz\n' "$PF_VER" "$1"
+  } > "$PF_RUN/stdout"
+}
+pf_stdout "$PF_LLIB" "$PF_GEN/$PF_BIND"
+
+it "v8-pin: a seeded build (lib, no receipt) is identified by its bytes, its binding by the run that compiled it"
+PF_OUT="$(pf_run -- assert_v8_linked_digests "$PF_VER" target/debug)"
+if [ "${PF_OUT##*$'\n'}" = "rc=0" ] && grep -q "^ok: linked V8 matches its pinned SHA-256: target/debug/build/gn_out/obj/$PF_STEM.$PF_EXT (v$PF_VER/$PF_LLIB)" <<<"$PF_OUT" \
+   && grep -q "^ok: V8 src_binding matches its pinned SHA-256: .*$PF_BIND" <<<"$PF_OUT"; then pass
+else fail "expected both ok lines and rc=0; got: $PF_OUT"; fi
+
+it "v8-pin: a .sum receipt disagreeing with the lib is not evidence -- the bytes decide"
+printf '%s' "https://github.com/denoland/rusty_v8/releases/download/v0.0.1/$PF_LLIB.gz" > "$PF_OBJ/$PF_STEM.sum"
+eq "$(pf_run -- assert_v8_linked_digests "$PF_VER" target/debug | tail -n1)" "rc=0"
+rm -f "$PF_OBJ/$PF_STEM.sum"
+
+it "v8-pin: a run in which build.rs downloaded its binding fails, whatever the file holds now, and names the fix"
+pf_stdout "$PF_LLIB" "$PF_GEN/$PF_BIND" downloaded
+PF_OUT="$(pf_run -- assert_v8_linked_digests "$PF_VER" target/debug)"
+case "$PF_OUT" in
+  *"DOWNLOADED its src_binding"*"cargo clean -p v8"*"rc=1") pass ;;
+  *) fail "expected a refusal naming cargo clean -p v8; got: $PF_OUT" ;;
+esac
+pf_stdout "$PF_LLIB" "$PF_GEN/$PF_BIND"
+
+it "v8-pin: the binding hashed is the one the run named, not the registry copy (a redirected path is caught)"
+printf 'pub const BINDING: u8 = 9;\n' > "$PF_ROOT/redirected.rs"
+pf_stdout "$PF_LLIB" "$PF_ROOT/redirected.rs"
+PF_OUT="$(pf_run -- assert_v8_linked_digests "$PF_VER" target/debug)"
+if [ "${PF_OUT##*$'\n'}" = "rc=1" ] && ! grep -q '^ok:' <<<"$PF_OUT" && grep -q 'redirected.rs' <<<"$PF_OUT"; then pass
+else fail "expected rc=1 naming the redirected binding; got: $PF_OUT"; fi
+pf_stdout "$PF_LLIB" "$PF_GEN/$PF_BIND"
+
+it "v8-pin: a swapped binding fails even when the lib matches"
+printf 'pub const BINDING: u8 = 2;\n' > "$PF_GEN/$PF_BIND"
+PF_OUT="$(pf_run -- assert_v8_linked_digests "$PF_VER" target/debug)"
+if [ "${PF_OUT##*$'\n'}" = "rc=1" ] && ! grep -q '^ok:' <<<"$PF_OUT"; then pass
+else fail "expected rc=1 with no ok line; got: $PF_OUT"; fi
+cp "$PF_M/v$PF_VER/$PF_BIND" "$PF_GEN/$PF_BIND"
+
+it "v8-pin: only the runs that produced this lib count -- a dir whose run built another lib cannot vouch for this one"
+pf_stdout "${PF_STEM}_release_other-triple.${PF_EXT}" "$PF_GEN/$PF_BIND"
+PF_OUT="$(pf_run -- assert_v8_linked_digests "$PF_VER" target/debug)"
+case "$PF_OUT" in
+  *"no v8 build-script output"*"rc=1") pass ;;
+  *) fail "expected a refusal for no matching run; got: $PF_OUT" ;;
+esac
+pf_stdout "$PF_LLIB" "$PF_GEN/$PF_BIND"
+
+it "v8-pin: the other OS's lib in a shared dir (WSL beside Windows) is not this build's, and is not judged"
+case "$PF_STEM" in rusty_v8) PF_OTHER="librusty_v8.a" ;; *) PF_OTHER="rusty_v8.lib" ;; esac
+printf 'some other OS built this' > "$PF_OBJ/$PF_OTHER"
+eq "$(pf_run -- assert_v8_linked_digests "$PF_VER" target/debug | tail -n1)" "rc=0"
+rm -f "$PF_OBJ/$PF_OTHER"
+
+it "v8-pin: a linked lib that is no pinned prebuilt fails, printing no ok line"
+printf 'swapped lib' > "$PF_OBJ/$PF_STEM.$PF_EXT"
+PF_OUT="$(pf_run -- assert_v8_linked_digests "$PF_VER" target/debug)"
+if [ "${PF_OUT##*$'\n'}" = "rc=1" ] && ! grep -q '^ok:' <<<"$PF_OUT" && grep -q 'no pinned' <<<"$PF_OUT"; then pass
+else fail "expected rc=1 with no ok line; got: $PF_OUT"; fi
+cp "$PF_ROOT/lib.raw" "$PF_OBJ/$PF_STEM.$PF_EXT"
+
+it "v8-pin: an output dir with no V8 lib in it fails (the gate must not pass on an empty dir)"
+mkdir -p "$PF_ROOT/target/release"
+eq "$(pf_run -- assert_v8_linked_digests "$PF_VER" target/debug target/release | tail -n1)" "rc=1"
+
+it "v8-pin: the linked-lib check refuses an environment override too"
+eq "$(pf_run RUSTY_V8_ARCHIVE=/x -- assert_v8_linked_digests "$PF_VER" target/debug | tail -n1)" "rc=1"
+
+it "v8-pin: coverage is per triple and counts the decompressed lib"
+PF_A="$(pf_run -- v8_digests_cover "$PF_VER" "$PF_T" | tail -n1)"
+grep -v " v$PF_VER/$PF_LIB\$" "$PF_ROOT/manifest.good" > "$PF_ROOT/.cargo/rusty_v8-assets.sha256"
+PF_B="$(pf_run -- v8_digests_cover "$PF_VER" "$PF_T")"
+cp "$PF_ROOT/manifest.good" "$PF_ROOT/.cargo/rusty_v8-assets.sha256"
+case "$PF_A|$PF_B" in
+  "rc=0|"*"v$PF_VER/$PF_LIB "*"rc=1") pass ;;
+  *) fail "expected full coverage to pass and a missing decompressed lib to fail; got: [$PF_A] [$PF_B]" ;;
+esac
+
+it "v8-pin: the COMMITTED manifest pins every release triple at the locked v8 version"
+PF_OUT="$(bash -c '. scripts/lib/v8-mirror.sh; v8_digests_cover "$(v8_locked_version)" \
+  x86_64-pc-windows-msvc aarch64-pc-windows-msvc aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu 2>&1; echo "rc=$?"')"
+eq "$PF_OUT" "rc=0"
+
+it "v8-pin: ci-local.sh seeds before its first cargo build step and checks the linked lib after step 5"
+PF_SEEDL="$(grep -n 'v8_seed_verified "\$V8_LOCKED"' scripts/ci-local.sh | head -n1 | cut -d: -f1)"
+PF_CLIPPY="$(grep -n '^  if cargo clippy --workspace' scripts/ci-local.sh | head -n1 | cut -d: -f1)"
+PF_BUILD="$(grep -n 'cargo build --workspace 2>&1' scripts/ci-local.sh | head -n1 | cut -d: -f1)"
+PF_CHECK="$(grep -n 'assert_v8_linked_digests "\$V8_LOCKED" "\$DEBUG_DIR"' scripts/ci-local.sh | head -n1 | cut -d: -f1)"
+if [ -n "$PF_SEEDL" ] && [ -n "$PF_CLIPPY" ] && [ -n "$PF_BUILD" ] && [ -n "$PF_CHECK" ] \
+   && [ "$PF_SEEDL" -lt "$PF_CLIPPY" ] && [ "$PF_BUILD" -lt "$PF_CHECK" ]; then pass
+else fail "seed:$PF_SEEDL clippy:$PF_CLIPPY build:$PF_BUILD check:$PF_CHECK"; fi
+
+it "v8-pin: build-remote.sh seeds in prep and checks every build that links a shipped binary"
+PF_BR="$(awk '
+  /^remote_prep\(\)/ { f = "prep" } /^run_test\(\)/ { f = "test" }
+  /^build_host_release\(\)/ { f = "host" } /^build_mac_x64\(\)/ { f = "x64" }
+  /^}/ { f = "" }
+  f == "prep" && /v8_seed_remote$/ { p = 1 }
+  f == "test" && /v8_assert_remote target\/debug/ { t = 1 }
+  f == "host" && /v8_assert_remote target\/release/ { h = 1 }
+  f == "x64" && /v8_assert_remote "\$\{v8_dirs\[@\]\}"/ { x = 1 }
+  END { print p + 0, t + 0, h + 0, x + 0 }' scripts/build-remote.sh)"
+eq "$PF_BR" "1 1 1 1"
+
+it "v8-pin: release-local.sh seeds both Windows triples before the Windows builds and checks each one before it is copied"
+# Line order, in the order the release runs them: seed, native build, its
+# check, its cp; x64 build, its check, its cp. These two builds are the
+# shipped Windows assets and no gate runs them, so nothing else covers them.
+PF_RL="$(awk '
+  /^v8_seed_verified "\$v8_build_ver" aarch64-pc-windows-msvc x86_64-pc-windows-msvc/ && !s { s = NR }
+  /^cargo build --release -p oam_cli$/ && !nb { nb = NR }
+  /^assert_v8_linked_digests "\$v8_build_ver" target\/release / && !nc { nc = NR }
+  /^cp target\/release\/oam\.exe / && !ncp { ncp = NR }
+  /cargo \+"\$pinned_rust-x86_64-pc-windows-msvc" build --release -p oam_cli/ && !xb { xb = NR }
+  /^  assert_v8_linked_digests "\$v8_build_ver" target\/x64-host\/release / && !xc { xc = NR }
+  /^  cp target\/x64-host\/release\/oam\.exe / && !xcp { xcp = NR }
+  END { print (s && s < nb && nb < nc && nc < ncp && ncp < xb && xb < xc && xc < xcp) ? "ordered" : "s=" s " nb=" nb " nc=" nc " ncp=" ncp " xb=" xb " xc=" xc " xcp=" xcp }' scripts/release-local.sh)"
+eq "$PF_RL" "ordered"
 
 # =============================================================================
 group "build-remote.sh -- gc dispatch"
@@ -7997,9 +8195,38 @@ case "\$2" in
   *) echo "ci smoke 42" ;;
 esac
 EOF
+# The build dispatch checks the V8 lib it linked against the digest pins
+# (lib/v8-mirror.sh), so the fixture carries what a real seeded build leaves: a
+# committed mirror base, a locked v8, a manifest, and -- written by the cargo
+# stub -- the static lib this OS links (v8_lib_stem: the suite's host decides
+# the name, as it does for the real check), its bytes naming the host triple,
+# plus the v8 build script's saved stdout naming the binding it compiled from
+# the fixture's cargo registry.
+mkdir -p "$MS_BR/.cargo"
+cp scripts/lib/v8-mirror.sh "$MS_BR/scripts/lib/"
+printf '[env]\nRUSTY_V8_MIRROR = "https://mirror.invalid/dl"\n' > "$MS_BR/.cargo/config.toml"
+printf '[[package]]\nname = "v8"\nversion = "1.0.0"\n' > "$MS_BR/Cargo.lock"
+MS_STEM="$(v8_lib_stem)"
+case "$MS_STEM" in rusty_v8) MS_EXT=lib ;; *) MS_EXT=a ;; esac
+MS_GEN="$MS_BR/home/.cargo/registry/src/idx/v8-1.0.0/gen"
+mkdir -p "$MS_GEN"
+for MS_T in aarch64-apple-darwin x86_64-unknown-linux-gnu; do
+  printf 'lib for %s\n' "$MS_T" > "$MS/v8lib-$MS_T"
+  printf 'binding for %s\n' "$MS_T" > "$MS_GEN/src_binding_release_$MS_T.rs"
+  printf '%s  v1.0.0/%s_release_%s.%s\n' "$(v8_sha256 "$MS/v8lib-$MS_T")" "$MS_STEM" "$MS_T" "$MS_EXT"
+  printf '%s  v1.0.0/src_binding_release_%s.rs\n' "$(v8_sha256 "$MS_GEN/src_binding_release_$MS_T.rs")" "$MS_T"
+done > "$MS_BR/.cargo/rusty_v8-assets.sha256"
 cat > "$MS_BR/bin/cargo" <<EOF
 #!/bin/bash
 mkdir -p target/release && cp "$MS_BR/oam-stub" target/release/oam && chmod +x target/release/oam
+t="\$(rustc -vV | sed -n 's/^host: //p')"
+mkdir -p target/release/build/gn_out/obj target/release/build/v8/fixture/run
+cp "$MS/v8lib-\$t" "target/release/build/gn_out/obj/$MS_STEM.$MS_EXT"
+{
+  echo "Copying /seed/src_binding_release_\$t.rs to \"$MS_GEN/src_binding_release_\$t.rs\""
+  echo "cargo:rustc-env=RUSTY_V8_SRC_BINDING_PATH=$MS_GEN/src_binding_release_\$t.rs"
+  echo "static lib URL: https://mirror.invalid/dl/v1.0.0/${MS_STEM}_release_\$t.$MS_EXT.gz"
+} > target/release/build/v8/fixture/run/stdout
 EOF
 chmod +x "$MS_BR/bin/cargo" "$MS_BR/oam-stub"
 ms_br(){  # ms_br <triple> [env...] -- run the build dispatch; MS_RC, MS_ERR
@@ -8008,7 +8235,8 @@ ms_br(){  # ms_br <triple> [env...] -- run the build dispatch; MS_RC, MS_ERR
   ms_reset
   ( cd "$MS_BR" && rm -rf dist target
     echo '# bootstrap: no pin' > scripts/mac-signing-identity.sha1
-    env HOME="$MS_BR/home" PATH="$MS_BR/bin:$PATH" "$@" bash scripts/build-remote.sh build ) >"$MS/br-out" 2>&1
+    env -u CARGO_HOME -u RUSTY_V8_MIRROR -u RUSTY_V8_ARCHIVE -u RUSTY_V8_SRC_BINDING_PATH -u V8_FROM_SOURCE -u V8_FORCE_DEBUG \
+      HOME="$MS_BR/home" PATH="$MS_BR/bin:$PATH" "$@" bash scripts/build-remote.sh build ) >"$MS/br-out" 2>&1
   MS_RC=$?
   MS_ERR="$(cat "$MS/br-out")"
 }
