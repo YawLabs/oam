@@ -11,10 +11,12 @@
 //
 // WHY THE EXPECTED ORDER IS NOT HARDCODED HERE. Node answers several of these
 // cells differently on different hosts (200 runs/cell, node v26.13.1):
-//   io-arm-busy     windows "immediate" first; macOS and Linux "t2" first
-//   timer-arm-busy  windows/macOS "immediate"; Linux "t2"
-// and on two of them oam answers the other way (immediate-arm-busy everywhere,
-// io-arm-busy on macOS and Linux -- docs/node-divergences.md #69). An earlier
+//   io-arm-busy     windows "t2" first; macOS and Linux "immediate" first
+//   timer-arm-busy  "immediate" first (macOS flips a few runs in 200)
+// and oam answers io-arm-busy "t2" first on macOS and Linux as well
+// (docs/node-divergences.md #69). What decides a busy-waiting cell is a V8 GC
+// task the busy-wait posts, which node runs in its poll phase inside a callback
+// scope whose close drains the batch (#501). An earlier
 // revision hardcoded the windows answers, so on macOS this case failed under
 // NODE and killed the mac leg of a release: node failed its own assertion,
 // while oam passed it. The differential compares this case's stdout between

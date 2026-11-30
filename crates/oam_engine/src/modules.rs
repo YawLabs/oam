@@ -2802,8 +2802,9 @@ enum LastRan {
     /// A timer, with the instant its timers phase began: the timers due by
     /// then run in that phase.
     Timer(std::time::Instant),
-    /// An immediate, with the instant its check phase began.
-    Immediate(std::time::Instant),
+    /// An immediate, with its check phase as the last insertion seq in it
+    /// (`TimerQueue::immediate_phase`).
+    Immediate(u64),
     /// An I/O callback, a V8 foreground task, or a pending callback.
     Other,
 }
@@ -3032,6 +3033,13 @@ fn pump_event_loop_inner(
                 .and_then(|queue| queue.pop_due(now))
         };
         if let Some((callback, extra)) = due {
+            let phase = match last_ran {
+                LastRan::Immediate(phase) => Some(phase),
+                _ => None,
+            };
+            let immediate_phase = tc
+                .get_slot::<crate::timers::TimerQueue>()
+                .and_then(|queue| queue.immediate_phase(phase));
             last_ran = match tc
                 .get_slot::<crate::timers::TimerQueue>()
                 .and_then(|queue| queue.popped())
@@ -3040,7 +3048,9 @@ fn pump_event_loop_inner(
                     LastRan::Timer(began) if deadline <= began => LastRan::Timer(began),
                     _ => LastRan::Timer(now),
                 },
-                Some(crate::timers::Due::Immediate { queued }) => LastRan::Immediate(queued),
+                Some(crate::timers::Due::Immediate { .. }) => {
+                    immediate_phase.map_or(LastRan::Other, LastRan::Immediate)
+                }
                 _ => LastRan::Other,
             };
             let recv: v8::Local<v8::Value> = v8::undefined(tc).into();
@@ -3086,15 +3096,47 @@ fn pump_event_loop_inner(
         // drains would otherwise run a batch a handled throw left queued
         // ahead of that timer (#399 item 8). The phase is bounded: only
         // timers due when it began belong to it.
-        if let LastRan::Timer(began) = last_ran
-            && progressed
-            && tc
-                .get_slot_mut::<crate::timers::TimerQueue>()
-                .and_then(|queue| queue.peek_due(now))
-                .is_some_and(|next| {
-                    matches!(next, crate::timers::Due::Timer { deadline } if deadline <= began)
-                })
-        {
+        //
+        // An immediate's check phase is followed by a timers phase before
+        // node reaches its poll phase again (check, closing, timers, then
+        // pending and poll), so after an immediate the V8 tasks and the op
+        // completion also wait while an immediate of the same check phase
+        // or a due timer is left. The timer is judged by the clock now, not
+        // the turn's start: node updates its loop time after the check
+        // phase, so a timer the immediate armed and then outlasted (a
+        // busy-wait) is due in that timers phase. This is what decides
+        // where a V8 task posted from inside the immediate runs -- the GC
+        // task a busy-wait's allocations post -- and with it where a batch
+        // that timer's handled throw left queued drains: node runs the task
+        // in the poll phase AFTER the timer, inside a callback scope whose
+        // close drains the batch, so the batch beats the immediate the
+        // timer queued (#501; case 690's immediate-arm-busy cell). Bounded:
+        // the check phase holds only the immediates queued when it began (by
+        // insertion seq, so one its callbacks queue starts the next phase,
+        // and an immediate that re-queues itself cannot keep the poll phase
+        // away), and the timers phase after it is bounded as above.
+        let phase_goes_on = progressed
+            && match last_ran {
+                LastRan::Timer(began) => tc
+                    .get_slot_mut::<crate::timers::TimerQueue>()
+                    .and_then(|queue| queue.peek_due(now))
+                    .is_some_and(|next| {
+                        matches!(next, crate::timers::Due::Timer { deadline } if deadline <= began)
+                    }),
+                LastRan::Immediate(phase) => {
+                    let clock = if is_replay {
+                        std::time::Instant::now() + REPLAY_CLOCK_SHIFT
+                    } else {
+                        std::time::Instant::now()
+                    };
+                    tc.get_slot_mut::<crate::timers::TimerQueue>()
+                        .is_some_and(|queue| {
+                            queue.immediate_of_phase(phase) || queue.timer_due(clock)
+                        })
+                }
+                LastRan::Entry | LastRan::Other => false,
+            };
+        if phase_goes_on {
             before_exit_emitted = false;
             continue;
         }

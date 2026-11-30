@@ -71,8 +71,15 @@ pub(crate) enum Due {
 /// microtasks after it: the phase a pending callback queued now belongs to.
 #[derive(Clone, Copy)]
 enum Running {
-    Timer { now: Instant, deadline: Instant },
-    Immediate { now: Instant },
+    Timer {
+        now: Instant,
+        deadline: Instant,
+    },
+    /// `seq`: the running immediate's own insertion seq.
+    Immediate {
+        now: Instant,
+        seq: u64,
+    },
 }
 
 pub(crate) struct TimerQueue {
@@ -194,6 +201,35 @@ impl TimerQueue {
         None
     }
 
+    /// Whether a live timer is due by `now`, whatever immediate comes first.
+    pub(crate) fn timer_due(&mut self, now: Instant) -> bool {
+        self.front_timer()
+            .is_some_and(|(deadline, _)| deadline <= now)
+    }
+
+    /// The check phase the running immediate belongs to, as the last
+    /// insertion seq in it: `phase`, the phase the previous immediate ran
+    /// in, when this one was queued within it, else a new phase holding
+    /// every immediate queued so far. A seq, not an instant: an immediate
+    /// queued by the phase's own callbacks always comes after it, whatever
+    /// the clock (replay shifts the loop's), so the phase cannot grow while
+    /// it runs. None while no immediate runs.
+    pub(crate) fn immediate_phase(&self, phase: Option<u64>) -> Option<u64> {
+        match self.running? {
+            Running::Immediate { seq, .. } => Some(match phase {
+                Some(last) if seq <= last => last,
+                _ => self.seq,
+            }),
+            Running::Timer { .. } => None,
+        }
+    }
+
+    /// Whether a live immediate of the check phase `phase` (from
+    /// [`Self::immediate_phase`]) is still waiting.
+    pub(crate) fn immediate_of_phase(&mut self, phase: u64) -> bool {
+        self.front_immediate().is_some_and(|(_, seq)| seq <= phase)
+    }
+
     /// Next deadline among live timers and immediates, or a past instant
     /// while a pending callback waits (something is runnable at once).
     pub(crate) fn next_deadline(&mut self) -> Option<Instant> {
@@ -279,12 +315,12 @@ impl TimerQueue {
         &mut self,
         now: Instant,
     ) -> Option<(v8::Global<v8::Function>, Vec<v8::Global<v8::Value>>)> {
-        let (_, _, id) = self.immediates.pop_front()?;
+        let (_, seq, id) = self.immediates.pop_front()?;
         let entry = self.active.remove(&id)?;
         if entry.is_ref {
             self.ref_count -= 1;
         }
-        self.running = Some(Running::Immediate { now });
+        self.running = Some(Running::Immediate { now, seq });
         Some((entry.callback, entry.args))
     }
 
@@ -315,7 +351,7 @@ impl TimerQueue {
     pub(crate) fn popped(&self) -> Option<Due> {
         match self.running? {
             Running::Timer { deadline, .. } => Some(Due::Timer { deadline }),
-            Running::Immediate { now } => Some(Due::Immediate { queued: now }),
+            Running::Immediate { now, .. } => Some(Due::Immediate { queued: now }),
         }
     }
 
@@ -558,7 +594,7 @@ pub(crate) fn timer_pending(
         Some(Running::Timer { now, deadline }) => {
             PendingGate::Timers(now.max(deadline + Duration::from_nanos(999_999)))
         }
-        Some(Running::Immediate { now }) => PendingGate::Immediates(now),
+        Some(Running::Immediate { now, .. }) => PendingGate::Immediates(now),
     };
     queue.pending.push_back(PendingEntry {
         callback,

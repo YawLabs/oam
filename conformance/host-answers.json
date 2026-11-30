@@ -131,8 +131,8 @@
                 "uncaughtException t1|t2|immediate"
               ],
               "node": {
-                "uncaughtException t1|immediate|t2": 167,
-                "uncaughtException t1|t2|immediate": 33
+                "uncaughtException t1|immediate|t2": 149,
+                "uncaughtException t1|t2|immediate": 51
               },
               "oam": {
                 "uncaughtException t1|immediate|t2": 200
@@ -144,13 +144,16 @@
               "armBusy": false,
               "bodyBusy": true,
               "accepted": [
+                "uncaughtException t1|immediate|t2",
                 "uncaughtException t1|t2|immediate"
               ],
               "node": {
-                "uncaughtException t1|t2|immediate": 200
+                "uncaughtException t1|t2|immediate": 196,
+                "uncaughtException t1|immediate|t2": 4
               },
               "oam": {
-                "uncaughtException t1|t2|immediate": 200
+                "uncaughtException t1|t2|immediate": 198,
+                "uncaughtException t1|immediate|t2": 2
               },
               "divergent": false
             },
@@ -159,15 +162,17 @@
               "armBusy": true,
               "bodyBusy": false,
               "accepted": [
+                "uncaughtException t1|immediate|t2",
                 "uncaughtException t1|t2|immediate"
               ],
               "node": {
                 "uncaughtException t1|t2|immediate": 200
               },
               "oam": {
-                "uncaughtException t1|t2|immediate": 200
+                "uncaughtException t1|t2|immediate": 199,
+                "uncaughtException t1|immediate|t2": 1
               },
-              "divergent": false
+              "divergent": true
             },
             "entry-both-busy": {
               "arm": "entry",
@@ -219,13 +224,16 @@
               "armBusy": true,
               "bodyBusy": false,
               "accepted": [
-                "uncaughtException t1|immediate|t2"
+                "uncaughtException t1|immediate|t2",
+                "uncaughtException t1|t2|immediate"
               ],
               "node": {
-                "uncaughtException t1|immediate|t2": 200
+                "uncaughtException t1|immediate|t2": 199,
+                "uncaughtException t1|t2|immediate": 1
               },
               "oam": {
-                "uncaughtException t1|immediate|t2": 200
+                "uncaughtException t1|immediate|t2": 196,
+                "uncaughtException t1|t2|immediate": 4
               },
               "divergent": false
             },
@@ -238,8 +246,8 @@
                 "uncaughtException t1|t2|immediate"
               ],
               "node": {
-                "uncaughtException t1|t2|immediate": 199,
-                "uncaughtException t1|immediate|t2": 1
+                "uncaughtException t1|t2|immediate": 198,
+                "uncaughtException t1|immediate|t2": 2
               },
               "oam": {
                 "uncaughtException t1|t2|immediate": 200
@@ -270,11 +278,12 @@
                 "uncaughtException t1|t2|immediate"
               ],
               "node": {
-                "uncaughtException t1|t2|immediate": 196,
-                "uncaughtException t1|immediate|t2": 4
+                "uncaughtException t1|t2|immediate": 199,
+                "uncaughtException t1|immediate|t2": 1
               },
               "oam": {
-                "uncaughtException t1|t2|immediate": 200
+                "uncaughtException t1|t2|immediate": 199,
+                "uncaughtException t1|immediate|t2": 1
               },
               "divergent": false
             },
@@ -283,17 +292,15 @@
               "armBusy": true,
               "bodyBusy": false,
               "accepted": [
-                "uncaughtException t1|immediate|t2",
                 "uncaughtException t1|t2|immediate"
               ],
               "node": {
                 "uncaughtException t1|t2|immediate": 200
               },
               "oam": {
-                "uncaughtException t1|immediate|t2": 198,
-                "uncaughtException t1|t2|immediate": 2
+                "uncaughtException t1|t2|immediate": 200
               },
-              "divergent": true
+              "divergent": false
             },
             "immediate-both-busy": {
               "arm": "immediate",
@@ -319,8 +326,8 @@
                 "uncaughtException t1|t2|immediate"
               ],
               "node": {
-                "uncaughtException t1|immediate|t2": 192,
-                "uncaughtException t1|t2|immediate": 8
+                "uncaughtException t1|immediate|t2": 187,
+                "uncaughtException t1|t2|immediate": 13
               },
               "oam": {
                 "uncaughtException t1|immediate|t2": 200
@@ -381,8 +388,8 @@
                 "uncaughtException t1|t2|immediate"
               ],
               "node": {
-                "uncaughtException t1|immediate|t2": 172,
-                "uncaughtException t1|t2|immediate": 28
+                "uncaughtException t1|immediate|t2": 135,
+                "uncaughtException t1|t2|immediate": 65
               },
               "oam": {
                 "uncaughtException t1|immediate|t2": 200

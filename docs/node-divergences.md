@@ -5243,16 +5243,58 @@ setImmediate(() => {
 
 | runtime | output | runs |
 |---|---|---|
-| node v26.13.1, windows-aarch64 | `uncaughtException t1` / `t2` / `immediate` | 30/30 |
-| oam 0.22.0, windows-aarch64 | `uncaughtException t1` / `immediate` / `t2` | 30/30 |
+| node v26.13.1, windows-aarch64 | `uncaughtException t1` / `t2` / `immediate` | 200/200 |
+| oam 0.22.0, windows-aarch64 | `uncaughtException t1` / `immediate` / `t2` | 198/200 (`t2` first 2/200) |
+| oam after #501, windows-aarch64 | `uncaughtException t1` / `t2` / `immediate` | 200/200 |
 
-Two drain sites, both read off call stacks inside the deferred tick. In the cells where the
-batch runs first, it drains at the `RunTimers` `InternalCallbackScope`'s close
-(`src/env.cc:1748`, the scope at `:1759`), before the check phase. In the cells where the
-immediate runs first, it drains instead from `processImmediate`'s `runNextTicks`
-(`lib/internal/timers.js:541`), after that immediate. oam has no equivalent of either scope
-close, so it reaches the check phase with the batch still queued and runs the immediate
-first.
+**What decides the order is a V8 GC task, not the timer's callback scope.** The busy-wait
+allocates (every `Date.now()` result is a heap number), and the scavenges it triggers post a
+V8 foreground task. node runs platform tasks from its poll phase, each inside an
+`InternalCallbackScope` (`PerIsolatePlatformData::RunForegroundTask`, `src/node_platform.cc`),
+and that scope's close is the tick point that drains the batch. Measured three ways on
+windows-aarch64 (#501):
+
+- A `node --trace-event-categories node.environment` trace of this repro: `t1` runs inside
+  `RunTimers` (its scope's close), `t2` runs after `RunTimers` has returned and before
+  `CheckImmediate`, with no traced environment event in between.
+- `node --max-semi-space-size=128 --min-semi-space-size=128` (no scavenge during the
+  busy-wait, so no task) flips `immediate-arm-busy`, `io-arm-busy` and `timer-arm-busy` all to
+  `immediate` first, 6/6 each. `--jitless` changes nothing, so it is not a compile task.
+- In the cells where the immediate runs first, the call stack inside `t2` is
+  `processImmediate` -> `runNextTicks` (`lib/internal/timers.js:541`).
+
+So a cell answers `t2` first exactly when a task posted by the busy-wait runs in a poll phase
+between the timer that left the batch and the next check phase. Where libuv puts that poll
+phase, relative to the callback that posted the task, is the whole matrix:
+
+- **Posted from an immediate** (`immediate-arm-busy`): after the check phase come closing and
+  a timers phase (where the busy-waited timer is now due) before poll, so the task runs after
+  the timer and drains the batch: `t2` first on every host.
+- **Posted from a timer** (`timer-arm-busy`): the timer it armed is not in the running
+  phase (node's `diff < msecs` list wait), so the task runs in this iteration's poll, before
+  that timer runs: `immediate` first.
+- **Posted from an I/O completion** (`io-arm-busy`): on unix libuv runs every async handle in
+  one `uv__async_io` pass, the threadpool's handle (which delivers the fs completion) before
+  the platform's. So the task runs in the same poll, before the timer: `immediate` first on
+  macOS and Linux. On Windows an async send is an IOCP packet the finished poll has already
+  dequeued past, so the task runs in the next poll, after the timer: `t2` first.
+
+**Fixed for `immediate-arm-busy`** (#501): after an immediate, the pump no longer runs V8 tasks
+or an op completion while node would still be in that check phase (an immediate queued before
+it began, bounded by insertion seq) or in the timers phase that follows it (a timer due by the
+clock after the callback). The task then runs after the timer, as in node. Re-measured
+200x on windows-aarch64: 20 cells, `immediate-arm-busy` matches; macOS and Linux need
+re-measuring on their hosts.
+
+**Still divergent: `io-arm-busy` on macOS and Linux.** Matching it means running, right after
+a completion callback, the tasks it posted -- but only for threadpool-class ops (fs,
+`dns.lookup`, crypto, async zlib). For a socket, signal or child-process callback node defers
+the task to the next poll, and a review of a blanket version found it flips orders oam matches
+today (an `Atomics.notify` from a socket callback ahead of a `setImmediate`). oam's op
+completions do not record which kind they are; the fix needs that bit set at each of the ~120
+dispatch sites in `node_ops.rs` and `ops.rs` (#503).
+
+The 20-cell matrix as measured before the fix:
 
 **The boundary is not the same on every host, and node flips on cells where nothing
 busy-waits.** A 20-cell probe (arming callback: the main script, a timer, an immediate, an
@@ -5262,7 +5304,7 @@ not) run 200x per cell per runtime on each of the three release hosts
 
 | cell | windows-aarch64 | darwin-arm64 | linux-x64 |
 |---|---|---|---|
-| `immediate-arm-busy` | node `t2` first; **oam `immediate` first** | node `t2` first; **oam `immediate` first** | node `t2` first; **oam `immediate` first** |
+| `immediate-arm-busy` | node `t2` first; **oam `immediate` first** (both `t2` first after #501) | node `t2` first; **oam `immediate` first** | node `t2` first; **oam `immediate` first** |
 | `io-arm-busy` | node `t2` first; oam `t2` first | node `immediate` first; **oam `t2` first** | node `immediate` first; **oam `t2` first** |
 | `timer-arm-busy` | both `immediate` first | node `immediate` first (196/200, `t2` 4/200); oam `immediate` first (199/200) | both `immediate` first |
 | `entry` / `io` / `tick` (nothing busy-waits) | node flips (167/33, 192/8, 172/28 immediate-first); oam `immediate` first | node `immediate` first | node `immediate` first |
@@ -5275,16 +5317,6 @@ armed from an I/O completion that busy-waits): on Windows both runtimes answer `
 not. The earlier reading of "exactly one divergent cell" was a Windows-only measurement.
 `timer-arm-busy` is additionally not deterministic on macOS (node and oam each flip a few
 runs in 200, independently).
-
-Not fixed, and no rule was found to fix it with: the pump's decision inputs at that point
-(`last_ran`, what `peek_due` returns, whether the deadline had already passed, and the kind
-of callback that armed the timer) are identical for cells node answers differently, so no
-predicate over them separates the two. `check_phase_first` in
-`crates/oam_engine/src/modules.rs` has been rewritten twice for this boundary (#493, #494)
-and each rewrite traded one wrong variant for another. Matching the cells needs the
-`InternalCallbackScope` modelled as a construct -- a scope opened per callback that drains
-the batch on close when a tick was already scheduled when it opened -- not a further
-condition on the existing check.
 
 `conformance/cases/690-deferred-tick-batch-vs-immediate.mjs` asserts every cell the host it
 runs on accepts, read from `conformance/host-answers.json` (the per-host measured answer
