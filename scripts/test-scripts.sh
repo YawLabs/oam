@@ -4248,6 +4248,8 @@ cat > "$MX_REPORT" <<'JSON'
     { "name": "fetch", "state": "upstream", "why": "node refused the call too" },
     { "name": "redis", "state": "skip", "why": "no redis-server" },
     { "name": "puppeteer", "state": "demoted", "why": "Failed to launch!\n\n\nTROUBLESHOOTING: x\n; both" },
+    { "name": "crlf", "state": "upstream", "why": "first\r\nsecond\r\n" },
+    { "name": "blank", "state": "skip", "why": "  \n\t \r\n" },
     { "name": "ctxlint", "state": "boot", "why": "boot-only by design" }
   ]
 }
@@ -4260,8 +4262,12 @@ elif ! grep -qx 'warn NOT EXERCISED on this build: redis (SKIP: no redis-server)
   fail "the skipped redis row was not named on its own line:$(printf '\n%s' "$MX_OUT")"
 elif ! grep -qx 'warn NOT EXERCISED on this build: puppeteer (DEMOTED: Failed to launch! TROUBLESHOOTING: x ; both)' <<<"$MX_OUT"; then
   fail "a multi-line reason was not folded onto its row's one line:$(printf '\n%s' "$MX_OUT")"
-elif [ "$(grep -c 'NOT EXERCISED' <<<"$MX_OUT")" != 3 ]; then
-  fail "expected exactly three NOT EXERCISED lines:$(printf '\n%s' "$MX_OUT")"
+elif ! grep -qx 'warn NOT EXERCISED on this build: crlf (UPSTREAM: first second)' <<<"$MX_OUT"; then
+  fail "a CRLF reason was not folded onto its row's one line:$(printf '\n%s' "$MX_OUT")"
+elif ! grep -qx 'warn NOT EXERCISED on this build: blank (SKIP)' <<<"$MX_OUT"; then
+  fail "a whitespace-only reason left a dangling separator:$(printf '\n%s' "$MX_OUT")"
+elif [ "$(grep -c 'NOT EXERCISED' <<<"$MX_OUT")" != 5 ]; then
+  fail "expected exactly five NOT EXERCISED lines:$(printf '\n%s' "$MX_OUT")"
 elif grep -qE 'NOT EXERCISED.*(memory|ctxlint)' <<<"$MX_OUT"; then
   fail "a verified or boot-only row was named as not exercised:$(printf '\n%s' "$MX_OUT")"
 elif grep -q '^fail' <<<"$MX_OUT"; then

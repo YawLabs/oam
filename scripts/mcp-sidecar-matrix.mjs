@@ -2525,6 +2525,22 @@ async function selfTest() {
           "upstream",
           "any other identical failure is still the sidecar's",
         );
+        // Demotion needs BOTH arms to read as the browser. A launch failure
+        // only oam reports, beside a node that failed some other way, is not
+        // the box -- whatever it is, the environment does not excuse it.
+        assertDeep(
+          classifyCall({ ok: false, why: launch }, { ok: false, why: "tool reported an error: boom" }, false, unavailable).state,
+          "upstream",
+          "an oam launch failure beside a different node failure is never demoted",
+        );
+        // puppeteer's other launch failure: a browser that started and never
+        // printed its DevTools endpoint (the launch timeout's own words).
+        const hung = "puppeteer_navigate (setup): tools/call error: Timed out after 30000 ms while waiting for the WS endpoint URL to appear in stdout!";
+        assertDeep(
+          classifyCall({ ok: false, why: hung }, { ok: false, why: hung }, false, unavailable).state,
+          "demoted",
+          "a browser that hangs at launch under both runtimes is the box too",
+        );
       },
     },
     {
@@ -2568,10 +2584,85 @@ async function selfTest() {
           [
             callVerdict({ result: { isError: true, content: [{ type: "text", text: "\n\nboom\nstack" }] } }, () => null).why,
             callVerdict({ result: { isError: true, content: [] } }, () => null).why,
+            callVerdict({ result: { isError: true, content: [{ type: "text", text: "  \n \t\n" }] } }, () => null).why,
           ],
-          ["tool reported an error: boom", "tool reported an error: (no text)"],
+          ["tool reported an error: boom", "tool reported an error: (no text)", "tool reported an error: (no text)"],
           "a tool's error text is named by its first non-blank line",
         );
+      },
+    },
+    {
+      name: "a boot-time JSON-RPC error reaches the verdict on one line, from a live stdio server",
+      async run() {
+        // A stand-in server that answers initialize -- or, past it, tools/list
+        // -- with a multi-line JSON-RPC error, the shape puppeteer's launch
+        // error has. Driven through probe, which is where these two reasons
+        // are built; no other test reaches them.
+        const failOn = [
+          "const failOn = process.argv[1];",
+          'let buf = "";',
+          'process.stdin.on("data", (d) => {',
+          "  buf += d;",
+          '  const lines = buf.split("\\n");',
+          "  buf = lines.pop();",
+          "  for (const line of lines) {",
+          "    if (!line.trim()) continue;",
+          "    const m = JSON.parse(line);",
+          "    if (m.id === undefined) continue;",
+          '    const send = (o) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, ...o }) + "\\n");',
+          '    if (m.method === failOn) send({ error: { code: -32603, message: "Failed!\\n\\n\\nTROUBLESHOOTING: x\\n" } });',
+          '    else if (m.method === "initialize") send({ result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "stand-in", version: "0" } } });',
+          "  }",
+          "});",
+        ].join("\n");
+        const env = { ...process.env, NO_COLOR: "1" };
+        const atInit = await probe("node", "-e", { env, scriptArgs: [failOn, "initialize"], call: null, ctx: {} });
+        const atList = await probe("node", "-e", { env, scriptArgs: [failOn, "tools/list"], call: null, ctx: {} });
+        assertDeep(
+          [atInit.ok, atInit.why, atList.ok, atList.why],
+          [false, "initialize error: Failed! TROUBLESHOOTING: x", false, "tools/list error: Failed! TROUBLESHOOTING: x"],
+          "both boot-time error reasons fold onto one line",
+        );
+      },
+    },
+    {
+      name: "runBounded under a shell hands node one command line, and every quoted argument arrives whole",
+      async run() {
+        // node joins a shell command's args itself and warns DEP0190 when
+        // handed them apart; runBounded hands it the joined line. Recorded at
+        // the spawn seam, because the warning alone is a weak oracle: node
+        // emits each deprecation once per process, so an earlier emitter
+        // would hide a regression here.
+        const seen = [];
+        const spawnFn = (file, argv, opts) => {
+          seen.push({ file, argv, shell: opts.shell });
+          return spawn(file, argv, opts);
+        };
+        const warnings = [];
+        const onWarning = (w) => warnings.push(w.code ?? w.name);
+        process.on("warning", onWarning);
+        try {
+          // Double quotes hold the spaces for cmd.exe and /bin/sh alike; the
+          // program and the path hold no quote, $, % or backquote.
+          const printArgv = "process.stdout.write(JSON.stringify(process.argv.slice(1)))";
+          const spaced = join(tmpdir(), "oam matrix", "a b");
+          const r = await runBounded(`"${process.execPath}"`, ["-e", `"${printArgv}"`, `"${spaced}"`, "plain"], {
+            timeoutMs: 30_000,
+            shell: true,
+            spawnFn,
+          });
+          // A warning is emitted on a later tick.
+          await new Promise((resolveTurn) => setImmediate(resolveTurn));
+          assertDeep(JSON.parse(r.stdout || "null"), [spaced, "plain"], "each quoted argument reaches the program as one argument");
+        } finally {
+          process.off("warning", onWarning);
+        }
+        assertDeep(
+          [seen.length, seen[0]?.argv, seen[0]?.shell, typeof seen[0]?.file],
+          [1, [], true, "string"],
+          "under a shell, the spawn gets one joined command line and no separate args",
+        );
+        assertDeep(warnings.includes("DEP0190"), false, "and node does not warn DEP0190 for it");
       },
     },
     {
