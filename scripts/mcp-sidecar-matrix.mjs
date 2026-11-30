@@ -366,6 +366,13 @@ const SIDECARS = [
         /Failed to launch the browser process|while waiting for the WS endpoint/.test(why)
           ? "the browser on this box did not start under either runtime"
           : false,
+      // What the browser itself does, asked once the oam arm's launch failed
+      // that way (whatever the verdict). puppeteer's error carries only the
+      // browser's stderr, and on the v0.22.0 gate the browser printed nothing,
+      // so the row could not say whether it crashed, exited cleanly, or hung.
+      // The matrix starts it directly and records exactly that (launchProbe).
+      diagnose: (ctx) =>
+        launchProbe(ctx.browser.path, { profileDir: ctx.profileDir }).then((r) => describeLaunch(r, basename(ctx.browser.path))),
       // Evaluated IN the page, so the answer can only come from a browser that
       // loaded the fixture -- a navigate reply alone is a status line.
       tool: "puppeteer_evaluate",
@@ -2544,6 +2551,111 @@ async function selfTest() {
       },
     },
     {
+      name: "launchProbe says what the browser did when started directly: exited (code, output), started, hung, or never spawned",
+      async run() {
+        // node stands in for the browser: launchProbe's `args` go before the
+        // browser flags, so `-e <code> --` runs and the flags land in argv.
+        const dir = join(tmpdir(), `oam-matrix-launch-probe-${process.pid}`);
+        const as = (code, opts = {}) => launchProbe(process.execPath, { args: ["-e", code, "--"], profileDir: dir, ...opts });
+        try {
+          const silent = await as("process.exit(0)");
+          assertDeep(
+            [silent.kind, silent.code, silent.output],
+            ["exited", 0, []],
+            "a browser that exits cleanly and says nothing -- the v0.22.0 shape -- is reported as exactly that",
+          );
+          assertDeep(
+            describeLaunch(silent, "msedge.exe").replace(/after \d+ ms/, "after N ms"),
+            "a direct launch of msedge.exe exited with code 0 after N ms, printing nothing",
+            "and worded as one clause for the row",
+          );
+          const said = await as("console.error('first'); console.error('ERROR: cannot open profile'); process.exit(3)");
+          assertDeep(
+            [said.kind, said.code, said.output],
+            ["exited", 3, ["first", "ERROR: cannot open profile"]],
+            "what it printed before exiting is kept, both streams, last lines",
+          );
+          // Every case below that leaves something running checks it is gone
+          // once the probe settles -- the promise is the end of the tree.
+          let upPid = null;
+          const up = await as("console.error('DevTools listening on ws://127.0.0.1:9/devtools/browser/x'); setInterval(() => {}, 1000)", {
+            endTree: (child) => {
+              upPid = child.pid;
+              return endLaunchTree(child);
+            },
+          });
+          assertDeep(
+            [up.kind, upPid !== null && !pidAlive(upPid), describeLaunch(up, "b").includes("so it did not fail outside puppeteer")],
+            ["started", true, true],
+            "a browser that reaches its DevTools endpoint is started, said so, and is gone when the probe settles",
+          );
+          let hungPid = null;
+          const hung = await as("setInterval(() => {}, 1000)", {
+            timeoutMs: 1_500,
+            endTree: (child) => {
+              hungPid = child.pid;
+              return endLaunchTree(child);
+            },
+          });
+          assertDeep(
+            [hung.kind, hungPid !== null && !pidAlive(hungPid), describeLaunch(hung, "b").replace(/\d+ ms/, "N ms")],
+            ["hung", true, "a direct launch of b neither started nor exited within N ms, printing nothing"],
+            "one that neither starts nor exits is hung at the bound, and ended",
+          );
+          // The hand-off: the root starts a process that keeps running (and
+          // keeps the pipes), then exits. The probe reports the root's exit
+          // and must still end what it left behind. On Windows the stand-in's
+          // child breaks away (detached): libuv puts every child it spawns in
+          // a kill-on-close job, so a node grandchild would die with the
+          // stand-in -- a browser's would not. Off Windows it stays in the
+          // stand-in's process group, which is what the probe kills.
+          const handOff = await as(
+            "const c = require('child_process').spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'inherit', detached: process.platform === 'win32', windowsHide: true }); console.error('grandchild ' + c.pid); setTimeout(() => process.exit(0), 200)",
+          );
+          const grandchild = Number((handOff.output.join(" ").match(/grandchild (\d+)/) ?? [])[1]);
+          assertDeep(
+            [handOff.kind, handOff.code, grandchild > 0, pidAlive(grandchild)],
+            ["exited", 0, true, false],
+            "a browser that hands off and exits is reported as exiting, and the process it handed off to is ended too",
+          );
+          const none = await launchProbe(join(dir, "no-such-browser.exe"), { profileDir: dir });
+          assertDeep(
+            [none.kind, typeof none.error, describeLaunch(none, "x").startsWith("a direct launch of x could not be spawned (")],
+            ["spawn-error", "string", true],
+            "a browser path that cannot be run is a spawn error, not a crash of the matrix",
+          );
+          writeFileSync(join(dir, "a-file"), "");
+          const noProfile = await launchProbe(process.execPath, { args: ["-e", "process.exit(0)", "--"], profileDir: join(dir, "a-file") });
+          assertDeep(
+            [noProfile.kind, describeLaunch(noProfile, "x").includes("was not attempted: its profile directory could not be created")],
+            ["profile-error", true],
+            "a profile the matrix cannot create is said to be that, never a browser that failed to start",
+          );
+          // The entry's own closure, end to end, with node as the "browser":
+          // node refuses the browser's first flag (bad option, exit 9).
+          const { diagnose } = SIDECARS.find((s) => s.name === "puppeteer").call;
+          const clause = await diagnose({ browser: { path: process.execPath }, profileDir: join(dir, "diagnose") });
+          assertDeep(
+            [clause.startsWith(`a direct launch of ${basename(process.execPath)} exited with code 9 after `), clause.includes("bad option: ")],
+            [true, true],
+            "puppeteer's diagnose launches the row's browser and words what it did as one clause",
+          );
+        } finally {
+          rmSync(dir, { recursive: true, force: true, maxRetries: 2 });
+        }
+        assertDeep(
+          [exitText(3221225477, null), exitText(-1073741819, null), exitText(null, "SIGKILL"), exitText(1, null)],
+          ["with code 0xC0000005 (3221225477)", "with code 0xC0000005 (3221225477)", "on signal SIGKILL", "with code 1"],
+          "a Windows NTSTATUS is given in hex as well, whichever sign node reports it with",
+        );
+        assertDeep(
+          lastLines(`a\r\n\n  b  \n${"x".repeat(250)}\n`, 2),
+          ["b", `${"x".repeat(200)}...`],
+          "output is the last non-blank lines, trimmed, long ones cut",
+        );
+      },
+    },
+    {
       name: "postgres's bytea passes only in 0.14.2's \\x hex",
       run() {
         const { expect } = SIDECARS.find((s) => s.name === "postgres").call;
@@ -3085,6 +3197,10 @@ async function selfTest() {
           // verdict, not filed as upstream on the oam arm's word alone.
           ["staleVerdict(oam, control, refused)", 1],
           ["classifyCall(oam.call, nodeVerdict,", 1],
+          // An environment-shaped oam failure asks the entry's own probe, and
+          // only then (puppeteer: the browser started directly).
+          ["if (call.diagnose && !oam.call.ok && call.unavailable?.(oam.call.why)) {", 1],
+          ['await call.diagnose(ctxFor("diagnose"))', 1],
           // Every row's bin, a damaged install's SKIP included, comes from binFor.
           ["const bin = binFor(s.pkg, installErrors, damaged, rebuilt, resolveBin);", 1],
           // And every row's record of the install scripts it skipped.
@@ -4782,6 +4898,160 @@ function tcpPreflight(url, defaultPort, timeoutMs = 1_500) {
   });
 }
 
+// How long launchProbe gives the browser to print its DevTools endpoint: what
+// puppeteer itself allows (its launch `timeout` default).
+const LAUNCH_PROBE_MS = 30_000;
+// How long launchProbe waits after the browser's exit for the rest of what it
+// printed. A Chromium that hands off to a process it started can leave that
+// process holding the pipes, so this is a bound, not a wait for 'close'.
+const LAUNCH_DRAIN_MS = 1_000;
+
+/** The last `n` non-blank lines of `text`, trimmed, each cut to 200 chars. */
+function lastLines(text, n = 3) {
+  return String(text ?? "")
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .slice(-n)
+    .map((l) => (l.length > 200 ? `${l.slice(0, 200)}...` : l));
+}
+
+/** Start a Chromium-family browser the way puppeteer does for the row --
+ *  headless, a profile of its own, a DevTools port the OS picks -- and report
+ *  what it did: `{ kind: "started" }` once it prints "DevTools listening on
+ *  ws://", `{ kind: "exited", code, signal }` when it exits first,
+ *  `{ kind: "hung" }` when it does neither within `timeoutMs`,
+ *  `{ kind: "spawn-error", error }` when it cannot be started, and
+ *  `{ kind: "profile-error", error }` when the profile directory cannot be
+ *  created (nothing is spawned). Every result carries `ms` (since the spawn,
+ *  up to the event that decided it) and `output` (lastLines of stdout+stderr).
+ *
+ *  Whatever the result, nothing it started outlives it: the promise settles
+ *  only after `endTree` has ended the browser and everything under it --
+ *  including a process it handed off to before exiting, which is exactly the
+ *  shape a Chromium that forwards to another instance takes. Never rejects.
+ *  `args` go before the browser's own flags: the self-test hands node a
+ *  stand-in script there. */
+function launchProbe(cmd, { args = [], profileDir, timeoutMs = LAUNCH_PROBE_MS, drainMs = LAUNCH_DRAIN_MS, endTree = endLaunchTree } = {}) {
+  return new Promise((resolveP) => {
+    const t0 = Date.now();
+    let out = "";
+    let decided = null;
+    let timer = null;
+    let drain = null;
+    let child = null;
+    // First event wins; the tree is ended before the promise settles, so a
+    // caller that moves on to the next row leaves no browser behind.
+    const decide = (r) => {
+      if (decided) return;
+      decided = { ...r, ms: r.ms ?? Date.now() - t0 };
+      clearTimeout(timer);
+      clearTimeout(drain);
+      const done = () => {
+        child?.stdout?.destroy();
+        child?.stderr?.destroy();
+        resolveP({ ...decided, output: lastLines(out) });
+      };
+      if (!child?.pid) return done();
+      Promise.resolve()
+        .then(() => endTree(child))
+        .catch(() => {})
+        .finally(done);
+    };
+    const argv = [
+      ...args,
+      "--headless",
+      "--remote-debugging-port=0",
+      `--user-data-dir=${profileDir}`,
+      "--no-first-run",
+      "--no-default-browser-check",
+      "about:blank",
+    ];
+    // Its own result: a profile the matrix could not make is not the browser
+    // failing to start, and must not read as one.
+    try {
+      mkdirSync(profileDir, { recursive: true });
+    } catch (e) {
+      decide({ kind: "profile-error", error: e.code ?? e.message, ms: 0 });
+      return;
+    }
+    try {
+      // Its own process group off Windows, so the whole tree can be ended
+      // after the root is gone (orphans are re-parented there; Windows keeps
+      // their parent id, which endLaunchTree walks instead).
+      child = spawn(cmd, argv, { stdio: ["ignore", "pipe", "pipe"], windowsHide: true, detached: process.platform !== "win32" });
+    } catch (e) {
+      child = null;
+      decide({ kind: "spawn-error", error: e.code ?? e.message, ms: 0 });
+      return;
+    }
+    const onData = (d) => {
+      out += d;
+      if (/DevTools listening on ws:\/\//.test(out)) decide({ kind: "started" });
+    };
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", onData);
+    child.stderr.on("data", onData);
+    child.once("error", (e) => decide({ kind: "spawn-error", error: e.code ?? e.message }));
+    child.once("exit", (code, signal) => {
+      const r = { kind: "exited", code, signal, ms: Date.now() - t0 };
+      // The pipes may still hold the last of what it printed -- or be held
+      // open by a process it handed off to, hence the bound.
+      child.once("close", () => decide(r));
+      drain = setTimeout(() => decide(r), drainMs);
+    });
+    timer = setTimeout(() => decide({ kind: "hung" }), timeoutMs);
+  });
+}
+
+/** End a launchProbe child and everything it started, whether or not the
+ *  root is still running. POSIX: the child leads its own process group, so
+ *  the group is killed (orphans included). Windows: the root's descendants
+ *  are found by parent id -- an orphan keeps its dead parent's id -- and
+ *  each is ended, then the root if it is still there. */
+async function endLaunchTree(child) {
+  if (process.platform !== "win32") {
+    try {
+      process.kill(-child.pid, "SIGKILL");
+    } catch {
+      // The group is already gone.
+    }
+    return;
+  }
+  const tree = (await descendants(child.pid)) ?? [];
+  for (const p of tree) {
+    spawnSync("taskkill", ["/pid", String(p.pid), "/T", "/F"], { windowsHide: true, stdio: "ignore" });
+  }
+  if (child.exitCode === null && child.signalCode === null) await killTree(child.pid);
+}
+
+/** An exit code as a reader can look it up: a Windows NTSTATUS (0xC0000005,
+ *  0xC0000409, ...) reaches node as a large unsigned number, so anything past
+ *  255 is also given in hex. */
+function exitText(code, signal) {
+  if (code === null || code === undefined) return `on signal ${signal ?? "unknown"}`;
+  const u = code >>> 0;
+  return u > 255 ? `with code 0x${u.toString(16).toUpperCase()} (${u})` : `with code ${code}`;
+}
+
+/** launchProbe's result as one clause for a row's reason. */
+function describeLaunch(r, name) {
+  const said = r.output?.length ? `, last output: "${r.output.join(" | ")}"` : ", printing nothing";
+  switch (r.kind) {
+    case "started":
+      return `a direct launch of ${name} started (DevTools listening after ${r.ms} ms), so it did not fail outside puppeteer`;
+    case "exited":
+      return `a direct launch of ${name} exited ${exitText(r.code, r.signal)} after ${r.ms} ms${said}`;
+    case "hung":
+      return `a direct launch of ${name} neither started nor exited within ${r.ms} ms${said}`;
+    case "profile-error":
+      return `a direct launch of ${name} was not attempted: its profile directory could not be created (${r.error})`;
+    default:
+      return `a direct launch of ${name} could not be spawned (${r.error})`;
+  }
+}
+
 /** A Chromium-family browser already on this box, for the two browser
  *  sidecars. Neither downloads one here: that download is exactly what failed
  *  puppeteer's install, and it would test the download rather than oam. */
@@ -5012,6 +5282,15 @@ for (const s of selected) {
     oam.left,
     control.left,
   );
+  // A failure the entry reads as the environment's gets the entry's own probe
+  // of that environment appended (puppeteer: what the browser does when
+  // started directly). Keyed on the oam arm's failure, not on the verdict: a
+  // FAIL that is oam's still benefits from knowing the browser itself starts.
+  if (call.diagnose && !oam.call.ok && call.unavailable?.(oam.call.why)) {
+    progress(`  ${s.name.padEnd(12)} diagnosing...`);
+    const found = await call.diagnose(ctxFor("diagnose"));
+    if (found) v.why = `${v.why}; ${found}`;
+  }
   // A verified row whose node control failed compared nothing (classifyCall
   // returns before the byte comparison), so it must not claim it did.
   const detail =
