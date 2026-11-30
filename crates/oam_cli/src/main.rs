@@ -2424,9 +2424,8 @@ fn drain_loader_warnings_on_hard_exit(json: bool) {
 
 /// `oam install`: frozen-lockfile package install from package-lock.json v3.
 fn install_command(frozen_lockfile: bool, precompile: bool, json: bool) -> ExitCode {
-    // Walk upward from cwd to find the directory containing package-lock.json.
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let project_dir = find_project_dir(&cwd, "package-lock.json").unwrap_or(cwd);
+    let project_dir = project_root(&cwd);
 
     let result = oam_loader::install::install(&project_dir, frozen_lockfile, precompile);
     // Deferred loader warnings queued during the install (a package tsconfig
@@ -2496,9 +2495,7 @@ fn install_command(frozen_lockfile: bool, precompile: bool, json: bool) -> ExitC
 fn trust_command(action: &TrustAction) -> ExitCode {
     use oam_loader::trust::TrustConfig;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
-    let project_dir = find_project_dir(&cwd, "package.json")
-        .or_else(|| find_project_dir(&cwd, "package-lock.json"))
-        .unwrap_or(cwd);
+    let project_dir = project_root(&cwd);
 
     match action {
         TrustAction::Add { package, global } => {
@@ -3127,6 +3124,22 @@ fn is_trace_require_module_value(value: &str) -> bool {
 
 /// Walk upward from `start` looking for a directory that contains the FILE
 /// `target`.
+/// The project `oam install` and `oam trust` act on: the nearest directory
+/// at or above `cwd` holding a package.json -- npm's project root -- and only
+/// when no package.json exists anywhere above, the nearest one holding a
+/// package-lock.json (a lockfile-only checkout); else `cwd` itself.
+///
+/// The package.json comes first so the walk stops at the project. Searching
+/// for the lockfile alone climbed past a project that has none: `oam install`
+/// there installed whatever lockfile an ancestor held (a stray one in the
+/// temp dir, a home directory's) and wrote its node_modules up there, where
+/// `npm ci` fails in the project for want of a lockfile.
+fn project_root(cwd: &Path) -> PathBuf {
+    find_project_dir(cwd, "package.json")
+        .or_else(|| find_project_dir(cwd, "package-lock.json"))
+        .unwrap_or_else(|| cwd.to_path_buf())
+}
+
 fn find_project_dir(start: &Path, target: &str) -> Option<PathBuf> {
     let mut dir = Some(start.to_path_buf());
     while let Some(current) = dir {
