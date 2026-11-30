@@ -24,6 +24,27 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
 
 ## [Unreleased]
 
+### Changed
+
+- **V8 15.0.245.2 -> 15.0.245.89, built by YawLabs.** oam now links V8 15.0.245.89: upstream
+  15.0.245.2 plus the 180 backports V8 has landed on its 15.0 branch since, mostly security
+  and stability fixes. The library is built by YawLabs from upstream sources and published as
+  a release of [YawLabs/oam_v8](https://github.com/YawLabs/oam_v8), oam's fork of the rusty_v8
+  bindings (a git dependency on tag `v150.89.0`; the library target is still `v8`). Every source
+  and prebuilt the build fetches comes from YawLabs repositories: no Deno-owned repository or
+  release is in the build path any more, and the `YawLabs/rusty_v8` mirror of denoland's
+  v150.0.0 release is retired. The prebuilt's bytes stay pinned in
+  `.cargo/rusty_v8-assets.sha256`, and `scripts/v8-asset-digests.sh` now cross-checks each
+  asset against the release's own `SHA256SUMS` and GitHub's per-asset digest.
+- **`process.versions.v8` is `15.0.245.89-oam`** (was `15.0.245.2-rusty`): the suffix names who
+  built the library. `v8.cachedDataVersionTag()` changes with it, and so does V8's own code-cache
+  version tag, which oam folds into every bytecode-cache key: blobs cached by an earlier oam
+  stop matching and are recompiled once on first use (never deserialized into the new
+  engine), and a `NODE_COMPILE_CACHE` / `module.enableCompileCache()` directory gets a fresh
+  `oam-v<ver>-<arch>-<tag>` subdirectory. No action is needed.
+- **Building oam on Windows needs `git config --global core.longpaths true`.** The oam_v8 git
+  checkout holds paths longer than MAX_PATH, which cargo's libgit2 writes only with that setting.
+
 ### Fixed
 
 **Release and CI scripts**

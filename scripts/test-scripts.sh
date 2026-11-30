@@ -1745,9 +1745,36 @@ it "v8-mirror: no config and no env is a plain failure, not a fallback"
 MB_OUT="$(cd "$SUITE_TMP" && unset RUSTY_V8_MIRROR; v8_mirror_base; echo "rc=$?")"
 eq "$MB_OUT" "rc=1"
 
-it "v8-mirror: the locked version is read from Cargo.lock's v8 stanza"
+it "v8-mirror: the locked version is read from Cargo.lock's binding-crate stanza"
 LV_OUT="$(v8_locked_version "$REPO_DIR/Cargo.lock")"
-eq "$LV_OUT" "$(awk '/^name = "v8"$/{f=1;next} f && /^version = "/{gsub(/version = "|"/,"");print;exit}' "$REPO_DIR/Cargo.lock")"
+eq "$LV_OUT" "$(awk '/^name = "(oam_)?v8"$/{f=1;next} f && /^version = "/{gsub(/version = "|"/,"");print;exit}' "$REPO_DIR/Cargo.lock")"
+
+it "v8-mirror: the binding crate is oam_v8 (oam's fork; library target still v8)"
+printf '[[package]]\nname = "other"\nversion = "9.9.9"\n\n[[package]]\nname = "oam_v8"\nversion = "150.0.0"\n' > "$SUITE_TMP/oam-v8.lock"
+eq "$(v8_locked_package "$SUITE_TMP/oam-v8.lock") $(v8_locked_version "$SUITE_TMP/oam-v8.lock")" "oam_v8 150.0.0"
+
+it "v8-mirror: a pre-switch lock (crates.io v8) is still read"
+printf '[[package]]\nname = "v8"\nversion = "149.1.0"\n' > "$SUITE_TMP/legacy-v8.lock"
+eq "$(v8_locked_package "$SUITE_TMP/legacy-v8.lock") $(v8_locked_version "$SUITE_TMP/legacy-v8.lock")" "v8 149.1.0"
+
+it "v8-mirror: a lock with BOTH v8 and oam_v8 is refused (two V8s; the mirror version would be a guess)"
+cat "$SUITE_TMP/oam-v8.lock" "$SUITE_TMP/legacy-v8.lock" > "$SUITE_TMP/both-v8.lock"
+LV_OUT="$(v8_locked_version "$SUITE_TMP/both-v8.lock" 2>&1; echo "rc=$?")"
+case "$LV_OUT" in
+  *"locks both v8 and oam_v8"*"rc=1") pass ;;
+  *) fail "expected a refusal naming both crates; got: $LV_OUT" ;;
+esac
+
+it "v8-mirror: build-script outputs are found under both package names (oam_v8 and pre-switch v8)"
+BO_DIR="$SUITE_TMP/build-outputs"
+mkdir -p "$BO_DIR/build/oam_v8/aaaa/run" "$BO_DIR/build/oam_v8-bbbb" "$BO_DIR/build/v8/cccc/run" "$BO_DIR/build/v8-dddd" "$BO_DIR/build/not_v8/eeee/run"
+: > "$BO_DIR/build/oam_v8/aaaa/run/stdout"; : > "$BO_DIR/build/oam_v8-bbbb/output"
+: > "$BO_DIR/build/v8/cccc/run/stdout"; : > "$BO_DIR/build/v8-dddd/output"; : > "$BO_DIR/build/not_v8/eeee/run/stdout"
+BO_OUT="$(v8_build_outputs "$BO_DIR")"
+eq "${BO_OUT//"$BO_DIR/"/}" "build/oam_v8/aaaa/run/stdout
+build/oam_v8-bbbb/output
+build/v8/cccc/run/stdout
+build/v8-dddd/output"
 
 it "v8-mirror: a lockfile without a v8 stanza fails instead of yielding a garbage URL"
 printf '[[package]]\nname = "other"\nversion = "1.2.3"\n' > "$SUITE_TMP/no-v8.lock"
@@ -1755,9 +1782,9 @@ LV_OUT="$(v8_locked_version "$SUITE_TMP/no-v8.lock"; echo "rc=$?")"
 eq "$LV_OUT" "rc=1"
 
 it "v8-mirror: per-target asset URLs are the lib.gz + src_binding pair v8 fetches, under the committed base"
-AU_OUT="$(cd "$SUITE_TMP/mirror-base" && unset RUSTY_V8_MIRROR; v8_mirror_asset_urls 150.0.0 x86_64-pc-windows-msvc aarch64-unknown-linux-gnu)"
+AU_OUT="$(cd "$SUITE_TMP/mirror-base" && unset RUSTY_V8_MIRROR; v8_mirror_asset_urls 150.0.0 x86_64-pc-windows-msvc x86_64-unknown-linux-gnu)"
 eq "${AU_OUT//$'\n'/ | }" \
-  "https://example.invalid/releases/download/v150.0.0/rusty_v8_release_x86_64-pc-windows-msvc.lib.gz | https://example.invalid/releases/download/v150.0.0/src_binding_release_x86_64-pc-windows-msvc.rs | https://example.invalid/releases/download/v150.0.0/librusty_v8_release_aarch64-unknown-linux-gnu.a.gz | https://example.invalid/releases/download/v150.0.0/src_binding_release_aarch64-unknown-linux-gnu.rs"
+  "https://example.invalid/releases/download/v150.0.0/rusty_v8_release_x86_64-pc-windows-msvc.lib.gz | https://example.invalid/releases/download/v150.0.0/src_binding_release_x86_64-pc-windows-msvc.rs | https://example.invalid/releases/download/v150.0.0/librusty_v8_release_x86_64-unknown-linux-gnu.a.gz | https://example.invalid/releases/download/v150.0.0/src_binding_release_x86_64-unknown-linux-gnu.rs"
 
 it "v8-mirror: asset URLs refuse, with the reason on stderr and nothing on stdout, when the env overrides the committed base"
 AU_OUT="$(cd "$SUITE_TMP/mirror-base" && RUSTY_V8_MIRROR="https://m.invalid/dl" v8_mirror_asset_urls 150.0.0 x86_64-pc-windows-msvc 2>/dev/null; echo "rc=$?")"
@@ -1812,8 +1839,8 @@ PF_SEED="$PF_ROOT/home/.rusty_v8/$(v8_seed_name "$PF_BASE/v$PF_VER/$PF_LIB.gz")"
 PF_SEED_BIND="$PF_ROOT/home/.rusty_v8/$(v8_seed_name "$PF_BASE/v$PF_VER/$PF_BIND")"
 
 it "v8-pin: the seed file name is build.rs's replace_non_alphanumeric(url)"
-eq "$(v8_seed_name 'https://github.com/YawLabs/rusty_v8/releases/download/v150.0.0/rusty_v8_release_x86_64-pc-windows-msvc.lib.gz')" \
-  "https___github_com_YawLabs_rusty_v8_releases_download_v150_0_0_rusty_v8_release_x86_64_pc_windows_msvc_lib_gz"
+eq "$(v8_seed_name 'https://github.com/YawLabs/oam_v8/releases/download/v150.89.0/rusty_v8_release_x86_64-pc-windows-msvc.lib.gz')" \
+  "https___github_com_YawLabs_oam_v8_releases_download_v150_89_0_rusty_v8_release_x86_64_pc_windows_msvc_lib_gz"
 
 it "v8-pin: a verified fetch is placed where build.rs looks, byte for byte"
 PF_OUT="$(pf_run -- v8_seed_verified "$PF_VER" "$PF_T")"
@@ -1883,8 +1910,8 @@ case "$PF_STEM" in rusty_v8) PF_EXT=lib ;; *) PF_EXT=a ;; esac
 PF_LLIB="${PF_STEM}_release_${PF_T}.${PF_EXT}"
 PF_OUTDIR="$PF_ROOT/target/debug"
 PF_OBJ="$PF_OUTDIR/build/gn_out/obj"
-PF_GEN="$PF_ROOT/home/registry/src/index.example/v8-$PF_VER/gen"
-PF_RUN="$PF_OUTDIR/build/v8/0123456789abcdef/run"
+PF_GEN="$PF_ROOT/home/git/checkouts/oam_v8-0123456789abcdef/fedcba9/gen"
+PF_RUN="$PF_OUTDIR/build/oam_v8/0123456789abcdef/run"
 mkdir -p "$PF_OBJ" "$PF_GEN" "$PF_RUN"
 cp "$PF_ROOT/lib.raw" "$PF_OBJ/$PF_STEM.$PF_EXT"
 cp "$PF_M/v$PF_VER/$PF_BIND" "$PF_GEN/$PF_BIND"
@@ -1913,7 +1940,7 @@ if [ "${PF_OUT##*$'\n'}" = "rc=0" ] && grep -q "^ok: linked V8 matches its pinne
 else fail "expected both ok lines and rc=0; got: $PF_OUT"; fi
 
 it "v8-pin: a .sum receipt disagreeing with the lib is not evidence -- the bytes decide"
-printf '%s' "https://github.com/denoland/rusty_v8/releases/download/v0.0.1/$PF_LLIB.gz" > "$PF_OBJ/$PF_STEM.sum"
+printf '%s' "https://github.com/YawLabs/oam_v8/releases/download/v0.0.1/$PF_LLIB.gz" > "$PF_OBJ/$PF_STEM.sum"
 eq "$(pf_run -- assert_v8_linked_digests "$PF_VER" target/debug | tail -n1)" "rc=0"
 rm -f "$PF_OBJ/$PF_STEM.sum"
 
@@ -1921,8 +1948,8 @@ it "v8-pin: a run in which build.rs downloaded its binding fails, whatever the f
 pf_stdout "$PF_LLIB" "$PF_GEN/$PF_BIND" downloaded
 PF_OUT="$(pf_run -- assert_v8_linked_digests "$PF_VER" target/debug)"
 case "$PF_OUT" in
-  *"DOWNLOADED its src_binding"*"cargo clean -p v8"*"rc=1") pass ;;
-  *) fail "expected a refusal naming cargo clean -p v8; got: $PF_OUT" ;;
+  *"DOWNLOADED its src_binding"*"cargo clean -p oam_v8"*"rc=1") pass ;;
+  *) fail "expected a refusal naming cargo clean -p oam_v8; got: $PF_OUT" ;;
 esac
 pf_stdout "$PF_LLIB" "$PF_GEN/$PF_BIND"
 
@@ -1980,10 +2007,19 @@ case "$PF_A|$PF_B" in
   *) fail "expected full coverage to pass and a missing decompressed lib to fail; got: [$PF_A] [$PF_B]" ;;
 esac
 
-it "v8-pin: the COMMITTED manifest pins every release triple at the locked v8 version"
-PF_OUT="$(bash -c '. scripts/lib/v8-mirror.sh; v8_digests_cover "$(v8_locked_version)" \
-  x86_64-pc-windows-msvc aarch64-pc-windows-msvc aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu 2>&1; echo "rc=$?"')"
+it "v8-pin: the published triples are exactly the five release legs (oam_v8 publishes no aarch64-unknown-linux-gnu)"
+eq "$(v8_published_triples | tr '\n' ' ')" "x86_64-pc-windows-msvc aarch64-pc-windows-msvc aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu "
+
+it "v8-pin: the COMMITTED manifest pins every published triple at the locked binding-crate version"
+PF_OUT="$(bash -c '. scripts/lib/v8-mirror.sh; v8_digests_cover "$(v8_locked_version)" $(v8_published_triples) 2>&1; echo "rc=$?"')"
 eq "$PF_OUT" "rc=0"
+
+it "v8-pin: ci-local.sh refuses a host with no published prebuilt before it seeds, naming the host"
+PF_GUARD="$(grep -n 'v8_published_triples | grep -qxF -- "\$V8_HOST_TRIPLE"' scripts/ci-local.sh | head -n1 | cut -d: -f1)"
+PF_SEEDL="$(grep -n 'v8_seed_verified "\$V8_LOCKED"' scripts/ci-local.sh | head -n1 | cut -d: -f1)"
+if [ -n "$PF_GUARD" ] && [ -n "$PF_SEEDL" ] && [ "$PF_GUARD" -lt "$PF_SEEDL" ] \
+   && sed -n "$PF_GUARD,$((PF_GUARD + 1))p" scripts/ci-local.sh | grep -q 'ko "oam_v8 publishes no prebuilt V8 for this host (\$V8_HOST_TRIPLE'; then pass
+else fail "guard:$PF_GUARD seed:$PF_SEEDL"; fi
 
 it "v8-pin: ci-local.sh seeds before its first cargo build step and checks the linked lib after step 5"
 PF_SEEDL="$(grep -n 'v8_seed_verified "\$V8_LOCKED"' scripts/ci-local.sh | head -n1 | cut -d: -f1)"
@@ -2020,6 +2056,153 @@ PF_RL="$(awk '
   /^  cp target\/x64-host\/release\/oam\.exe / && !xcp { xcp = NR }
   END { print (s && s < nb && nb < nc && nc < ncp && ncp < xb && xb < xc && xc < xcp) ? "ordered" : "s=" s " nb=" nb " nc=" nc " ncp=" ncp " xb=" xb " xc=" xc " xcp=" xcp }' scripts/release-local.sh)"
 eq "$PF_RL" "ordered"
+
+# =============================================================================
+group "v8-asset-digests.sh -- two witnesses for every pinned byte"
+# =============================================================================
+# The generator pins what it measured only when the release's own SHA256SUMS
+# AND GitHub's per-asset digest both agree with it (and SHA256SUMS itself
+# matches GitHub's digest for it). Run for real against a fixture repo: gh and
+# curl are stubs on PATH that serve a fixture release directory, so nothing
+# reaches GitHub. dg_api recomputes the stub's asset list from the release's
+# current bytes; a case that tampers with one witness does so after it.
+DG="$SUITE_TMP/v8-digests"
+DG_REPO="$DG/repo"
+DG_REL="$DG/release"
+DG_VER="9.8.0"
+mkdir -p "$DG_REPO/scripts/lib" "$DG_REPO/.cargo" "$DG_REL" "$DG/bin"
+cp scripts/v8-asset-digests.sh "$DG_REPO/scripts/"
+cp scripts/lib/v8-mirror.sh "$DG_REPO/scripts/lib/"
+( cd "$DG_REPO" && git init -q . ) >/dev/null 2>&1
+printf '[[package]]\nname = "oam_v8"\nversion = "%s"\nsource = "git+https://example.invalid/oam_v8?tag=v%s#0"\n' "$DG_VER" "$DG_VER" > "$DG_REPO/Cargo.lock"
+printf '[env]\nRUSTY_V8_MIRROR = "https://github.com/Fixture/oam_v8/releases/download"\n' > "$DG_REPO/.cargo/config.toml"
+printf '# kept header\n%s  v1.0.0/stale-line\n' "0000000000000000000000000000000000000000000000000000000000000000" > "$DG/manifest.before"
+for DG_T in $(v8_published_triples); do
+  case "$DG_T" in
+    *windows*) DG_L="rusty_v8_release_${DG_T}.lib" ;;
+    *)         DG_L="librusty_v8_release_${DG_T}.a" ;;
+  esac
+  printf 'static lib for %s\n' "$DG_T" | gzip -c > "$DG_REL/$DG_L.gz"
+  printf 'pub const T: &str = "%s";\n' "$DG_T" > "$DG_REL/src_binding_release_${DG_T}.rs"
+done
+# Text mode ("<hex>  <name>") whatever this host's sha256sum defaults to (Git
+# Bash's writes "<hex> *<name>"); the binary-mode case below rewrites it.
+( cd "$DG_REL" && sha256sum -- *.gz *.rs ) | sed 's/ [*]/  /' > "$DG/SHA256SUMS.good"
+# gh api repos/Fixture/oam_v8/releases/tags/v<ver> --jq ... -> the fixture's asset list.
+printf '%s\n' '#!/bin/bash' \
+  '[ "$1 $2" = "api repos/Fixture/oam_v8/releases/tags/v$DG_VER" ] || { echo "gh stub: unexpected $*" >&2; exit 2; }' \
+  'cat "$DG/api.txt"' > "$DG/bin/gh"
+# curl [flags] [-o FILE] URL -> the fixture release's file, or 22 (curl -f on a 404).
+printf '%s\n' '#!/bin/bash' \
+  'out="" url=""' \
+  'while [ "$#" -gt 0 ]; do' \
+  '  case "$1" in' \
+  '    -o) out="$2"; shift 2 ;;' \
+  '    --retry) shift 2 ;;' \
+  '    -*) shift ;;' \
+  '    *) url="$1"; shift ;;' \
+  '  esac' \
+  'done' \
+  'name="${url#https://github.com/Fixture/oam_v8/releases/download/v$DG_VER/}"' \
+  '[ "$name" != "$url" ] && [ -f "$DG_REL/$name" ] || exit 22' \
+  'if [ -n "$out" ]; then cat "$DG_REL/$name" > "$out"; else cat "$DG_REL/$name"; fi' > "$DG/bin/curl"
+chmod +x "$DG/bin/gh" "$DG/bin/curl"
+dg_api(){ # the stub's asset list, from the release's current bytes
+  ( cd "$DG_REL" && for f in *; do printf 'sha256:%s %s\n' "$(sha256sum < "$f" | awk '{print $1}')" "$f"; done ) > "$DG/api.txt"
+}
+dg_reset(){ # a consistent release, a fresh manifest
+  cp "$DG/SHA256SUMS.good" "$DG_REL/SHA256SUMS"
+  dg_api
+  cp "$DG/manifest.before" "$DG_REPO/.cargo/rusty_v8-assets.sha256"
+}
+dg_run(){ # dg_run <version> -- stdout+stderr, then rc=N
+  ( cd "$DG_REPO" && unset RUSTY_V8_MIRROR && export DG DG_REL DG_VER PATH="$DG/bin:$PATH" \
+      && bash scripts/v8-asset-digests.sh "$@" 2>&1; echo "rc=$?" )
+}
+dg_unchanged(){ cmp -s "$DG/manifest.before" "$DG_REPO/.cargo/rusty_v8-assets.sha256"; }
+DG_WIN_GZ="rusty_v8_release_x86_64-pc-windows-msvc.lib.gz"
+DG_MAC_RS="src_binding_release_aarch64-apple-darwin.rs"
+
+it "v8-digests: consistent witnesses -> three pins per published triple, the header kept, the old version's lines gone"
+dg_reset
+DG_OUT="$(dg_run "$DG_VER")"
+DG_M="$(tr -d '\r' < "$DG_REPO/.cargo/rusty_v8-assets.sha256")"
+DG_WANT_GZ="$(sha256sum < "$DG_REL/$DG_WIN_GZ" | awk '{print $1}')"
+DG_WANT_RAW="$(gzip -dc < "$DG_REL/$DG_WIN_GZ" | sha256sum | awk '{print $1}')"
+if [ "${DG_OUT##*$'\n'}" = "rc=0" ] && [ "$(grep -c "^[0-9a-f]\{64\}  v$DG_VER/" <<<"$DG_M")" = 15 ] \
+   && [ "$(head -n1 <<<"$DG_M")" = "# kept header" ] && ! grep -q 'stale-line\|aarch64-unknown-linux-gnu' <<<"$DG_M" \
+   && grep -qxF "$DG_WANT_GZ  v$DG_VER/$DG_WIN_GZ" <<<"$DG_M" \
+   && grep -qxF "$DG_WANT_RAW  v$DG_VER/${DG_WIN_GZ%.gz}" <<<"$DG_M"; then pass
+else fail "got: $DG_OUT // manifest: $DG_M"; fi
+
+it "v8-digests: SHA256SUMS in sha256sum's binary mode (*name) with CRLF line ends is read the same"
+dg_reset
+tr -d '\r' < "$DG/SHA256SUMS.good" | sed 's/  / */; s/$/\r/' > "$DG_REL/SHA256SUMS"
+dg_api
+eq "$(dg_run "$DG_VER" | tail -n1)" "rc=0"
+
+it "v8-digests: an asset GitHub holds that SHA256SUMS does not list (a replaced asset) is refused, the manifest untouched"
+dg_reset
+cp "$DG_REL/$DG_MAC_RS" "$DG/orig.rs"
+printf 'pub const T: &str = "swapped";\n' > "$DG_REL/$DG_MAC_RS"
+dg_api
+DG_OUT="$(dg_run "$DG_VER")"
+cp "$DG/orig.rs" "$DG_REL/$DG_MAC_RS"
+case "$DG_OUT" in
+  *"$DG_MAC_RS: measured "*"SHA256SUMS says"*"rc=1") if dg_unchanged; then pass; else fail "the manifest was rewritten"; fi ;;
+  *) fail "expected a refusal naming $DG_MAC_RS and SHA256SUMS; got: $DG_OUT" ;;
+esac
+
+it "v8-digests: GitHub's digest disagreeing with the bytes served is refused"
+dg_reset
+DG_AS="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+awk -v n="$DG_WIN_GZ" -v d="$DG_AS" '$2 == n { $1 = "sha256:" d } { print }' "$DG/api.txt" > "$DG/api.tmp" && mv -f "$DG/api.tmp" "$DG/api.txt"
+DG_OUT="$(dg_run "$DG_VER")"
+case "$DG_OUT" in
+  *"$DG_WIN_GZ: measured "*"Fixture/oam_v8 reports $DG_AS"*"rc=1") if dg_unchanged; then pass; else fail "the manifest was rewritten"; fi ;;
+  *) fail "expected a refusal naming GitHub's digest; got: $DG_OUT" ;;
+esac
+
+it "v8-digests: a SHA256SUMS that is not the file GitHub holds is not believed, even when it agrees with the assets"
+dg_reset
+printf '\n' >> "$DG_REL/SHA256SUMS"
+DG_OUT="$(dg_run "$DG_VER")"
+case "$DG_OUT" in
+  *"SHA256SUMS: measured "*"not the file the release holds"*"rc=1") if dg_unchanged; then pass; else fail "the manifest was rewritten"; fi ;;
+  *) fail "expected SHA256SUMS itself to be refused; got: $DG_OUT" ;;
+esac
+
+it "v8-digests: an asset missing from SHA256SUMS, or listed twice, is refused, not guessed"
+dg_reset
+grep -v "[ *]$DG_MAC_RS\$" "$DG/SHA256SUMS.good" > "$DG_REL/SHA256SUMS"; dg_api
+DG_A="$(dg_run "$DG_VER")"
+{ cat "$DG/SHA256SUMS.good"; grep "[ *]$DG_MAC_RS\$" "$DG/SHA256SUMS.good"; } > "$DG_REL/SHA256SUMS"; dg_api
+DG_B="$(dg_run "$DG_VER")"
+case "$DG_A|$DG_B" in
+  *"$DG_MAC_RS: the release's SHA256SUMS states no sha256"*"rc=1|"*"$DG_MAC_RS: the release's SHA256SUMS states more than one"*"rc=1")
+    if dg_unchanged; then pass; else fail "the manifest was rewritten"; fi ;;
+  *) fail "expected both refusals; got: [$DG_A] [$DG_B]" ;;
+esac
+
+it "v8-digests: a release with no SHA256SUMS is refused"
+dg_reset
+rm -f "$DG_REL/SHA256SUMS"; dg_api
+DG_OUT="$(dg_run "$DG_VER")"
+case "$DG_OUT" in
+  *"download failed: SHA256SUMS -- every oam_v8 release must publish one"*"rc=1") if dg_unchanged; then pass; else fail "the manifest was rewritten"; fi ;;
+  *) fail "expected a missing-SHA256SUMS refusal; got: $DG_OUT" ;;
+esac
+
+it "v8-digests: a version other than the locked one is refused before anything is fetched"
+dg_reset
+DG_OUT="$(dg_run 9.9.9)"
+case "$DG_OUT" in
+  *"Cargo.lock locks the V8 binding crate at $DG_VER, not 9.9.9"*"rc=1") if dg_unchanged; then pass; else fail "the manifest was rewritten"; fi ;;
+  *) fail "expected a locked-version refusal; got: $DG_OUT" ;;
+esac
+
+it "v8-digests: denoland is no witness any more (the generator never names it)"
+eq "$(grep -c 'denoland' scripts/v8-asset-digests.sh)" "0"
 
 # =============================================================================
 group "build-remote.sh -- gc dispatch"
@@ -5156,6 +5339,18 @@ ck attribution_matches "$ATTR_FIX/committed.md" "$ATTR_FIX/committed.md"
 it "attribution_matches: CR bytes carry no meaning (CRLF copy still matches)"
 ck attribution_matches "$ATTR_FIX/committed.md" "$ATTR_FIX/committed-crlf.md"
 
+it "attribution_lists_crate: a crate's own line is found, CR-insensitively"
+ck attribution_lists_crate "$ATTR_FIX/committed-crlf.md" bytes 1.10.1
+
+it "attribution_lists_crate: a dropped crate, a version mismatch, a prefix and an empty name are all misses"
+ATTR_LC=""
+attribution_lists_crate "$ATTR_FIX/removed.md" tower-http 0.6.11 && ATTR_LC="$ATTR_LC dropped"
+attribution_lists_crate "$ATTR_FIX/committed.md" bytes 1.10 && ATTR_LC="$ATTR_LC version-prefix"
+attribution_lists_crate "$ATTR_FIX/committed.md" ytes 1.10.1 && ATTR_LC="$ATTR_LC name-suffix"
+attribution_lists_crate "$ATTR_FIX/committed.md" "" 1.10.1 && ATTR_LC="$ATTR_LC empty-name"
+attribution_lists_crate "$ATTR_FIX/nonexistent.md" bytes 1.10.1 && ATTR_LC="$ATTR_LC missing-file"
+if [ -z "$ATTR_LC" ]; then pass; else fail "matched when it must not:$ATTR_LC"; fi
+
 it "attribution_matches: a real drift does not match"
 if attribution_matches "$ATTR_FIX/fresh.md" "$ATTR_FIX/committed.md"; then
   fail "fresh.md and committed.md differ by three crates but matched"
@@ -5272,6 +5467,13 @@ it "release-local.sh requires cargo-about (fails closed) rather than warning lik
 if grep -q 'fail "cargo-about not installed' scripts/release-local.sh \
    && ! grep -q 'warn "cargo-about not installed' scripts/release-local.sh; then pass
 else fail "the release must hard-fail without cargo-about; only ci-local.sh may warn"; fi
+
+it "the gate and the release both require the V8 binding crate in the fresh generate, the release before it can auto-commit"
+ATTR_V8_CI="$(grep -c 'attribution_lists_crate "$attr_tmp" "$v8_attr_pkg" "$V8_LOCKED"' scripts/ci-local.sh)"
+ATTR_V8_REL="$(grep -n 'attribution_lists_crate "$attr_tmp" "$attr_v8_pkg" "$attr_v8_ver"' scripts/release-local.sh | head -n1 | cut -d: -f1)"
+ATTR_V8_CP="$(grep -n '^  cp "$attr_tmp" THIRD_PARTY_LICENSES.md$' scripts/release-local.sh | head -n1 | cut -d: -f1)"
+if [ "$ATTR_V8_CI" = 1 ] && [ -n "$ATTR_V8_REL" ] && [ -n "$ATTR_V8_CP" ] && [ "$ATTR_V8_REL" -lt "$ATTR_V8_CP" ]; then pass
+else fail "expected one gate check and a release check above the regenerate copy; got ci=$ATTR_V8_CI release-line=$ATTR_V8_REL copy-line=$ATTR_V8_CP"; fi
 
 # =============================================================================
 group "signing.sh -- bootstrap decision and the committed key files"
@@ -8200,15 +8402,15 @@ EOF
 # committed mirror base, a locked v8, a manifest, and -- written by the cargo
 # stub -- the static lib this OS links (v8_lib_stem: the suite's host decides
 # the name, as it does for the real check), its bytes naming the host triple,
-# plus the v8 build script's saved stdout naming the binding it compiled from
-# the fixture's cargo registry.
+# plus the oam_v8 build script's saved stdout naming the binding it compiled
+# from the fixture's cargo git checkout.
 mkdir -p "$MS_BR/.cargo"
 cp scripts/lib/v8-mirror.sh "$MS_BR/scripts/lib/"
 printf '[env]\nRUSTY_V8_MIRROR = "https://mirror.invalid/dl"\n' > "$MS_BR/.cargo/config.toml"
-printf '[[package]]\nname = "v8"\nversion = "1.0.0"\n' > "$MS_BR/Cargo.lock"
+printf '[[package]]\nname = "oam_v8"\nversion = "1.0.0"\n' > "$MS_BR/Cargo.lock"
 MS_STEM="$(v8_lib_stem)"
 case "$MS_STEM" in rusty_v8) MS_EXT=lib ;; *) MS_EXT=a ;; esac
-MS_GEN="$MS_BR/home/.cargo/registry/src/idx/v8-1.0.0/gen"
+MS_GEN="$MS_BR/home/.cargo/git/checkouts/oam_v8-0123456789abcdef/fedcba9/gen"
 mkdir -p "$MS_GEN"
 for MS_T in aarch64-apple-darwin x86_64-unknown-linux-gnu; do
   printf 'lib for %s\n' "$MS_T" > "$MS/v8lib-$MS_T"
@@ -8220,13 +8422,13 @@ cat > "$MS_BR/bin/cargo" <<EOF
 #!/bin/bash
 mkdir -p target/release && cp "$MS_BR/oam-stub" target/release/oam && chmod +x target/release/oam
 t="\$(rustc -vV | sed -n 's/^host: //p')"
-mkdir -p target/release/build/gn_out/obj target/release/build/v8/fixture/run
+mkdir -p target/release/build/gn_out/obj target/release/build/oam_v8/fixture/run
 cp "$MS/v8lib-\$t" "target/release/build/gn_out/obj/$MS_STEM.$MS_EXT"
 {
   echo "Copying /seed/src_binding_release_\$t.rs to \"$MS_GEN/src_binding_release_\$t.rs\""
   echo "cargo:rustc-env=RUSTY_V8_SRC_BINDING_PATH=$MS_GEN/src_binding_release_\$t.rs"
   echo "static lib URL: https://mirror.invalid/dl/v1.0.0/${MS_STEM}_release_\$t.$MS_EXT.gz"
-} > target/release/build/v8/fixture/run/stdout
+} > target/release/build/oam_v8/fixture/run/stdout
 EOF
 chmod +x "$MS_BR/bin/cargo" "$MS_BR/oam-stub"
 ms_br(){  # ms_br <triple> [env...] -- run the build dispatch; MS_RC, MS_ERR

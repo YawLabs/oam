@@ -508,8 +508,15 @@ rust_oracle_preflight
 V8_LOCKED="$(v8_locked_version)" || ko "could not read the locked v8 version from Cargo.lock"
 V8_HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
 [ -n "$V8_HOST_TRIPLE" ] || ko "could not read the host triple from 'rustc -vV'"
+# oam_v8 publishes (and the manifest pins) a prebuilt only for the release
+# triples. Any other host -- aarch64-unknown-linux-gnu under WSL on the arm64
+# Windows box, say -- has no prebuilt to seed, so say that instead of a
+# "pins no digest" that suggests regenerating the manifest would help.
+if ! v8_published_triples | grep -qxF -- "$V8_HOST_TRIPLE"; then
+  ko "oam_v8 publishes no prebuilt V8 for this host ($V8_HOST_TRIPLE; lib/v8-mirror.sh, v8_published_triples) -- the gate links only the pinned release prebuilts, so run it on one of those hosts"
+fi
 if ! v8_seed_verified "$V8_LOCKED" "$V8_HOST_TRIPLE"; then
-  ko "the rusty_v8 prebuilt for $V8_HOST_TRIPLE could not be verified against .cargo/rusty_v8-assets.sha256 (reason above) -- nothing unverified was kept"
+  ko "the V8 prebuilt for $V8_HOST_TRIPLE could not be verified against .cargo/rusty_v8-assets.sha256 (reason above) -- nothing unverified was kept"
 fi
 
 say "1/14 Control bytes (raw C0 in tracked text)"
@@ -798,11 +805,16 @@ attribution_step() {
       # stored bytes match a fresh generate, but that only holds for checkouts
       # made after that rule landed -- an older clone, or a stray core.autocrlf,
       # would otherwise fail the gate over line endings that carry no meaning.
-      if attribution_matches "$attr_tmp" THIRD_PARTY_LICENSES.md; then
-        ok "THIRD_PARTY_LICENSES.md matches the dependency graph"
-        step_passed 10-attribution
-      else
+      # The V8 binding crate must be listed BY NAME in what cargo-about just
+      # generated, not only in the committed file (see attribution_lists_crate).
+      v8_attr_pkg="$(v8_locked_package)" || v8_attr_pkg=""
+      if ! attribution_matches "$attr_tmp" THIRD_PARTY_LICENSES.md; then
         ko "THIRD_PARTY_LICENSES.md is stale -- regenerate with: cargo about generate about.hbs -o THIRD_PARTY_LICENSES.md"
+      elif ! attribution_lists_crate "$attr_tmp" "$v8_attr_pkg" "$V8_LOCKED"; then
+        ko "cargo about does not list the V8 binding crate '${v8_attr_pkg:-?} $V8_LOCKED' -- its MIT notice would be missing from THIRD_PARTY_LICENSES.md (a publish = false crate is dropped by about.toml's private.ignore)"
+      else
+        ok "THIRD_PARTY_LICENSES.md matches the dependency graph and lists $v8_attr_pkg $V8_LOCKED"
+        step_passed 10-attribution
       fi
     else
       # FAIL CLOSED. A non-zero exit is NOT necessarily infrastructure: an

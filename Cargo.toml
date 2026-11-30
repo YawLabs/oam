@@ -28,13 +28,24 @@ edition = "2024"
 license = "Apache-2.0"
 
 [workspace.dependencies]
-# Engine: rusty_v8 — semver-stable V8 bindings, prebuilt static libs
-# (incl. aarch64-pc-windows-msvc, verified present in v150.0.0 assets).
-# Prebuilt artifacts resolve through the YawLabs/rusty_v8 mirror release --
-# see RUSTY_V8_MIRROR in .cargo/config.toml: the mirror path follows the
-# LOCKED v8 version (Cargo.lock), so a `cargo update -p v8` needs a
-# re-mirror of that exact version too, not just a bump of the requirement.
-v8 = "150"
+# Engine: oam_v8, oam's hard fork of rusty_v8 (the Deno authors' `v8`
+# crate), https://github.com/YawLabs/oam_v8. The PACKAGE is `oam_v8`; its
+# library target is still `v8`, so the code keeps writing `use v8::...` and
+# every crate keeps depending on `v8 = { workspace = true }`. Cargo keys `-p`,
+# `cargo update -p` and profile overrides on the package name: `cargo update
+# -p oam_v8`, not `-p v8`. A git dependency on a release TAG: cargo checks out
+# the tag with its submodules (V8, ICU and the rest of the build tree, all
+# public YawLabs mirrors), and the crate's version names the release.
+# Prebuilt artifacts (static lib + generated binding) resolve through the
+# YawLabs/oam_v8 GitHub release of that version -- see RUSTY_V8_MIRROR in
+# .cargo/config.toml: the release path follows the LOCKED oam_v8 version
+# (Cargo.lock), so a tag bump needs that version's release published (and
+# its bytes pinned in .cargo/rusty_v8-assets.sha256) in the same change.
+# Windows: the checkout has paths past MAX_PATH (third_party/rust's vendored
+# crates), and cargo's libgit2 writes them only with `core.longpaths = true`
+# in the global git config (`git config --global core.longpaths true`);
+# without it the first fetch fails with "path too long".
+v8 = { package = "oam_v8", git = "https://github.com/YawLabs/oam_v8", tag = "v150.89.0" }
 
 anyhow = "1"
 thiserror = "2"

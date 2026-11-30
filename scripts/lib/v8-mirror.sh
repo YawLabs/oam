@@ -17,8 +17,9 @@
 # Why they exist: the config [env] entry does NOT override a pre-set
 # environment variable, so one stray RUSTY_V8_MIRROR in a leg's environment
 # silently bypasses the hedge while every build stays green. And the mirror
-# path embeds CARGO_PKG_VERSION (the LOCKED v8 version, per Cargo.lock), so a
-# `cargo update -p v8` invalidates the fork's release with no Cargo.toml edit;
+# path embeds CARGO_PKG_VERSION (the LOCKED binding-crate version, per
+# Cargo.lock), so a `cargo update -p oam_v8` (`-p v8` before the switch to
+# oam_v8) invalidates the fork's release with no Cargo.toml edit;
 # checking the fork BEFORE the legs start costs seconds instead of failing deep
 # inside a gate run. Every check compares against the value COMMITTED in
 # .cargo/config.toml, never the environment's, and refuses when the
@@ -64,14 +65,42 @@ v8_mirror_env_bypass() {
   [ -n "${RUSTY_V8_MIRROR:-}" ] && [ "$RUSTY_V8_MIRROR" != "$1" ]
 }
 
-# v8_locked_version [manifest] -- the v8 version builds actually use, from
-# Cargo.lock (CARGO_PKG_VERSION is the LOCKED version, not Cargo.toml's
-# requirement). First `name = "v8"` stanza, first `version = "..."` after it.
-v8_locked_version() {
-  local lock="${1:-Cargo.lock}" ver
+# v8_locked_package [manifest] -- the Cargo.lock package name of the V8
+# binding crate: `oam_v8` (oam's fork of rusty_v8; its library target is still
+# `v8`, so the code says `use v8::...` either way) or `v8` (crates.io
+# rusty_v8, before the switch). Cargo keys `-p` (`cargo clean -p`, `cargo
+# update -p`) and the build-script output dir (build/<package>/...) on this
+# name, not on the library name. 1 when the lock has neither -- or BOTH, with
+# the reason on stderr: two binding crates would link two V8s, and which
+# one's version names the mirror path would be a guess.
+v8_locked_package() {
+  local lock="${1:-Cargo.lock}" names
   [ -f "$lock" ] || return 1
-  ver="$(awk '
-    $0 == "name = \"v8\"" { inv8 = 1; next }
+  names="$(awk '
+    $0 == "name = \"v8\"" || $0 == "name = \"oam_v8\"" {
+      sub(/^name = "/, ""); sub(/"$/, ""); print
+    }
+  ' "$lock" | sort -u)" || return 1
+  case "$names" in
+    v8 | oam_v8) printf '%s\n' "$names" ;;
+    "") return 1 ;;
+    *)
+      echo "v8_locked_package: $lock locks both v8 and oam_v8 -- keep exactly one V8 binding crate" >&2
+      return 1
+      ;;
+  esac
+}
+
+# v8_locked_version [manifest] -- the binding-crate version builds actually
+# use, from Cargo.lock (CARGO_PKG_VERSION is the LOCKED version, not
+# Cargo.toml's requirement): the first `name = "<v8_locked_package>"` stanza,
+# first `version = "..."` after it.
+v8_locked_version() {
+  local lock="${1:-Cargo.lock}" pkg ver
+  [ -f "$lock" ] || return 1
+  pkg="$(v8_locked_package "$lock")" || return 1
+  ver="$(awk -v want="name = \"$pkg\"" '
+    $0 == want { inv8 = 1; next }
     inv8 && /^version = "/ {
       sub(/^version = "/, ""); sub(/"$/, ""); print; exit
     }
@@ -101,6 +130,22 @@ v8_mirror_asset_names() {
     esac
     printf '%s\n' "${lib}.gz" "src_binding_release_${target}.rs"
   done
+}
+
+# v8_published_triples -- the target triples whose prebuilt (static lib +
+# src_binding) every YawLabs/oam_v8 release publishes and
+# .cargo/rusty_v8-assets.sha256 pins: exactly oam's five release legs
+# (release-local.sh). scripts/v8-asset-digests.sh hashes these, and
+# ci-local.sh refuses up front on a host that is not one of them (an
+# aarch64-unknown-linux-gnu WSL build, say) instead of failing later on a
+# missing pin. Keep it in step with the oam_v8 release workflow.
+v8_published_triples() {
+  printf '%s\n' \
+    x86_64-pc-windows-msvc \
+    aarch64-pc-windows-msvc \
+    aarch64-apple-darwin \
+    x86_64-apple-darwin \
+    x86_64-unknown-linux-gnu
 }
 
 # v8_mirror_asset_urls <version> <target>... -- the full URLs under the
@@ -331,12 +376,16 @@ v8_digest_lib_name() {
   printf '%s\n' "$hits"
 }
 
-# v8_build_outputs <cargo-output-dir> -- every saved stdout of a v8 build
-# script under that dir: <dir>/build/v8/<hash>/run/stdout (cargo >= 1.100)
-# and <dir>/build/v8-<hash>/output (older cargo).
+# v8_build_outputs <cargo-output-dir> -- every saved stdout of a V8 binding
+# crate's build script under that dir: <dir>/build/<pkg>/<hash>/run/stdout
+# (cargo >= 1.100) and <dir>/build/<pkg>-<hash>/output (older cargo), for
+# <pkg> = oam_v8 and v8 (cargo names the dir after the PACKAGE). Both names
+# are globbed so a dir that still holds a pre-switch run is judged too; the
+# caller keeps only the runs that produced the lib it is checking.
 v8_build_outputs() {
   local f
-  for f in "$1"/build/v8/*/run/stdout "$1"/build/v8-*/output; do
+  for f in "$1"/build/oam_v8/*/run/stdout "$1"/build/oam_v8-*/output \
+    "$1"/build/v8/*/run/stdout "$1"/build/v8-*/output; do
     if [ -f "$f" ]; then printf '%s\n' "$f"; fi
   done
   return 0
@@ -355,13 +404,14 @@ v8_build_outputs() {
 #     hashes to its pinned digest, and was NOT downloaded by build.rs (a
 #     "Downloading .../src_binding_*" line): a run that downloaded compiled
 #     bytes nobody hashed, whatever the file holds now, so it fails until
-#     `cargo clean -p v8` makes build.rs copy the verified seed instead.
+#     `cargo clean -p <v8_locked_package>` makes build.rs copy the verified
+#     seed instead.
 # Reading the path from the run's own output, not a registry glob, is what
 # covers a binding redirected by a cargo config [env] table, and a registry
 # copy another target dir rewrote after this one compiled. 1, with the reason
 # on stderr, otherwise. Prints nothing on stdout unless every check passed.
 assert_v8_linked_digests() {
-  local version="${1:-}" base dir obj stem ext lib got libname triple want out outs bind seen msg
+  local version="${1:-}" base dir obj stem ext lib got libname triple want out outs bind seen msg pkg
   local -a oks=()
   [ -n "$version" ] || { echo "assert_v8_linked_digests: version required" >&2; return 1; }
   shift
@@ -399,7 +449,8 @@ assert_v8_linked_digests() {
       tr -d '\r' < "$out" | grep -q "^static lib URL: .*/${libname}\.gz\$" || continue
       seen=1
       if tr -d '\r' < "$out" | grep -q '^Downloading .*/src_binding_'; then
-        echo "assert_v8_linked_digests: $out shows v8's build.rs DOWNLOADED its src_binding itself (no hash check) -- run 'cargo clean -p v8' for $dir and rebuild, so build.rs copies the verified seed" >&2
+        pkg="$(v8_locked_package 2>/dev/null)" || pkg=oam_v8
+        echo "assert_v8_linked_digests: $out shows v8's build.rs DOWNLOADED its src_binding itself (no hash check) -- run 'cargo clean -p $pkg' for $dir and rebuild, so build.rs copies the verified seed" >&2
         return 1
       fi
       bind="$(tr -d '\r' < "$out" | sed -n 's/^cargo:rustc-env=RUSTY_V8_SRC_BINDING_PATH=//p' | tail -n1)"
@@ -428,7 +479,7 @@ assert_v8_linked_digests() {
 # v8_digests_cover <version> <target>... -- 0 when the manifest pins every
 # asset a build of the given triples fetches, plus each decompressed lib; 1
 # with each missing name on stderr. Local and instant: the release preflight's
-# check that a `cargo update -p v8` did not outrun the manifest.
+# check that a `cargo update -p oam_v8` did not outrun the manifest.
 v8_digests_cover() {
   local version="${1:-}" names name rc=0
   [ -n "$version" ] || { echo "v8_digests_cover: version required" >&2; return 1; }

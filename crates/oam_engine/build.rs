@@ -53,7 +53,7 @@ fn dep_versions_json() -> String {
         };
         entries.push((key.to_string(), version));
     }
-    entries.extend(icu_versions(&lock));
+    entries.extend(icu_versions());
     entries.push(ada_version(&lock));
     entries.push(zstd_version(&lock));
     entries.sort();
@@ -68,44 +68,50 @@ fn dep_versions_json() -> String {
     json
 }
 
-/// `icu` and `unicode` for process.versions, read from the version headers
-/// of the EXACT v8 crate pinned in Cargo.lock -- the same source snapshot
-/// the linked V8 static library (and its embedded ICU data) was built from,
-/// so this is the same provenance class as the Cargo.lock versions above.
-/// The crate's ICU binding symbol (`udata_setCommonData_77`) corroborates
-/// the major. CLDR and tzdata versions live in ICU *data* files the crate
-/// does not vendor, so they are deliberately NOT published: printing a
-/// guessed version would be fabrication.
+/// `icu` and `unicode` for process.versions, published by the binding crate
+/// itself: oam_v8 declares `links = "oam_v8"` and its build script emits
+/// `cargo:icu_version` / `cargo:unicode_version`, read from `U_ICU_VERSION`
+/// (unicode/uvernum.h) and `U_UNICODE_VERSION` (unicode/uchar.h) of the
+/// third_party/icu checkout V8 -- and so the linked static library and its
+/// ICU data -- is built from ("77.1", "16.0"). Cargo hands that metadata to
+/// this build script as `DEP_OAM_V8_ICU_VERSION` / `DEP_OAM_V8_UNICODE_VERSION`
+/// through oam_engine's normal `[dependencies]` edge on oam_v8 (cargo passes
+/// links metadata only to direct dependents, and not over the
+/// `[build-dependencies]` edge, which feeds the snapshot). Nothing is hardcoded and
+/// nothing depends on where cargo unpacked the binding crate (registry, git
+/// checkout, path or vendor dir): the previous probe read the headers out of
+/// `$CARGO_HOME/registry/src/*/v8-<ver>`, which a git or path dependency is
+/// not. The binding crate's build script fails when the ICU headers are
+/// absent, and a missing or malformed value fails here: neither guesses.
 ///
-/// Known limitation: this looks under `$CARGO_HOME/registry/src`, so a
-/// cargo-vendor / offline build fails loudly here. No such build leg
-/// exists today; if one ever does, teach this lookup the vendor-dir
-/// layout -- do NOT respond by hardcoding a version string.
-fn icu_versions(lock: &str) -> Vec<(String, String)> {
-    let v8_version = match lock_package_versions(lock, "v8").as_slice() {
-        [one] => one.clone(),
-        other => panic!("expected exactly one v8 crate in Cargo.lock, found {other:?}"),
-    };
-    let icu_unicode = crate_src_dir(&format!("v8-{v8_version}")).map(|v8_dir| {
-        let unicode_dir = v8_dir
-            .join("third_party")
-            .join("icu")
-            .join("source")
-            .join("common")
-            .join("unicode");
-        let icu = header_define(&unicode_dir.join("uvernum.h"), "U_ICU_VERSION");
-        let unicode = header_define(&unicode_dir.join("uchar.h"), "U_UNICODE_VERSION");
-        (icu, unicode)
-    });
-    let (icu, unicode) = icu_unicode.unwrap_or_else(|registry_src| {
-        panic!(
-            "v8-{v8_version} not found under {} -- cannot verify the linked ICU version; \
-             if the registry layout changed, update icu_versions() in oam_engine/build.rs \
-             (do NOT hardcode a version string)",
-            registry_src.display()
-        )
-    });
-    vec![("icu".to_string(), icu), ("unicode".to_string(), unicode)]
+/// CLDR and tzdata versions live in ICU *data* the binding does not expose
+/// a version for, so they are deliberately NOT published: printing a guessed
+/// version would be fabrication.
+fn icu_versions() -> Vec<(String, String)> {
+    [
+        ("icu", "DEP_OAM_V8_ICU_VERSION"),
+        ("unicode", "DEP_OAM_V8_UNICODE_VERSION"),
+    ]
+    .into_iter()
+    .map(|(key, var)| {
+        println!("cargo:rerun-if-env-changed={var}");
+        let value = std::env::var(var).unwrap_or_else(|e| {
+            panic!(
+                "process.versions.{key}: {var} is not set ({e}) -- the binding crate \
+                 (oam_v8, links = \"oam_v8\") must publish it from its ICU headers; \
+                 do NOT hardcode a version string"
+            )
+        });
+        assert!(
+            value.contains('.')
+                && value
+                    .split('.')
+                    .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())),
+            "process.versions.{key}: {var} is {value:?}, not a dotted version"
+        );
+        (key.to_string(), value)
+    })
+    .collect()
 }
 
 /// `ada` for process.versions. Unlike the rest of Node's dependency names,
@@ -118,8 +124,11 @@ fn icu_versions(lock: &str) -> Vec<(String, String)> {
 /// The value is the version of the VENDORED C++ ada, read from the pinned
 /// `ada-url` crate's own `deps/ada.h` -- not the Rust binding crate's version,
 /// which moves independently and would put a number under a name node already
-/// owns that means something else. Same provenance rule, and same
-/// registry-layout limitation, as `icu_versions` above.
+/// owns that means something else. Same provenance rule as `icu_versions`
+/// above. Known limitation: `crate_src_dir` looks under
+/// `$CARGO_HOME/registry/src`, so a cargo-vendor / offline build fails loudly
+/// here. No such build leg exists today; if one ever does, teach the lookup
+/// the vendor-dir layout -- do NOT respond by hardcoding a version string.
 fn ada_version(lock: &str) -> (String, String) {
     let crate_version = match lock_package_versions(lock, "ada-url").as_slice() {
         [one] => one.clone(),
@@ -183,8 +192,8 @@ fn zstd_version(lock: &str) -> (String, String) {
 }
 
 /// The unpacked source directory of a pinned crate inside the cargo registry,
-/// e.g. `v8-15.0.245.2` or `ada-url-3.4.5`. Shared by the build-time version
-/// probes (v8's ICU, ada-url, zstd-sys) that must read a vendored C header
+/// e.g. `ada-url-3.4.5`. Shared by the build-time version probes (ada-url,
+/// zstd-sys) that must read a vendored C header
 /// rather than the lockfile.
 ///
 /// On a miss the `Err` carries the `registry/src` root that was searched, so

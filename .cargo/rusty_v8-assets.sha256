@@ -1,5 +1,5 @@
-# SHA-256 of every rusty_v8 prebuilt asset an oam build links, per locked v8
-# version. Read by scripts/lib/v8-mirror.sh:
+# SHA-256 of every rusty_v8 prebuilt asset an oam build links, per locked V8
+# binding-crate (oam_v8) version. Read by scripts/lib/v8-mirror.sh:
 #
 #   v8_seed_verified          -- downloads each asset from RUSTY_V8_MIRROR
 #                                (.cargo/config.toml), refuses it unless it
@@ -23,10 +23,10 @@
 # src_binding. Only the release profile with no feature suffix: that is the one
 # asset pair oam's builds fetch (lib/v8-mirror.sh, v8_mirror_asset_names).
 #
-# Regenerate on every v8 bump, together with the re-mirror described in
-# .cargo/config.toml: scripts/v8-asset-digests.sh <X.Y.Z> (it hashes the
-# mirror's bytes and refuses unless GitHub's own asset digest on BOTH the
-# YawLabs mirror release and denoland's original release equals what it
+# Regenerate on every oam_v8 bump, after publishing the YawLabs/oam_v8
+# release as described in .cargo/config.toml: scripts/v8-asset-digests.sh
+# <X.Y.Z> (it hashes the release's bytes and refuses unless both the
+# release's own SHA256SUMS and GitHub's per-asset digest equal what it
 # measured). Only the locked version is pinned; the generator replaces every
 # data line and keeps this header.
 b557b1b0ac8895858b50af9153328fee4840ab621f01b97623c5482509120141  v150.0.0/rusty_v8_release_x86_64-pc-windows-msvc.lib.gz

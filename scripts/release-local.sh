@@ -935,7 +935,7 @@ fi
 assert_release_unpublished "preflight"
 
 # The fork must serve the LOCKED v8 version's prebuilt before any leg builds.
-# Cheap and in the cheap half on purpose: a `cargo update -p v8` moves the
+# Cheap and in the cheap half on purpose: a `cargo update -p oam_v8` moves the
 # mirror path with no Cargo.toml edit (see .cargo/config.toml), and without
 # this the miss surfaces as a fail-closed 404 mid-gate instead of seconds in.
 {
@@ -1229,6 +1229,15 @@ if ! cargo about generate about.hbs -o "$attr_tmp" 2>"$attr_err" >/dev/null; the
   rm -f "$attr_tmp" "$attr_err"
   fail "cargo about generate failed (see above) -- a rejected license fails here too, so do not route around it; fix about.toml or the dependency and re-run"
 fi
+# Before the match/regenerate branch: the auto-reconcile below would otherwise
+# land a file that silently lost the V8 binding crate's MIT notice
+# (attribution_lists_crate says why that can happen). Re-read from Cargo.lock.
+attr_v8_pkg="$(v8_locked_package)" || attr_v8_pkg=""
+attr_v8_ver="$(v8_locked_version)" || attr_v8_ver=""
+if ! attribution_lists_crate "$attr_tmp" "$attr_v8_pkg" "$attr_v8_ver"; then
+  rm -f "$attr_tmp" "$attr_err"
+  fail "cargo about does not list the V8 binding crate '${attr_v8_pkg:-?} ${attr_v8_ver:-?}' -- its MIT notice would be missing from THIRD_PARTY_LICENSES.md (a publish = false crate is dropped by about.toml's private.ignore); fix the crate's publish setting or about.toml, do not ship without it"
+fi
 if attribution_matches "$attr_tmp" THIRD_PARTY_LICENSES.md; then
   rm -f "$attr_tmp" "$attr_err"
   ok "THIRD_PARTY_LICENSES.md matches the dependency graph"
@@ -1431,11 +1440,12 @@ free_locked_bin target/release
 # the local gate's control: OAM_SKIP_LOCAL_GATE=1 skips ci-local.sh, not this.
 # The locked version is read again here, not reused from the preflight.
 v8_build_ver="$(v8_locked_version)" || fail "could not read the locked v8 version from Cargo.lock"
+v8_build_pkg="$(v8_locked_package)" || fail "could not read the V8 binding crate's package name from Cargo.lock"
 v8_seed_verified "$v8_build_ver" aarch64-pc-windows-msvc x86_64-pc-windows-msvc \
   || fail "the rusty_v8 prebuilt for the Windows assets could not be verified against .cargo/rusty_v8-assets.sha256 (reason above) -- nothing unverified was kept"
 cargo build --release -p oam_cli
 assert_v8_linked_digests "$v8_build_ver" target/release \
-  || fail "the V8 the native Windows build linked does not match .cargo/rusty_v8-assets.sha256 (reason above) -- run 'cargo clean -p v8 --release' and re-run; the asset was not copied or signed"
+  || fail "the V8 the native Windows build linked does not match .cargo/rusty_v8-assets.sha256 (reason above) -- run 'cargo clean -p $v8_build_pkg --release' and re-run; the asset was not copied or signed"
 # After the build as well as before it: cargo read the sources for minutes.
 assert_head_is_tag "after the native Windows build"
 cp target/release/oam.exe "$RELEASE_DIR/oam-aarch64-pc-windows-msvc.exe"
@@ -1469,7 +1479,7 @@ else
   CARGO_TARGET_DIR=target/x64-host \
     cargo +"$pinned_rust-x86_64-pc-windows-msvc" build --release -p oam_cli
   assert_v8_linked_digests "$v8_build_ver" target/x64-host/release \
-    || fail "the V8 the win-x64 build linked does not match .cargo/rusty_v8-assets.sha256 (reason above) -- run 'CARGO_TARGET_DIR=target/x64-host cargo clean -p v8 --release' and re-run; the asset was not copied or signed"
+    || fail "the V8 the win-x64 build linked does not match .cargo/rusty_v8-assets.sha256 (reason above) -- run 'CARGO_TARGET_DIR=target/x64-host cargo clean -p $v8_build_pkg --release' and re-run; the asset was not copied or signed"
   assert_head_is_tag "after the win-x64 build"
   cp target/x64-host/release/oam.exe "$RELEASE_DIR/oam-x86_64-pc-windows-msvc.exe"
   sign_win_asset "$RELEASE_DIR/oam-x86_64-pc-windows-msvc.exe"

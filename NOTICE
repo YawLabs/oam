@@ -12,10 +12,16 @@ oam embeds the V8 JavaScript engine, distributed under the 3-clause BSD license
 reproduced below. BSD-3-Clause requires this notice be reproduced in binary
 redistributions, which every released `oam` binary is.
 
-V8 is pulled in as a prebuilt static library by the `v8` crate's build script,
-so its license text appears nowhere in the cargo dependency graph and cannot be
-collected by `cargo about`. It is reproduced here from
-https://raw.githubusercontent.com/v8/v8/main/LICENSE and must be refreshed if
+The embedded V8 is version 15.0.245.89: upstream V8 15.0.245.2 plus the
+upstream backports V8 landed on its 15.0 branch since, built by Yaw Labs from
+those sources (https://github.com/YawLabs/v8, branch oam/15.0.245.89, with the
+embedder patches rusty_v8 applies). It is pulled in as a prebuilt static
+library -- published as a release of https://github.com/YawLabs/oam_v8 --
+by the build script of the `oam_v8` crate (oam's fork of rusty_v8, the Deno
+authors' `v8` crate), so its license text appears nowhere in the cargo
+dependency graph and cannot be collected by `cargo about`. It is reproduced
+here from that version's LICENSE (identical to
+https://raw.githubusercontent.com/v8/v8/main/LICENSE) and must be refreshed if
 the embedded V8 version changes.
 
 This license applies to all parts of V8 that are not externally
@@ -216,10 +222,10 @@ OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 Third-party code inside the V8 static library
 ================================================================================
 
-oam links a PREBUILT V8 static library, supplied by the `v8` crate. That crate
-declares itself MIT -- which covers its Rust bindings -- and ships no license
-files at all, so `cargo about` reports only "v8: MIT" and cannot see anything
-compiled into the library itself. The section above covers V8 proper; this one
+oam links a PREBUILT V8 static library, built by Yaw Labs and supplied by the
+`oam_v8` crate (oam's fork of rusty_v8, the `v8` crate). That crate declares
+itself MIT -- which covers its Rust bindings -- so `cargo about` reports only
+"oam_v8: MIT" and cannot see anything compiled into the library itself. The section above covers V8 proper; this one
 covers the third-party code V8 bundles, which is redistributed in every oam
 binary and carries its own terms.
 
@@ -285,7 +291,7 @@ markupsafe -- under the respective copyright lines listed above)
 
 The four upstreams word the three clauses slightly differently (the name
 clause in particular), so each text is reproduced as its upstream LICENSE file
-has it rather than merged into one. They are not in the `v8` crate; refresh
+has it rather than merged into one. They are not in the `oam_v8` crate; refresh
 them from the upstream trees on a V8 bump.
 
 ---- partition_alloc, rust (the Chromium LICENSE) ----
