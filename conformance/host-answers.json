@@ -549,8 +549,7 @@
                 "uncaughtException t1|t2|immediate": 2
               },
               "oam": {
-                "uncaughtException t1|immediate|t2": 199,
-                "uncaughtException t1|t2|immediate": 1
+                "uncaughtException t1|immediate|t2": 200
               },
               "divergent": false
             },
@@ -604,16 +603,15 @@
               "armBusy": true,
               "bodyBusy": false,
               "accepted": [
-                "uncaughtException t1|immediate|t2",
                 "uncaughtException t1|t2|immediate"
               ],
               "node": {
                 "uncaughtException t1|t2|immediate": 200
               },
               "oam": {
-                "uncaughtException t1|immediate|t2": 200
+                "uncaughtException t1|t2|immediate": 200
               },
-              "divergent": true
+              "divergent": false
             },
             "immediate-both-busy": {
               "arm": "immediate",
@@ -669,12 +667,13 @@
                 "uncaughtException t1|t2|immediate"
               ],
               "node": {
-                "uncaughtException t1|immediate|t2": 200
+                "uncaughtException t1|immediate|t2": 199,
+                "uncaughtException t1|t2|immediate": 1
               },
               "oam": {
                 "uncaughtException t1|t2|immediate": 200
               },
-              "divergent": true
+              "divergent": false
             },
             "io-both-busy": {
               "arm": "io",
@@ -911,16 +910,15 @@
               "armBusy": true,
               "bodyBusy": false,
               "accepted": [
-                "uncaughtException t1|immediate|t2",
                 "uncaughtException t1|t2|immediate"
               ],
               "node": {
                 "uncaughtException t1|t2|immediate": 200
               },
               "oam": {
-                "uncaughtException t1|immediate|t2": 200
+                "uncaughtException t1|t2|immediate": 200
               },
-              "divergent": true
+              "divergent": false
             },
             "immediate-both-busy": {
               "arm": "immediate",
