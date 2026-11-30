@@ -2007,19 +2007,71 @@ case "$PF_A|$PF_B" in
   *) fail "expected full coverage to pass and a missing decompressed lib to fail; got: [$PF_A] [$PF_B]" ;;
 esac
 
-it "v8-pin: the published triples are exactly the five release legs (oam_v8 publishes no aarch64-unknown-linux-gnu)"
-eq "$(v8_published_triples | tr '\n' ' ')" "x86_64-pc-windows-msvc aarch64-pc-windows-msvc aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu "
+it "v8-pin: the published triples are the five release legs plus aarch64-unknown-linux-gnu (WSL on the arm64 box)"
+eq "$(v8_published_triples | tr '\n' ' ')" "x86_64-pc-windows-msvc aarch64-pc-windows-msvc aarch64-apple-darwin x86_64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu "
+
+# v8_git_longpaths reads core.longpaths the way cargo's checkout sees it:
+# global, else system -- never this repository's own config. Driven with
+# GIT_CONFIG_GLOBAL / GIT_CONFIG_SYSTEM fixture files, from inside a fixture
+# repo whose LOCAL config says true (which must not count).
+LP="$SUITE_TMP/longpaths"
+mkdir -p "$LP"
+( cd "$LP" && git init -q repo && git -C repo config core.longpaths true ) >/dev/null 2>&1
+: > "$LP/empty"
+printf '[core]\n\tlongpaths = true\n' > "$LP/true"
+printf '[core]\n\tlongpaths = yes\n' > "$LP/yes"
+printf '[core]\n\tlongpaths = false\n' > "$LP/false"
+lp_run(){ # lp_run <global-file> <system-file> <os> -- the verdict, then rc=N
+  ( cd "$LP/repo" && GIT_CONFIG_GLOBAL="$LP/$1" GIT_CONFIG_SYSTEM="$LP/$2" v8_git_longpaths "$3"; echo "rc=$?" ) | tr '\n' ' '
+}
+
+it "v8-longpaths: not Windows -> not-needed, whatever git says"
+eq "$(lp_run empty empty Linux)" "not-needed rc=0 "
+
+it "v8-longpaths: Windows with core.longpaths unset -> missing, even though the repo-local config says true"
+eq "$(lp_run empty empty MINGW64_NT-10.0-26300)" "missing rc=1 "
+
+it "v8-longpaths: Windows with global core.longpaths true (or yes) -> ok"
+eq "$(lp_run true empty MINGW64_NT-10.0-26300)|$(lp_run yes empty MSYS_NT-10.0)" "ok rc=0 |ok rc=0 "
+
+it "v8-longpaths: system true counts when global is unset; global false overrides system true"
+eq "$(lp_run empty true MINGW64_NT-10.0)|$(lp_run false true MINGW64_NT-10.0)" "ok rc=0 |missing rc=1 "
 
 it "v8-pin: the COMMITTED manifest pins every published triple at the locked binding-crate version"
 PF_OUT="$(bash -c '. scripts/lib/v8-mirror.sh; v8_digests_cover "$(v8_locked_version)" $(v8_published_triples) 2>&1; echo "rc=$?"')"
 eq "$PF_OUT" "rc=0"
 
-it "v8-pin: ci-local.sh refuses a host with no published prebuilt before it seeds, naming the host"
-PF_GUARD="$(grep -n 'v8_published_triples | grep -qxF -- "\$V8_HOST_TRIPLE"' scripts/ci-local.sh | head -n1 | cut -d: -f1)"
+it "v8-pin: ci-local.sh refuses no host for its triple (aarch64-unknown-linux-gnu under WSL is published again)"
+eq "$(grep -c 'v8_published_triples' scripts/ci-local.sh)" "0"
+
+it "v8-longpaths: ci-local.sh checks core.longpaths before the seed (its first cargo step), naming the fix"
+PF_LP="$(grep -n '^if ! v8_git_longpaths >/dev/null; then$' scripts/ci-local.sh | head -n1 | cut -d: -f1)"
 PF_SEEDL="$(grep -n 'v8_seed_verified "\$V8_LOCKED"' scripts/ci-local.sh | head -n1 | cut -d: -f1)"
-if [ -n "$PF_GUARD" ] && [ -n "$PF_SEEDL" ] && [ "$PF_GUARD" -lt "$PF_SEEDL" ] \
-   && sed -n "$PF_GUARD,$((PF_GUARD + 1))p" scripts/ci-local.sh | grep -q 'ko "oam_v8 publishes no prebuilt V8 for this host (\$V8_HOST_TRIPLE'; then pass
-else fail "guard:$PF_GUARD seed:$PF_SEEDL"; fi
+if [ -n "$PF_LP" ] && [ -n "$PF_SEEDL" ] && [ "$PF_LP" -lt "$PF_SEEDL" ] \
+   && sed -n "$((PF_LP + 1))p" scripts/ci-local.sh | grep -qF 'ko "git core.longpaths is not true' \
+   && sed -n "$((PF_LP + 1))p" scripts/ci-local.sh | grep -qF 'git config --global core.longpaths true'; then pass
+else fail "longpaths:$PF_LP seed:$PF_SEEDL"; fi
+
+it "v8-longpaths: release-local.sh checks core.longpaths in the cheap half (before the release lookup and every host probe)"
+PF_RLP="$(awk '
+  /^v8_git_longpaths >\/dev\/null \\$/ && !l { l = NR }
+  /git config --global core\.longpaths true"$/ && !f { f = NR }
+  /^assert_release_unpublished "preflight"$/ && !r { r = NR }
+  /build-platforms-tailnet\.sh" --preflight-only/ && !m { m = NR }
+  END { print (l && f == l + 1 && l < r && r < m) ? "ordered" : "l=" l " f=" f " r=" r " m=" m }' scripts/release-local.sh)"
+eq "$PF_RLP" "ordered"
+
+it "v8-pin: release-local.sh's preflight pins every PUBLISHED triple, not only this run's legs"
+if grep -qF 'mapfile -t v8_pin_triples < <({ v8_published_triples; printf' scripts/release-local.sh \
+   && grep -qF 'v8_digests_cover "$v8_mirror_ver" "${v8_pin_triples[@]}"' scripts/release-local.sh \
+   && ! grep -qF 'v8_digests_cover "$v8_mirror_ver" "${v8_mirror_triples[@]}"' scripts/release-local.sh; then pass
+else fail "expected v8_digests_cover over v8_pin_triples (published + legs)"; fi
+
+it "v8-pin: no release script still points at the retired mirror or re-mirror recipe"
+PF_OLD="$(grep -n -i 'YawLabs/rusty_v8\|denoland\|re-mirror\|YawLabs mirror\|rusty_v8 prebuilt\|cargo clean -p v8\b\|cargo update -p v8\b' \
+  scripts/release-local.sh scripts/ci-local.sh scripts/build-remote.sh scripts/build-platforms-mac-linux.sh \
+  scripts/build-platforms-tailnet.sh scripts/mac-linux-vm.sh scripts/lib/v8-mirror.sh scripts/v8-asset-digests.sh || true)"
+eq "$PF_OLD" ""
 
 it "v8-pin: ci-local.sh seeds before its first cargo build step and checks the linked lib after step 5"
 PF_SEEDL="$(grep -n 'v8_seed_verified "\$V8_LOCKED"' scripts/ci-local.sh | head -n1 | cut -d: -f1)"
@@ -2030,17 +2082,18 @@ if [ -n "$PF_SEEDL" ] && [ -n "$PF_CLIPPY" ] && [ -n "$PF_BUILD" ] && [ -n "$PF_
    && [ "$PF_SEEDL" -lt "$PF_CLIPPY" ] && [ "$PF_BUILD" -lt "$PF_CHECK" ]; then pass
 else fail "seed:$PF_SEEDL clippy:$PF_CLIPPY build:$PF_BUILD check:$PF_CHECK"; fi
 
-it "v8-pin: build-remote.sh seeds in prep and checks every build that links a shipped binary"
+it "v8-pin: build-remote.sh seeds in prep, then fetches the oam_v8 git checkout there, and checks every build that links a shipped binary"
 PF_BR="$(awk '
   /^remote_prep\(\)/ { f = "prep" } /^run_test\(\)/ { f = "test" }
   /^build_host_release\(\)/ { f = "host" } /^build_mac_x64\(\)/ { f = "x64" }
   /^}/ { f = "" }
   f == "prep" && /v8_seed_remote$/ { p = 1 }
+  f == "prep" && p && /^  cargo fetch \\$/ { p = 2 }
   f == "test" && /v8_assert_remote target\/debug/ { t = 1 }
   f == "host" && /v8_assert_remote target\/release/ { h = 1 }
   f == "x64" && /v8_assert_remote "\$\{v8_dirs\[@\]\}"/ { x = 1 }
   END { print p + 0, t + 0, h + 0, x + 0 }' scripts/build-remote.sh)"
-eq "$PF_BR" "1 1 1 1"
+eq "$PF_BR" "2 1 1 1"
 
 it "v8-pin: release-local.sh seeds both Windows triples before the Windows builds and checks each one before it is copied"
 # Line order, in the order the release runs them: seed, native build, its
@@ -2129,8 +2182,9 @@ DG_OUT="$(dg_run "$DG_VER")"
 DG_M="$(tr -d '\r' < "$DG_REPO/.cargo/rusty_v8-assets.sha256")"
 DG_WANT_GZ="$(sha256sum < "$DG_REL/$DG_WIN_GZ" | awk '{print $1}')"
 DG_WANT_RAW="$(gzip -dc < "$DG_REL/$DG_WIN_GZ" | sha256sum | awk '{print $1}')"
-if [ "${DG_OUT##*$'\n'}" = "rc=0" ] && [ "$(grep -c "^[0-9a-f]\{64\}  v$DG_VER/" <<<"$DG_M")" = 15 ] \
-   && [ "$(head -n1 <<<"$DG_M")" = "# kept header" ] && ! grep -q 'stale-line\|aarch64-unknown-linux-gnu' <<<"$DG_M" \
+if [ "${DG_OUT##*$'\n'}" = "rc=0" ] && [ "$(grep -c "^[0-9a-f]\{64\}  v$DG_VER/" <<<"$DG_M")" = 18 ] \
+   && [ "$(head -n1 <<<"$DG_M")" = "# kept header" ] && ! grep -q 'stale-line' <<<"$DG_M" \
+   && grep -q "  v$DG_VER/librusty_v8_release_aarch64-unknown-linux-gnu\.a\.gz\$" <<<"$DG_M" \
    && grep -qxF "$DG_WANT_GZ  v$DG_VER/$DG_WIN_GZ" <<<"$DG_M" \
    && grep -qxF "$DG_WANT_RAW  v$DG_VER/${DG_WIN_GZ%.gz}" <<<"$DG_M"; then pass
 else fail "got: $DG_OUT // manifest: $DG_M"; fi

@@ -1,6 +1,7 @@
 # shellcheck shell=bash
 # =============================================================================
-# The checks behind .cargo/config.toml's RUSTY_V8_MIRROR hedge:
+# The checks behind .cargo/config.toml's RUSTY_V8_MIRROR (the YawLabs/oam_v8
+# releases every prebuilt V8 comes from):
 #
 #   v8_mirror_asset_urls      -- the exact URLs a build of a given
 #                                target-triple set would fetch for a given
@@ -13,15 +14,17 @@
 #   assert_v8_linked_digests  -- AFTER cargo: the lib a tree linked and the
 #                                binding it compiled match the same pins.
 #   v8_digests_cover          -- the pins cover every asset of a triple set.
+#   v8_git_longpaths          -- Windows can check out the oam_v8 git dependency.
 #
 # Why they exist: the config [env] entry does NOT override a pre-set
 # environment variable, so one stray RUSTY_V8_MIRROR in a leg's environment
-# silently bypasses the hedge while every build stays green. And the mirror
-# path embeds CARGO_PKG_VERSION (the LOCKED binding-crate version, per
-# Cargo.lock), so a `cargo update -p oam_v8` (`-p v8` before the switch to
-# oam_v8) invalidates the fork's release with no Cargo.toml edit;
-# checking the fork BEFORE the legs start costs seconds instead of failing deep
-# inside a gate run. Every check compares against the value COMMITTED in
+# silently bypasses the committed origin while every build stays green. And
+# the release path embeds CARGO_PKG_VERSION (the LOCKED binding-crate
+# version, per Cargo.lock: oam_v8's git tag v<X.Y.Z> carries X.Y.Z), so moving
+# the tag in Cargo.toml -- or a `cargo update -p oam_v8` after the tag moved
+# -- needs a YawLabs/oam_v8 release that may not exist yet; checking the
+# release BEFORE the legs start costs seconds instead of failing deep inside
+# a gate run. Every check compares against the value COMMITTED in
 # .cargo/config.toml, never the environment's, and refuses when the
 # environment overrides it. The content pins (second half of the file) are why
 # an origin check alone is not enough.
@@ -134,18 +137,54 @@ v8_mirror_asset_names() {
 
 # v8_published_triples -- the target triples whose prebuilt (static lib +
 # src_binding) every YawLabs/oam_v8 release publishes and
-# .cargo/rusty_v8-assets.sha256 pins: exactly oam's five release legs
-# (release-local.sh). scripts/v8-asset-digests.sh hashes these, and
-# ci-local.sh refuses up front on a host that is not one of them (an
-# aarch64-unknown-linux-gnu WSL build, say) instead of failing later on a
-# missing pin. Keep it in step with the oam_v8 release workflow.
+# .cargo/rusty_v8-assets.sha256 pins: oam's five release legs
+# (release-local.sh) plus aarch64-unknown-linux-gnu, which ships no oam asset
+# but is what WSL builds on the arm64 Windows release box (the linux
+# conformance step runs a full oam there). scripts/v8-asset-digests.sh hashes
+# exactly these, and release-local.sh's preflight refuses a manifest that
+# does not pin every one of them. Keep it in step with the oam_v8 release
+# workflow.
 v8_published_triples() {
   printf '%s\n' \
     x86_64-pc-windows-msvc \
     aarch64-pc-windows-msvc \
     aarch64-apple-darwin \
     x86_64-apple-darwin \
-    x86_64-unknown-linux-gnu
+    x86_64-unknown-linux-gnu \
+    aarch64-unknown-linux-gnu
+}
+
+# v8_git_longpaths [uname-s] -- whether cargo can check oam_v8 out on this
+# host. The binding crate is a git dependency (Cargo.toml), and its checkout
+# holds paths longer than Windows' MAX_PATH (a 266-character submodule path),
+# which git and cargo's libgit2 write on Windows only with core.longpaths
+# set. Without it the failure surfaces inside the first cargo step as a
+# checkout error that names neither the setting nor the fix. Prints one word:
+#   not-needed  -- not Windows (uname -s is not MINGW*/MSYS*/CYGWIN*): no
+#                  MAX_PATH, nothing to check;
+#   ok          -- core.longpaths is true for cargo;
+#   missing     -- it is unset or false; return 1.
+# Read the way cargo reads it: cargo's checkouts live under $CARGO_HOME, not
+# in this repository, so only the global and system config count, never a
+# repo-local core.longpaths in this checkout (which git config --get alone
+# would also report). Global wins over system when both set it, as in git.
+# --type=bool, so yes/on/1 count as true. The OS is an argument for the
+# suite; callers pass nothing.
+v8_git_longpaths() {
+  local os="${1:-$(uname -s)}" v
+  case "$os" in
+    MINGW* | MSYS* | CYGWIN*) ;;
+    *) printf '%s\n' not-needed; return 0 ;;
+  esac
+  v="$(git config --global --type=bool --get core.longpaths 2>/dev/null)" \
+    || v="$(git config --system --type=bool --get core.longpaths 2>/dev/null)" \
+    || v=""
+  if [ "$v" = "true" ]; then
+    printf '%s\n' ok
+    return 0
+  fi
+  printf '%s\n' missing
+  return 1
 }
 
 # v8_mirror_asset_urls <version> <target>... -- the full URLs under the
@@ -333,7 +372,7 @@ v8_seed_verified() {
     fi
     if [ "$got" != "$want" ]; then
       rm -f "$tmp"
-      echo "v8_seed_verified: $url hashes to $got, not the pinned $want (.cargo/rusty_v8-assets.sha256) -- refused and deleted. The mirror is not serving the bytes that were pinned" >&2
+      echo "v8_seed_verified: $url hashes to $got, not the pinned $want (.cargo/rusty_v8-assets.sha256) -- refused and deleted. The release (RUSTY_V8_MIRROR) is not serving the bytes that were pinned" >&2
       return 1
     fi
     mv -f "$tmp" "$seed" || { rm -f "$tmp"; echo "v8_seed_verified: cannot move the verified download into $seed" >&2; return 1; }

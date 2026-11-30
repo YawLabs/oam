@@ -196,9 +196,9 @@ ko()  { echo -e "${RED}  [fail]${NC} $*" >&2; exit 1; }
 # shellcheck source=lib/build-locks.sh
 . scripts/lib/build-locks.sh
 
-# The rusty_v8 prebuilt's content pins (why in the lib's header): before the
-# first cargo step, every asset this host's build fetches is downloaded from the
-# YawLabs mirror and kept only if it matches .cargo/rusty_v8-assets.sha256;
+# The V8 prebuilt's content pins (why in the lib's header): before the first
+# cargo step, every asset this host's build fetches is downloaded from the
+# YawLabs/oam_v8 release and kept only if it matches .cargo/rusty_v8-assets.sha256;
 # after the build, the lib it linked and the binding it compiled are hashed
 # against the same file. A pre-set RUSTY_V8_MIRROR / RUSTY_V8_ARCHIVE /
 # V8_FROM_SOURCE fails both.
@@ -500,6 +500,14 @@ rust_oracle_preflight() {
 }
 rust_oracle_preflight
 
+# Before ANY cargo step: on Windows, cargo can check out the oam_v8 git
+# dependency only with core.longpaths (lib/v8-mirror.sh, v8_git_longpaths).
+# Without it the first build dies in cargo's checkout with an error that
+# names neither the setting nor the fix.
+if ! v8_git_longpaths >/dev/null; then
+  ko "git core.longpaths is not true for cargo on this Windows host -- the oam_v8 git checkout holds paths past MAX_PATH. Fix: git config --global core.longpaths true"
+fi
+
 # Before ANY cargo step (fmt runs no build script, but clippy at step 3 runs
 # v8's): put the verified prebuilt where v8's build.rs takes it from, so no
 # build in this run downloads a lib or binding nobody hashed (lib/v8-mirror.sh).
@@ -508,13 +516,6 @@ rust_oracle_preflight
 V8_LOCKED="$(v8_locked_version)" || ko "could not read the locked v8 version from Cargo.lock"
 V8_HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
 [ -n "$V8_HOST_TRIPLE" ] || ko "could not read the host triple from 'rustc -vV'"
-# oam_v8 publishes (and the manifest pins) a prebuilt only for the release
-# triples. Any other host -- aarch64-unknown-linux-gnu under WSL on the arm64
-# Windows box, say -- has no prebuilt to seed, so say that instead of a
-# "pins no digest" that suggests regenerating the manifest would help.
-if ! v8_published_triples | grep -qxF -- "$V8_HOST_TRIPLE"; then
-  ko "oam_v8 publishes no prebuilt V8 for this host ($V8_HOST_TRIPLE; lib/v8-mirror.sh, v8_published_triples) -- the gate links only the pinned release prebuilts, so run it on one of those hosts"
-fi
 if ! v8_seed_verified "$V8_LOCKED" "$V8_HOST_TRIPLE"; then
   ko "the V8 prebuilt for $V8_HOST_TRIPLE could not be verified against .cargo/rusty_v8-assets.sha256 (reason above) -- nothing unverified was kept"
 fi
@@ -684,7 +685,7 @@ fi
 # names the same URL. The `!` catches the assert's 1, so this stays safe under
 # set -e.
 if ! assert_v8_linked_digests "$V8_LOCKED" "$DEBUG_DIR"; then
-  ko "the V8 static lib or binding this build linked does not match .cargo/rusty_v8-assets.sha256 (reason above) -- delete $DEBUG_DIR/build/gn_out and rebuild; if it fails again, the mirror or the cargo registry is serving bytes that were never pinned"
+  ko "the V8 static lib or binding this build linked does not match .cargo/rusty_v8-assets.sha256 (reason above) -- delete $DEBUG_DIR/build/gn_out and rebuild; if it fails again, the YawLabs/oam_v8 release or the oam_v8 git checkout under \$CARGO_HOME/git is serving bytes that were never pinned"
 fi
 
 if [ "$SKIP_TESTS" -eq 0 ]; then

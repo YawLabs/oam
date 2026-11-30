@@ -117,7 +117,8 @@ RUST_TEST_THREADS = "4"
 # (the download helper is `curl -f` and panics on failure; oam_v8 has no
 # fallback origin at all). Publish recipe for a new <X.Y.Z>: in a YawLabs/oam_v8
 # checkout of tag v<X.Y.Z>, build each triple in lib/v8-mirror.sh's
-# v8_published_triples (oam's five release legs) with V8_FROM_SOURCE=1 and
+# v8_published_triples (oam's five release legs, plus aarch64-unknown-linux-gnu
+# for WSL on the arm64 Windows box) with V8_FROM_SOURCE=1 and
 # collect, per triple, the gzipped static lib (rusty_v8_release_<triple>.lib.gz
 # or librusty_v8_release_<triple>.a.gz) and src_binding_release_<triple>.rs;
 # write `sha256sum * > SHA256SUMS` over those files; then

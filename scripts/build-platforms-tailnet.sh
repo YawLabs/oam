@@ -73,7 +73,8 @@
 #
 # Prereqs:
 #   - Tailscale up on this box + the Air; ACLs allow SSH (22).
-#   - Air toolchain: Xcode CLT; Rosetta 2 for the x64 leg (build-remote.sh
+#   - Air toolchain: Xcode or its Command Line Tools (either works: the
+#     prebuilt V8 needs no Xcode-only tool); Rosetta 2 for the x64 leg (build-remote.sh
 #     names the install command if missing). rustup auto-installs on first
 #     prep, and so does the conformance oracle: exactly the Node in
 #     .node-version, from nodejs.org into ~/.cache/oam-node. The Air's own

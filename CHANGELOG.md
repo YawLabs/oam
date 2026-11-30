@@ -44,6 +44,8 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
   `oam-v<ver>-<arch>-<tag>` subdirectory. No action is needed.
 - **Building oam on Windows needs `git config --global core.longpaths true`.** The oam_v8 git
   checkout holds paths longer than MAX_PATH, which cargo's libgit2 writes only with that setting.
+  `scripts/ci-local.sh` and `scripts/release-local.sh` check it before their first cargo step and
+  name the fix, instead of dying inside cargo's checkout.
 
 ### Fixed
 

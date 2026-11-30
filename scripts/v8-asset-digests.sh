@@ -47,7 +47,8 @@ LOCKED="$(v8_locked_version)" || die "could not read the locked V8 binding-crate
 [ "$VERSION" = "$LOCKED" ] \
   || die "Cargo.lock locks the V8 binding crate at $LOCKED, not $VERSION -- the manifest must pin the version builds actually use"
 
-# Every triple the release publishes a prebuilt for: oam's five release legs.
+# Every triple the release publishes a prebuilt for: oam's five release legs
+# plus aarch64-unknown-linux-gnu (WSL on the arm64 Windows release box).
 mapfile -t TRIPLES < <(v8_published_triples)
 [ "${#TRIPLES[@]}" -gt 0 ] || die "v8_published_triples listed no triples"
 
