@@ -37875,8 +37875,12 @@ fn worker_threads_message_port_close_event() {
 
 #[test]
 fn install_missing_lockfile_fails() {
-    // Run `oam install` in a temp dir with no package-lock.json.
-    let tmp = write_temp("install-nolock/.keep", "");
+    // Run `oam install` in a project (a package.json) with no
+    // package-lock.json. The package.json is what makes the dir the project:
+    // without one, the walk for a lockfile-only checkout goes on up, and a
+    // stray package-lock.json in the temp dir (another project's) was
+    // installed instead of this test failing.
+    let tmp = write_temp("install-nolock/package.json", r#"{"name":"nolock"}"#);
     let dir = tmp.parent().unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
         .suite_env()
@@ -37894,6 +37898,38 @@ fn install_missing_lockfile_fails() {
     assert!(
         stderr.contains("OAM-PKG0001"),
         "expected OAM-PKG0001 diagnostic; stderr: {stderr}"
+    );
+}
+
+#[test]
+fn install_stops_at_the_project_and_never_installs_an_ancestor_lockfile() {
+    // A project with a package.json and no lockfile, inside a directory that
+    // does hold one. `npm ci` fails in the project; oam used to climb past
+    // it, install the outer lockfile and write node_modules OUTSIDE the
+    // project.
+    let outer = write_temp(
+        "install-ancestor/package-lock.json",
+        r#"{"name":"outer","lockfileVersion":3,"requires":true,"packages":{"":{"name":"outer"}}}"#,
+    );
+    let outer = outer.parent().unwrap();
+    let inner = write_temp("install-ancestor/inner/package.json", r#"{"name":"inner"}"#);
+    let inner = inner.parent().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["install"])
+        .current_dir(inner)
+        .env("OAM_CACHE_DIR", outer.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success() && stderr.contains("OAM-PKG0001"),
+        "a project with no lockfile must fail with OAM-PKG0001, not install its parent's; \
+         stdout: {} stderr: {stderr}",
+        String::from_utf8_lossy(&out.stdout),
+    );
+    assert!(
+        !outer.join("node_modules").exists() && !inner.join("node_modules").exists(),
+        "no node_modules may be written for a project that has no lockfile"
     );
 }
 
