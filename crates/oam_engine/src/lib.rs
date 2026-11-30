@@ -25,6 +25,7 @@ mod crypto_mac;
 mod crypto_ops;
 pub mod fork;
 mod inspector;
+mod js;
 mod modules;
 /// The N-API C-ABI layer. Feature-gated (default ON): a build that can never
 /// load a `.node` addon should ship neither this module's `unsafe` FFI surface

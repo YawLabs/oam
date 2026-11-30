@@ -12,6 +12,7 @@
 //! {...}}`, the init already reduced to its string members by the JS side --
 //! and answer JSON, or a status string the JS side turns into node's error.
 
+use crate::js;
 use urlpattern::quirks::{self, StringOrInit, UrlPatternInit};
 
 /// What `input` JSON names: a pattern / URL string or an init dictionary.
@@ -70,48 +71,41 @@ pub(crate) fn match_input(input_json: &str, base_url: Option<&str>) -> MatchInpu
 
 /// urlPatternParse(inputJson, baseURL?, ignoreCase) -> JSON string, or null
 /// for an invalid pattern.
-pub(crate) fn op_url_pattern_parse(
-    scope: &mut v8::PinScope<'_, '_>,
-    args: v8::FunctionCallbackArguments<'_>,
-    mut rv: v8::ReturnValue<'_, v8::Value>,
+pub(crate) fn op_url_pattern_parse<'s>(
+    scope: &mut js::Scope<'s, '_>,
+    args: js::Args<'s>,
+    rv: js::Rv<'s>,
 ) {
-    let Some(input) = crate::node_ops::arg_string(scope, &args, 0) else {
-        crate::node_ops::throw_type_error(scope, "urlPatternParse: input required");
+    let mut cx = js::Call::new(scope, args, rv);
+    let Some(input) = cx.string(0) else {
+        cx.throw_type_error("urlPatternParse: input required");
         return;
     };
-    let base = crate::node_ops::arg_string(scope, &args, 1);
-    let ignore_case = args.get(2).boolean_value(scope);
+    let base = cx.string(1);
+    let ignore_case = cx.boolean(2);
     match parse_pattern(&input, base.as_deref(), ignore_case) {
-        Some(json) => {
-            let s = v8::String::new(scope, &json).unwrap();
-            rv.set(s.into());
-        }
-        None => rv.set_null(),
+        Some(json) => cx.ret_str(&json),
+        None => cx.ret_null(),
     }
 }
 
 /// urlPatternMatchInput(inputJson, baseURL?) -> JSON string of the component
 /// values, null when the input is no URL, or the string "init-with-base".
-pub(crate) fn op_url_pattern_match_input(
-    scope: &mut v8::PinScope<'_, '_>,
-    args: v8::FunctionCallbackArguments<'_>,
-    mut rv: v8::ReturnValue<'_, v8::Value>,
+pub(crate) fn op_url_pattern_match_input<'s>(
+    scope: &mut js::Scope<'s, '_>,
+    args: js::Args<'s>,
+    rv: js::Rv<'s>,
 ) {
-    let Some(input) = crate::node_ops::arg_string(scope, &args, 0) else {
-        crate::node_ops::throw_type_error(scope, "urlPatternMatchInput: input required");
+    let mut cx = js::Call::new(scope, args, rv);
+    let Some(input) = cx.string(0) else {
+        cx.throw_type_error("urlPatternMatchInput: input required");
         return;
     };
-    let base = crate::node_ops::arg_string(scope, &args, 1);
+    let base = cx.string(1);
     match match_input(&input, base.as_deref()) {
-        MatchInput::Values(json) => {
-            let s = v8::String::new(scope, &json).unwrap();
-            rv.set(s.into());
-        }
-        MatchInput::NoMatch => rv.set_null(),
-        MatchInput::InitWithBase => {
-            let s = v8::String::new(scope, "init-with-base").unwrap();
-            rv.set(s.into());
-        }
+        MatchInput::Values(json) => cx.ret_str(&json),
+        MatchInput::NoMatch => cx.ret_null(),
+        MatchInput::InitWithBase => cx.ret_str("init-with-base"),
     }
 }
 
