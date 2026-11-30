@@ -5283,8 +5283,12 @@ phase, relative to the callback that posted the task, is the whole matrix:
 or an op completion while node would still be in that check phase (an immediate queued before
 it began, bounded by insertion seq) or in the timers phase that follows it (a timer due by the
 clock after the callback). The task then runs after the timer, as in node. Re-measured
-200x on windows-aarch64: 20 cells, `immediate-arm-busy` matches; macOS and Linux need
-re-measuring on their hosts.
+200x per cell per runtime on all three release hosts (node v26.13.1; darwin-arm64 and
+linux-x64 at `1d25ee1b`): `immediate-arm-busy` is `t2` first 200/200 under both runtimes
+on every host. The only divergent cell left is `io-arm-busy` on linux-x64 (node `immediate`
+first 200/200, oam `t2` first 200/200). On darwin-arm64 it is not flagged only because node
+answered `t2` first in 1 of its 200 runs there; oam's answer is the same `t2` first, so it
+is the same gap.
 
 **Still divergent: `io-arm-busy` on macOS and Linux.** Matching it means running, right after
 a completion callback, the tasks it posted -- but only for threadpool-class ops (fs,
