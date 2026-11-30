@@ -58,27 +58,35 @@ its own module ecosystem. Those are not goals here.
 
 ## vs Bun
 
-Every figure in this section comes from the committed run at commit `acec008`
-(oam 0.9.0), release profile, host windows-aarch64. The benchmarks are a manual
-run that no gate or release script repeats, so these figures describe that
-version and not necessarily the current release. That run also took fewer
-samples than the harness takes now (the median of 10, 5 or 3 runs per case,
-where `xtask/src/bench.rs` now takes 20, 15 or 10), so read a small margin as
-noise until the table is regenerated. The full table is in
-[`BENCHMARKS.md`](../BENCHMARKS.md) and the raw samples are in
-[`bench/results.json`](../bench/results.json).
+Every figure in this section comes from the committed run at commit `077332c9`
+(oam 0.22.0), release profile, host windows-aarch64, against node v26.13.1 and
+bun 1.3.14. The benchmarks are a manual run that no gate or release script
+repeats, so these figures describe that version and not necessarily the current
+release. The run took the harness's full sample counts (the median of 20 runs
+for `cold-start` and the three MCP rows, 15 for `url-parse`, `fs-read`,
+`json-parse` and `crypto-hash`, 10 for the two HTTP rows), but a gap of a few
+percent is still within what the raw samples spread over. oam's two HTTP rows are not from the `077332c9` tree: a
+filtered re-run measured them at `077332c9+wip` (still oam 0.22.0), as the table
+notes. The full table is in [`BENCHMARKS.md`](../BENCHMARKS.md) and the raw
+samples are in [`bench/results.json`](../bench/results.json).
 
 Bun is faster than oam at several things and the benchmark table says so
-plainly — it wins four of the ten rows on the same hardware: `url-parse`,
-`http-throughput`, `http-keepalive-latency` (0.07ms against oam's 0.25ms, where
-oam only ties Node; that row was re-measured at `031e7e8`, as the table notes)
-and `crypto-hash`, the last of them by nearly 6x. If raw single-process throughput is
-what you are optimising, benchmark Bun. (Node, not Bun, is the one to beat on
-`fs-read`, and it does — narrowly.)
+plainly — it wins five of the ten rows on the same hardware: `url-parse`,
+`http-throughput`, `http-keepalive-latency` (0.06ms against oam's 9.58ms; Node
+is at 0.07ms, so oam is far behind both runtimes on that row, not just Bun),
+`fs-read` and `crypto-hash`, the last of them by nearly 6x (27.50ms against
+157.22ms). HTTP over loopback is oam's weak spot in this run:
+`http-throughput` is 1886.79ms against Bun's 29.38ms and Node's 60.46ms. That is
+a regression, not where oam has always been -- the previous committed run
+measured it at 47.78ms, and `http-keepalive-latency` at 0.25ms -- and the two
+rows were re-measured twice with stable medians, on the `+wip` tree above. If raw
+single-process throughput is what you are optimising, benchmark Bun. (Node, not
+Bun, wins `json-parse`, 45.27ms against oam's 57.81ms and Bun's 70.87ms.)
 
 oam wins where the workload is **spawn-heavy and short-lived**, which is exactly
-the MCP sidecar shape: `mcp-cold-start` 35ms vs Bun's 483ms, `mcp-idle-rss` 25MB
-vs 98MB, `mcp-first-call-latency` 0.34ms vs 5.04ms. A broker that starts a dozen
+the MCP sidecar shape: `mcp-cold-start` 51.83ms vs Bun's 148.71ms, `mcp-idle-rss`
+35.45MB vs 98.39MB, `mcp-first-call-latency` 0.21ms vs 3.22ms. oam also wins
+`cold-start` (30.03ms vs Bun's 45.39ms). A broker that starts a dozen
 sidecars pays those costs a dozen times.
 
 Treat the spawn-bound rows as the softest numbers in the set. `cold-start`,
