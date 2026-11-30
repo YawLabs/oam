@@ -127,7 +127,8 @@ const LOOPBACK_MARKER = "oam-sidecar-matrix-fixture";
 const DATABASE_URL =
   process.env.OAM_MATRIX_DATABASE_URL ?? "postgresql://postgres@127.0.0.1:5432/postgres";
 // One SELECT that crosses every column type pg's wire decoding has to get
-// right, bytea included: bytea comes back as a Buffer, and Buffer is oam's.
+// right, bytea included: pg decodes bytea to a Buffer, Buffer is oam's, and
+// the sidecar renders that Buffer as `\x` hex text (from 0.14.2).
 const POSTGRES_PROBE_SQL =
   "SELECT 1 AS i, 'oam'::text AS t, true AS b, 1.5::float8 AS f, decode('6f616d','hex') AS bytes, NULL::text AS n";
 const RESP_FAKE_VERSION = "7.4.0";
@@ -292,9 +293,18 @@ const SIDECARS = [
         for (const [k, v] of Object.entries(want)) {
           if (row[k] !== v) return `pg_readonly column ${k} decoded as ${JSON.stringify(row[k])}, not ${JSON.stringify(v)}`;
         }
-        return row.bytes?.type === "Buffer" && JSON.stringify(row.bytes.data) === "[111,97,109]"
+        // postgres-mcp 0.14.2 (2026-11-23, a documented breaking change) renders
+        // a bytea as PostgreSQL's own `\x` hex text, from Buffer.isBuffer and
+        // toString("hex") on the value pg decoded; up to 0.14.1 it was the
+        // Buffer's toJSON. Holding the old spelling read the row UPSTREAM on
+        // the v0.22.0 gate: node "failed identically", and the adjudicator
+        // filed a stale harness as a broken sidecar, as with fetch-mcp 0.7.1
+        // above. The old spelling is NOT accepted alongside: on 0.14.2 it is
+        // what the replacer falls back to when Buffer.isBuffer says no to pg's
+        // value -- an oam Buffer regression this row exists to catch.
+        return row.bytes === "\\x6f616d"
           ? null
-          : `pg_readonly decoded bytea as ${JSON.stringify(row.bytes)}, not Buffer "oam"`;
+          : `pg_readonly decoded bytea as ${JSON.stringify(row.bytes)}, not "\\\\x6f616d" (the bytes "oam")`;
       },
     },
   },
@@ -346,6 +356,16 @@ const SIDECARS = [
         }),
       }),
       before: [{ tool: "puppeteer_navigate", args: (ctx) => ({ url: `${ctx.loopback.url}page` }) }],
+      // The box's browser not starting under EITHER runtime is the box, not a
+      // broken sidecar: on the v0.22.0 gate (2026-11-28) both arms got
+      // puppeteer's "Failed to launch the browser process!" with no browser
+      // output, the same tree passed both arms the next day, and the box
+      // logged GPU driver timeouts (LiveKernelEvent 141) minutes after that
+      // run. Only oam failing to launch it is still oam's (classifyCall).
+      unavailable: (why) =>
+        /Failed to launch the browser process|while waiting for the WS endpoint/.test(why)
+          ? "the browser on this box did not start under either runtime"
+          : false,
       // Evaluated IN the page, so the answer can only come from a browser that
       // loaded the fixture -- a navigate reply alone is a status line.
       tool: "puppeteer_evaluate",
@@ -736,7 +756,12 @@ async function runBounded(cmd, args, { timeoutMs, shell = false, env = process.e
   await new Promise((resolveTurn) => setImmediate(resolveTurn));
   return new Promise((resolveP) => {
     if (ending) return;
-    const child = spawnFn(cmd, args, { shell, env, stdio: ["ignore", "pipe", "pipe"] });
+    // With a shell, node joins the command and its args with spaces itself,
+    // and handed them apart it warns DEP0190 into the gate's output (node 24
+    // on). Handing it the joined line is the same command line, warning-free;
+    // the quoting it relies on is the caller's (npmInstallArgs).
+    const [file, argv] = shell ? [[cmd, ...args].join(" "), []] : [cmd, args];
+    const child = spawnFn(file, argv, { shell, env, stdio: ["ignore", "pipe", "pipe"] });
     inFlight.add(child);
     let stdout = "";
     let stderr = "";
@@ -1472,7 +1497,9 @@ function classifyBoot(oam, node, refused = null) {
  *  Verdicts are `{ ok: true, text }` or `{ ok: false, why }`. `unavailable`
  *  recognizes a failure that is the environment's (a refused connection), and
  *  only demotes when BOTH arms hit one -- node reaching the service where oam
- *  could not is oam's networking, not the environment. */
+ *  could not is oam's networking, not the environment. It returns true, or a
+ *  string naming what was missing when "the service refused" would not fit (a
+ *  browser that did not start). */
 function classifyCall(oam, node, deterministic, unavailable = () => false) {
   // No usable control. oam's failure stands on its own rather than being
   // excused by an arm that never reached the tool.
@@ -1483,8 +1510,10 @@ function classifyCall(oam, node, deterministic, unavailable = () => false) {
     };
   }
   if (!oam.ok && !node.ok) {
-    if (unavailable(oam.why) && unavailable(node.why)) {
-      return { state: "demoted", why: `the service refused both runtimes: ${oam.why}` };
+    const missing = unavailable(oam.why);
+    if (missing && unavailable(node.why)) {
+      const what = typeof missing === "string" ? missing : "the service refused both runtimes";
+      return { state: "demoted", why: `${what}: ${oam.why}` };
     }
     // The two arms often word a failure differently even when the cause is the
     // same -- an errno spelling, a path that is per-host by construction. That
@@ -2475,6 +2504,168 @@ async function selfTest() {
       },
     },
     {
+      name: "a browser that starts under neither runtime demotes, and says so; one only oam cannot start is oam's",
+      run() {
+        const { unavailable } = SIDECARS.find((s) => s.name === "puppeteer").call;
+        // Measured on the v0.22.0 gate, both arms, after oneLine.
+        const launch = "puppeteer_navigate (setup): tools/call error: Failed to launch the browser process! TROUBLESHOOTING: https://pptr.dev/troubleshooting";
+        const both = classifyCall({ ok: false, why: launch }, { ok: false, why: launch }, false, unavailable);
+        assertDeep(
+          [both.state, both.why.startsWith("the browser on this box did not start under either runtime: ")],
+          ["demoted", true],
+          "the box's browser is the environment, and the reason names the browser rather than a service",
+        );
+        assertDeep(
+          classifyCall({ ok: false, why: launch }, { ok: true, text: '"oam-sidecar-matrix-fixture"' }, false, unavailable).state,
+          "fail",
+          "node starting the browser oam could not is oam's process spawning",
+        );
+        assertDeep(
+          classifyCall({ ok: false, why: "tool reported an error: boom" }, { ok: false, why: "tool reported an error: boom" }, false, unavailable).state,
+          "upstream",
+          "any other identical failure is still the sidecar's",
+        );
+        // Demotion needs BOTH arms to read as the browser. A launch failure
+        // only oam reports, beside a node that failed some other way, is not
+        // the box -- whatever it is, the environment does not excuse it.
+        assertDeep(
+          classifyCall({ ok: false, why: launch }, { ok: false, why: "tool reported an error: boom" }, false, unavailable).state,
+          "upstream",
+          "an oam launch failure beside a different node failure is never demoted",
+        );
+        // puppeteer's other launch failure: a browser that started and never
+        // printed its DevTools endpoint (the launch timeout's own words).
+        const hung = "puppeteer_navigate (setup): tools/call error: Timed out after 30000 ms while waiting for the WS endpoint URL to appear in stdout!";
+        assertDeep(
+          classifyCall({ ok: false, why: hung }, { ok: false, why: hung }, false, unavailable).state,
+          "demoted",
+          "a browser that hangs at launch under both runtimes is the box too",
+        );
+      },
+    },
+    {
+      name: "postgres's bytea passes only in 0.14.2's \\x hex",
+      run() {
+        const { expect } = SIDECARS.find((s) => s.name === "postgres").call;
+        const rowWith = (bytes) => JSON.stringify({ rows: [{ i: 1, t: "oam", b: true, f: 1.5, bytes, n: null }] });
+        assertDeep(
+          [
+            expect(rowWith("\\x6f616d")),
+            // The replacer's fallback when Buffer.isBuffer is false: an oam
+            // Buffer regression, never a pass.
+            typeof expect(rowWith({ type: "Buffer", data: [111, 97, 109] })),
+            typeof expect(rowWith("\\x6f616e")),
+            typeof expect(rowWith("6f616d")),
+            typeof expect(rowWith({ 0: 111, 1: 97, 2: 109 })),
+          ],
+          [null, "string", "string", "string", "string"],
+          "only the hex of the bytes \"oam\" passes; the toJSON fallback, other bytes, a bare hex or a Buffer's indices do not",
+        );
+      },
+    },
+    {
+      name: "a reason is one line, whatever the sidecar's error text held",
+      run() {
+        assertDeep(
+          [
+            oneLine("Failed to launch the browser process!\n\n\nTROUBLESHOOTING: https://pptr.dev/troubleshooting\n"),
+            oneLine("a\r\n  b"),
+            oneLine("kept  as  is"),
+          ],
+          ["Failed to launch the browser process! TROUBLESHOOTING: https://pptr.dev/troubleshooting", "a b", "kept  as  is"],
+          "line breaks and the blank lines around them fold to one space; spacing within a line is left alone",
+        );
+        assertDeep(
+          callVerdict({ error: { code: -32603, message: "Failed!\n\n\nTROUBLESHOOTING: x\n" } }, () => null).why,
+          "tools/call error: Failed! TROUBLESHOOTING: x",
+          "a JSON-RPC error's message reaches the verdict on one line",
+        );
+        assertDeep(
+          [
+            callVerdict({ result: { isError: true, content: [{ type: "text", text: "\n\nboom\nstack" }] } }, () => null).why,
+            callVerdict({ result: { isError: true, content: [] } }, () => null).why,
+            callVerdict({ result: { isError: true, content: [{ type: "text", text: "  \n \t\n" }] } }, () => null).why,
+          ],
+          ["tool reported an error: boom", "tool reported an error: (no text)", "tool reported an error: (no text)"],
+          "a tool's error text is named by its first non-blank line",
+        );
+      },
+    },
+    {
+      name: "a boot-time JSON-RPC error reaches the verdict on one line, from a live stdio server",
+      async run() {
+        // A stand-in server that answers initialize -- or, past it, tools/list
+        // -- with a multi-line JSON-RPC error, the shape puppeteer's launch
+        // error has. Driven through probe, which is where these two reasons
+        // are built; no other test reaches them.
+        const failOn = [
+          "const failOn = process.argv[1];",
+          'let buf = "";',
+          'process.stdin.on("data", (d) => {',
+          "  buf += d;",
+          '  const lines = buf.split("\\n");',
+          "  buf = lines.pop();",
+          "  for (const line of lines) {",
+          "    if (!line.trim()) continue;",
+          "    const m = JSON.parse(line);",
+          "    if (m.id === undefined) continue;",
+          '    const send = (o) => process.stdout.write(JSON.stringify({ jsonrpc: "2.0", id: m.id, ...o }) + "\\n");',
+          '    if (m.method === failOn) send({ error: { code: -32603, message: "Failed!\\n\\n\\nTROUBLESHOOTING: x\\n" } });',
+          '    else if (m.method === "initialize") send({ result: { protocolVersion: "2024-11-05", capabilities: { tools: {} }, serverInfo: { name: "stand-in", version: "0" } } });',
+          "  }",
+          "});",
+        ].join("\n");
+        const env = { ...process.env, NO_COLOR: "1" };
+        const atInit = await probe("node", "-e", { env, scriptArgs: [failOn, "initialize"], call: null, ctx: {} });
+        const atList = await probe("node", "-e", { env, scriptArgs: [failOn, "tools/list"], call: null, ctx: {} });
+        assertDeep(
+          [atInit.ok, atInit.why, atList.ok, atList.why],
+          [false, "initialize error: Failed! TROUBLESHOOTING: x", false, "tools/list error: Failed! TROUBLESHOOTING: x"],
+          "both boot-time error reasons fold onto one line",
+        );
+      },
+    },
+    {
+      name: "runBounded under a shell hands node one command line, and every quoted argument arrives whole",
+      async run() {
+        // node joins a shell command's args itself and warns DEP0190 when
+        // handed them apart; runBounded hands it the joined line. Recorded at
+        // the spawn seam, because the warning alone is a weak oracle: node
+        // emits each deprecation once per process, so an earlier emitter
+        // would hide a regression here.
+        const seen = [];
+        const spawnFn = (file, argv, opts) => {
+          seen.push({ file, argv, shell: opts.shell });
+          return spawn(file, argv, opts);
+        };
+        const warnings = [];
+        const onWarning = (w) => warnings.push(w.code ?? w.name);
+        process.on("warning", onWarning);
+        try {
+          // Double quotes hold the spaces for cmd.exe and /bin/sh alike; the
+          // program and the path hold no quote, $, % or backquote.
+          const printArgv = "process.stdout.write(JSON.stringify(process.argv.slice(1)))";
+          const spaced = join(tmpdir(), "oam matrix", "a b");
+          const r = await runBounded(`"${process.execPath}"`, ["-e", `"${printArgv}"`, `"${spaced}"`, "plain"], {
+            timeoutMs: 30_000,
+            shell: true,
+            spawnFn,
+          });
+          // A warning is emitted on a later tick.
+          await new Promise((resolveTurn) => setImmediate(resolveTurn));
+          assertDeep(JSON.parse(r.stdout || "null"), [spaced, "plain"], "each quoted argument reaches the program as one argument");
+        } finally {
+          process.off("warning", onWarning);
+        }
+        assertDeep(
+          [seen.length, seen[0]?.argv, seen[0]?.shell, typeof seen[0]?.file],
+          [1, [], true, "string"],
+          "under a shell, the spawn gets one joined command line and no separate args",
+        );
+        assertDeep(warnings.includes("DEP0190"), false, "and node does not warn DEP0190 for it");
+      },
+    },
+    {
       name: "a demoted row makes the run INCOMPLETE, never clean",
       run() {
         // The hole this closes: a fixture that failed to start (a loopback bind
@@ -2981,7 +3172,7 @@ async function selfTest() {
         const boundedAt = source.search(/^async function runBounded\(cmd, args, \{ timeoutMs, shell = false, env = process\.env, spawnFn = spawn \}\) \{$/m);
         const boundedBody = boundedAt < 0 ? "" : source.slice(boundedAt, source.indexOf("\n}\n", boundedAt));
         assertDeep(
-          [boundedAt > 0, boundedBody.includes("spawnFn(cmd, args, {"), /windowsHide|detached/.test(boundedBody)],
+          [boundedAt > 0, boundedBody.includes("spawnFn(file, argv, {"), /windowsHide|detached/.test(boundedBody)],
           [true, true, false],
           "runBounded's child shares the matrix's console and process group",
         );
@@ -3607,11 +3798,11 @@ async function selfTest() {
         // one argument, space and all.
         const printArgv = "process.stdout.write(JSON.stringify(process.argv.slice(1)))";
         const viaShell = process.platform === "win32";
-        const echoed = spawnSync(
-          viaShell ? `"${process.execPath}"` : process.execPath,
-          ["-e", viaShell ? `"${printArgv}"` : printArgv, ...npmInstallArgs(["x@latest"], { dir: spaced })],
-          { shell: viaShell, encoding: "utf8", timeout: 30_000 },
-        );
+        // Joined into one line under the shell, as runBounded hands it over.
+        const echoArgv = ["-e", viaShell ? `"${printArgv}"` : printArgv, ...npmInstallArgs(["x@latest"], { dir: spaced })];
+        const echoed = viaShell
+          ? spawnSync([`"${process.execPath}"`, ...echoArgv].join(" "), [], { shell: true, encoding: "utf8", timeout: 30_000 })
+          : spawnSync(process.execPath, echoArgv, { encoding: "utf8", timeout: 30_000 });
         assertDeep(JSON.parse(echoed.stdout || "null"), sealed((a) => a), "the quoted paths reach the program as single arguments");
         assertDeep(
           [
@@ -4039,11 +4230,22 @@ function resolveBin(pkg) {
   return { entry, version: manifest.version, engines, scripts };
 }
 
+/** `text` on one line: each run of whitespace that holds a line break becomes
+ *  one space. A reason is printed as one row and read back by release-local.sh
+ *  one row per sidecar, and puppeteer's launch error -- "Failed to launch the
+ *  browser process!\n\n\nTROUBLESHOOTING: ..." -- became four "NOT EXERCISED"
+ *  warnings on the v0.22.0 gate, two of them empty. Joined rather than cut at
+ *  the first break: what follows it is often the useful part (the browser's
+ *  own output, when it printed any). */
+function oneLine(text) {
+  return String(text).replace(/\s*[\r\n]\s*/g, " ").trim();
+}
+
 /** Turn a tools/call reply into a verdict the adjudicator can judge.
  *  A tool that answers with `isError` is a FAILED call: the protocol carried it
  *  fine, which is exactly the shape a sidecar-that-only-lists-tools has. */
 function callVerdict(msg, expect) {
-  if (msg.error) return { ok: false, why: `tools/call error: ${msg.error.message}` };
+  if (msg.error) return { ok: false, why: `tools/call error: ${oneLine(msg.error.message)}` };
   const result = msg.result;
   if (!result) return { ok: false, why: "tools/call returned neither result nor error" };
   const blocks = Array.isArray(result.content) ? result.content : [];
@@ -4052,7 +4254,10 @@ function callVerdict(msg, expect) {
     .map((b) => b.text)
     .join("\n");
   if (result.isError) {
-    return { ok: false, why: `tool reported an error: ${(text || "(no text)").split("\n")[0]}` };
+    // The first line that holds anything: one starting with a blank line
+    // read "tool reported an error: " and nothing after it.
+    const first = text.split("\n").find((l) => l.trim()) ?? "(no text)";
+    return { ok: false, why: `tool reported an error: ${first.trim()}` };
   }
   if (blocks.length === 0) return { ok: false, why: "result carried no content blocks" };
   if (!text) return { ok: false, why: "result carried no text content" };
@@ -4345,7 +4550,7 @@ function probe(host, entry, { env, scriptArgs = [], oamFlags = [], cwd, call = n
           // The likeliest cause is the hardcoded protocolVersion below being
           // refused, which is a 90-second stall and a misleading red for a
           // sidecar that is working fine.
-          done({ ok: false, why: `initialize error: ${msg.error.message}` });
+          done({ ok: false, why: `initialize error: ${oneLine(msg.error.message)}` });
           return;
         }
         if (msg.id === 1 && msg.result) {
@@ -4353,7 +4558,7 @@ function probe(host, entry, { env, scriptArgs = [], oamFlags = [], cwd, call = n
           send({ jsonrpc: "2.0", id: 2, method: "tools/list", params: {} });
         } else if (msg.id === 2) {
           if (msg.error) {
-            done({ ok: false, why: `tools/list error: ${msg.error.message}` });
+            done({ ok: false, why: `tools/list error: ${oneLine(msg.error.message)}` });
             return;
           }
           tools = (msg.result?.tools ?? []).map((t) => t.name);
@@ -4706,7 +4911,11 @@ for (const s of selected) {
   const ver = bin.version ?? "?";
   // `compared`: false for a row oam answered whose node control failed, so
   // nothing was compared; null where the question does not arise.
-  const record = (state, detail, { why = detail, note = null, tools = null, tool = null, extra = [], compared = null } = {}) => {
+  const record = (state, rawDetail, { why: rawWhy = rawDetail, note = null, tools = null, tool = null, extra = [], compared = null } = {}) => {
+    // One row and one report line per sidecar, whatever text a verdict
+    // carried in from a sidecar or a tool (oneLine).
+    const detail = oneLine(rawDetail);
+    const why = rawWhy == null ? rawWhy : oneLine(rawWhy);
     clearProgress();
     process.stderr.write(row(s.name, BANNER[state], ver, detail));
     for (const line of [note ? `note: ${note}` : "", ...extra]) if (line) process.stderr.write(under(line.slice(0, 160)));

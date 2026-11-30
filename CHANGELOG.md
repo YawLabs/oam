@@ -22,6 +22,26 @@ gap between headings below is expected rather than a missing entry. Not every ta
 is a published GitHub Release either — 0.9.2 through 0.10.1 were tagged without
 one, so `install.sh`, which resolves the latest Release, never handed them out.
 
+## [Unreleased]
+
+### Fixed
+
+**Release and CI scripts**
+
+- **The MCP sidecar matrix answers the postgres row again.** postgres-mcp 0.14.2 renders a
+  `bytea` as PostgreSQL's `\x` hex text instead of a Buffer's JSON (a documented breaking
+  change), so the row read UPSTREAM on the 0.22.0 gate with node "failing identically". It now
+  holds the hex; the old Buffer JSON is refused, since on 0.14.2 that is what a Buffer
+  regression on the host would print.
+- **A browser that starts under neither runtime demotes the puppeteer row** (DEMOTED, the box)
+  instead of filing it as a broken sidecar (UPSTREAM). oam alone failing to start it is still a
+  FAIL.
+- **A multi-line reason is folded onto its row's one line**, in the matrix's output, its report
+  and release-local.sh's "NOT EXERCISED" warnings: puppeteer's launch error printed four
+  warnings on the 0.22.0 gate, two of them empty.
+- **The sidecar matrix no longer prints node's DEP0190 warning** around its `npm install`: under
+  a shell it hands node one joined command line, as node would build it.
+
 ## [0.22.0] - 2026-11-25
 
 ### Added
