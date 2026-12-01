@@ -196,9 +196,9 @@ ko()  { echo -e "${RED}  [fail]${NC} $*" >&2; exit 1; }
 # shellcheck source=lib/build-locks.sh
 . scripts/lib/build-locks.sh
 
-# The rusty_v8 prebuilt's content pins (why in the lib's header): before the
-# first cargo step, every asset this host's build fetches is downloaded from the
-# YawLabs mirror and kept only if it matches .cargo/rusty_v8-assets.sha256;
+# The V8 prebuilt's content pins (why in the lib's header): before the first
+# cargo step, every asset this host's build fetches is downloaded from the
+# YawLabs/oam_v8 release and kept only if it matches .cargo/rusty_v8-assets.sha256;
 # after the build, the lib it linked and the binding it compiled are hashed
 # against the same file. A pre-set RUSTY_V8_MIRROR / RUSTY_V8_ARCHIVE /
 # V8_FROM_SOURCE fails both.
@@ -500,6 +500,14 @@ rust_oracle_preflight() {
 }
 rust_oracle_preflight
 
+# Before ANY cargo step: on Windows, cargo can check out the oam_v8 git
+# dependency only with core.longpaths (lib/v8-mirror.sh, v8_git_longpaths).
+# Without it the first build dies in cargo's checkout with an error that
+# names neither the setting nor the fix.
+if ! v8_git_longpaths >/dev/null; then
+  ko "git core.longpaths is not true for cargo on this Windows host -- the oam_v8 git checkout holds paths past MAX_PATH. Fix: git config --global core.longpaths true"
+fi
+
 # Before ANY cargo step (fmt runs no build script, but clippy at step 3 runs
 # v8's): put the verified prebuilt where v8's build.rs takes it from, so no
 # build in this run downloads a lib or binding nobody hashed (lib/v8-mirror.sh).
@@ -509,7 +517,7 @@ V8_LOCKED="$(v8_locked_version)" || ko "could not read the locked v8 version fro
 V8_HOST_TRIPLE="$(rustc -vV | sed -n 's/^host: //p')"
 [ -n "$V8_HOST_TRIPLE" ] || ko "could not read the host triple from 'rustc -vV'"
 if ! v8_seed_verified "$V8_LOCKED" "$V8_HOST_TRIPLE"; then
-  ko "the rusty_v8 prebuilt for $V8_HOST_TRIPLE could not be verified against .cargo/rusty_v8-assets.sha256 (reason above) -- nothing unverified was kept"
+  ko "the V8 prebuilt for $V8_HOST_TRIPLE could not be verified against .cargo/rusty_v8-assets.sha256 (reason above) -- nothing unverified was kept"
 fi
 
 say "1/14 Control bytes (raw C0 in tracked text)"
@@ -677,7 +685,7 @@ fi
 # names the same URL. The `!` catches the assert's 1, so this stays safe under
 # set -e.
 if ! assert_v8_linked_digests "$V8_LOCKED" "$DEBUG_DIR"; then
-  ko "the V8 static lib or binding this build linked does not match .cargo/rusty_v8-assets.sha256 (reason above) -- delete $DEBUG_DIR/build/gn_out and rebuild; if it fails again, the mirror or the cargo registry is serving bytes that were never pinned"
+  ko "the V8 static lib or binding this build linked does not match .cargo/rusty_v8-assets.sha256 (reason above) -- delete $DEBUG_DIR/build/gn_out and rebuild; if it fails again, the YawLabs/oam_v8 release or the oam_v8 git checkout under \$CARGO_HOME/git is serving bytes that were never pinned"
 fi
 
 if [ "$SKIP_TESTS" -eq 0 ]; then
@@ -798,11 +806,16 @@ attribution_step() {
       # stored bytes match a fresh generate, but that only holds for checkouts
       # made after that rule landed -- an older clone, or a stray core.autocrlf,
       # would otherwise fail the gate over line endings that carry no meaning.
-      if attribution_matches "$attr_tmp" THIRD_PARTY_LICENSES.md; then
-        ok "THIRD_PARTY_LICENSES.md matches the dependency graph"
-        step_passed 10-attribution
-      else
+      # The V8 binding crate must be listed BY NAME in what cargo-about just
+      # generated, not only in the committed file (see attribution_lists_crate).
+      v8_attr_pkg="$(v8_locked_package)" || v8_attr_pkg=""
+      if ! attribution_matches "$attr_tmp" THIRD_PARTY_LICENSES.md; then
         ko "THIRD_PARTY_LICENSES.md is stale -- regenerate with: cargo about generate about.hbs -o THIRD_PARTY_LICENSES.md"
+      elif ! attribution_lists_crate "$attr_tmp" "$v8_attr_pkg" "$V8_LOCKED"; then
+        ko "cargo about does not list the V8 binding crate '${v8_attr_pkg:-?} $V8_LOCKED' -- its MIT notice would be missing from THIRD_PARTY_LICENSES.md (a publish = false crate is dropped by about.toml's private.ignore)"
+      else
+        ok "THIRD_PARTY_LICENSES.md matches the dependency graph and lists $v8_attr_pkg $V8_LOCKED"
+        step_passed 10-attribution
       fi
     else
       # FAIL CLOSED. A non-zero exit is NOT necessarily infrastructure: an

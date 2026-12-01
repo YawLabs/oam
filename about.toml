@@ -71,3 +71,19 @@ accepted = [
 # ring is "Apache-2.0 AND ISC" -- conjunctive, so both notices are required and
 # both ids must be accepted above (they are).
 workarounds = ["ring"]
+
+# oam_v8 (the V8 binding crate, a git dependency on YawLabs/oam_v8): the
+# checkout carries the whole V8 build tree, and cargo-about's license-file scan
+# otherwise picks a bundled tool's MIT LICENSE (buildtools/third_party/mold,
+# "Copyright (c) 2023 Rui Ueyama") as the crate's own. Pin the crate's real
+# LICENSE (MIT, "Copyright (c) 2018-2019 the Deno authors"); the checksum makes
+# an upstream edit of that file fail the generate instead of passing silently.
+# The third-party code compiled INTO the V8 static library is covered by
+# NOTICE, not by this entry.
+[oam_v8.clarify]
+license = "MIT"
+
+[[oam_v8.clarify.files]]
+path = "LICENSE"
+license = "MIT"
+checksum = "1c6356fb751d45f0c53093ebf8a7f5e580e802f51999178e19d60f3ec39e147d"

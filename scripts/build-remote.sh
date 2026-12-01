@@ -77,7 +77,7 @@
 # Cache layout: everything stays repo-relative (xtask resolves the oam binary
 # at `<repo>/target/<profile>/oam` and self-builds there, ignoring
 # CARGO_TARGET_DIR -- see xtask/src/conformance.rs). The orchestrators
-# preserve `target/` across source syncs so deps + the rusty_v8 static lib
+# preserve `target/` across source syncs so deps + the V8 static lib
 # survive; only workspace crates rebuild. The x64-emulation leg is the one
 # exception: it isolates into target/x64-host so its (x64) host artifacts
 # never churn the native toolchain's fingerprints.
@@ -100,7 +100,7 @@ die(){  echo "[remote] FATAL: $*" >&2; exit 1; }
 
 host_triple(){ rustc -vV | awk '/^host:/ {print $2}'; }
 
-# The rusty_v8 prebuilt's content pins, same as ci-local.sh on the release box
+# The oam_v8 prebuilt's content pins, same as ci-local.sh on the release box
 # (why in the lib's header). v8_seed_remote runs in remote_prep, before any
 # dispatch builds; v8_assert_remote <cargo-output-dir>... after each build that
 # links a binary. v8_mirror_asset_urls inside the seed also refuses a
@@ -129,17 +129,17 @@ v8_remote_triples() {
 v8_seed_remote() {
   local ver triples
   v8_pins_lib
-  ver="$(v8_locked_version)" || die "could not read the locked v8 version from Cargo.lock"
+  ver="$(v8_locked_version)" || die "could not read the locked V8 binding-crate version from Cargo.lock"
   triples="$(v8_remote_triples)" || die "could not read the host triple from 'rustc -vV'"
   # shellcheck disable=SC2086 # one triple per word, by construction
   v8_seed_verified "$ver" $triples \
-    || die "the rusty_v8 prebuilt could not be verified against .cargo/rusty_v8-assets.sha256 (reason above) -- nothing unverified was kept"
+    || die "the oam_v8 prebuilt could not be verified against .cargo/rusty_v8-assets.sha256 (reason above) -- nothing unverified was kept"
 }
 
 v8_assert_remote() {
   local ver
   v8_pins_lib
-  ver="$(v8_locked_version)" || die "could not read the locked v8 version from Cargo.lock"
+  ver="$(v8_locked_version)" || die "could not read the locked V8 binding-crate version from Cargo.lock"
   assert_v8_linked_digests "$ver" "$@" \
     || die "the V8 static lib or binding this build linked does not match .cargo/rusty_v8-assets.sha256 (reason above) -- delete <dir>/build/gn_out and rebuild"
 }
@@ -278,6 +278,15 @@ remote_prep() {
 
   # The verified V8 prebuilt, before any dispatch's cargo runs v8's build.rs.
   v8_seed_remote
+  # Then every source the build needs, here in prep where a failure is named,
+  # rather than inside the gate's clippy. The V8 binding crate is the oam_v8
+  # git dependency (Cargo.toml), and cargo checks it out with all its
+  # submodules (V8 and the Chromium build tree, every one a public YawLabs
+  # repo over https -- no credentials, no ssh). The first fetch on a host is
+  # the big one; after it, the checkout in ~/.cargo/git is reused. MAX_PATH
+  # (core.longpaths) is a Windows-only concern: this host is mac or linux.
+  cargo fetch \
+    || die "cargo fetch failed (reason above) -- the oam_v8 git checkout (github.com/YawLabs/oam_v8 and its submodules, all public https) or a crates.io download did not complete; check this host's network and disk, then re-run"
 
   # Rust needs a system linker driver. The yaw builder image ships
   # build-essential; a fresh image without it fails here with the fix named.
@@ -454,6 +463,9 @@ build_mac_x64() {
   # wrappers go first on PATH (rustc's default linker is `cc`, the cc crate
   # finds `ar` and `xcrun` by name), and SDKROOT is resolved natively up front
   # because rustc and the cc crate would otherwise ask an x86_64 `xcrun`.
+  # Nothing here depends on WHICH developer dir is selected: the build Mac
+  # has full Xcode 27.2 beside the CLT now, and the /usr/bin shims dispatch
+  # to whichever xcode-select names, run native by the wrappers either way.
   local tools="target/x64-host/arm64-tools" tool
   mkdir -p "$tools"
   tools="$(cd "$tools" && pwd)"
@@ -520,7 +532,7 @@ run_io_uring_ab() {
 #
 # `rm -rf target/debug` after each build is the obvious move and the wrong one:
 # the orchestrators deliberately preserve target/ across syncs so the dependency
-# graph and the rusty_v8 static lib survive (a cold build on the linux builder
+# graph and the V8 static lib survive (a cold build on the linux builder
 # compiles all of them again, in every profile the dispatches use; an
 # incremental one takes minutes). Deleting the tree buys disk by spending that
 # cold build on EVERY subsequent release.

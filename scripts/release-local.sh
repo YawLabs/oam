@@ -626,9 +626,10 @@ assert_release_unpublished() {
 # emulated toolchain name from the pin.
 # shellcheck source=lib/rust-pin.sh
 . "$SCRIPT_DIR/lib/rust-pin.sh"
-# The RUSTY_V8_MIRROR hedge's preflight probe (why in the lib's header): every
-# leg's build fetches the locked v8 version's prebuilt from the YawLabs fork,
-# and the fork must carry that release BEFORE the legs start.
+# The RUSTY_V8_MIRROR preflight probe (why in the lib's header): every leg's
+# build fetches the locked oam_v8 version's prebuilt from that version's
+# YawLabs/oam_v8 release, which must exist BEFORE the legs start. Also the
+# core.longpaths check (v8_git_longpaths) in the cheap half.
 # shellcheck source=lib/v8-mirror.sh
 . "$SCRIPT_DIR/lib/v8-mirror.sh"
 
@@ -815,6 +816,14 @@ case "$rust_verdict" in
   *)
     fail "rustc on PATH is ${found_rust:-absent}, but rust-toolchain.toml pins $pinned_rust -- run 'rustup toolchain install' in the repo root before releasing. The local gate and both remote legs must lint on the SAME toolchain; see scripts/lib/rust-pin.sh" ;;
 esac
+# The V8 binding crate is a git dependency (oam_v8), and its checkout holds
+# paths past MAX_PATH that cargo writes on Windows only with git's
+# core.longpaths -- for the local gate and both Windows builds alike. Without
+# it they die in cargo's checkout an hour from now, naming neither the
+# setting nor the fix; checked in the cheap half, it fails in a second.
+v8_git_longpaths >/dev/null \
+  || fail "git core.longpaths is not true for cargo on this box (global or system config) -- cargo cannot check out the oam_v8 git dependency, whose paths run past MAX_PATH. Fix: git config --global core.longpaths true"
+ok "git core.longpaths is set (cargo can check out the oam_v8 git dependency)"
 # The commit the checks below judge. Re-read after the slow half: the
 # CHANGELOG verdict holds only for the commit it read.
 preflight_head="$(git rev-parse HEAD)"
@@ -934,21 +943,23 @@ fi
 # right before the bump.
 assert_release_unpublished "preflight"
 
-# The fork must serve the LOCKED v8 version's prebuilt before any leg builds.
-# Cheap and in the cheap half on purpose: a `cargo update -p v8` moves the
-# mirror path with no Cargo.toml edit (see .cargo/config.toml), and without
-# this the miss surfaces as a fail-closed 404 mid-gate instead of seconds in.
+# YawLabs/oam_v8 must serve the LOCKED binding-crate version's prebuilt
+# before any leg builds. Cheap and in the cheap half on purpose: moving the
+# oam_v8 tag in Cargo.toml moves the release path (see .cargo/config.toml),
+# and without this a missing release surfaces as a fail-closed 404 mid-gate
+# instead of seconds in.
 {
-  v8_mirror_ver="$(v8_locked_version)" || fail "could not read the locked v8 version from Cargo.lock"
+  v8_mirror_ver="$(v8_locked_version)" || fail "could not read the locked V8 binding-crate (oam_v8) version from Cargo.lock"
   v8_mirror_ver="${v8_mirror_ver#v}"   # releases are tagged v<X.Y.Z>
   case "$v8_mirror_ver" in
-    ""|*[!0-9.]*) fail "Cargo.lock's v8 version '$v8_mirror_ver' is not an X.Y.Z number -- cannot build the mirror URLs" ;;
+    ""|*[!0-9.]*) fail "Cargo.lock's oam_v8 version '$v8_mirror_ver' is not an X.Y.Z number -- cannot build the release URLs" ;;
   esac
   # Every triple a leg of this run builds: each has its own asset pair on the
-  # fork (lib/v8-mirror.sh), so one present triple says nothing about another.
-  # Windows legs always; the mac legs' two (one under OAM_SKIP_MAC_X64) unless
-  # OAM_SKIP_MAC; the linux leg's (build-platforms-mac-linux pulls
-  # oam-x86_64-unknown-linux-gnu) unless OAM_SKIP_LINUX.
+  # release (lib/v8-mirror.sh), so one present triple says nothing about
+  # another. Windows legs always; the mac legs' two (one under
+  # OAM_SKIP_MAC_X64) unless OAM_SKIP_MAC; the linux leg's
+  # (build-platforms-mac-linux pulls oam-x86_64-unknown-linux-gnu) unless
+  # OAM_SKIP_LINUX.
   v8_mirror_triples=(x86_64-pc-windows-msvc aarch64-pc-windows-msvc)
   if [ "$SKIP_MAC" != "1" ]; then
     v8_mirror_triples+=(aarch64-apple-darwin)
@@ -959,18 +970,23 @@ assert_release_unpublished "preflight"
       | while IFS= read -r u; do
           code="$(curl -sIL -o /dev/null -w '%{http_code}' "$u")" || code="curl-exit-$?"
           [ "$code" = "200" ] || printf '%s %s\n' "$code" "$u"
-        done)" || fail "could not probe the v8 mirror URLs (reason above)"
+        done)" || fail "could not probe the oam_v8 release URLs (reason above)"
   if [ -n "$v8_mirror_err" ]; then
     printf '%s\n' "$v8_mirror_err" | sed 's/^/        /' >&2
-    fail "the YawLabs mirror does not serve the locked v8 $v8_mirror_ver release (non-200 URLs above) -- every leg would die on a fail-closed 404. Re-mirror per the comment in .cargo/config.toml (tag first, then assets, --verify-tag), or if Cargo.lock intentionally moved back, restore the matching fork release"
+    fail "YawLabs/oam_v8 does not serve the v$v8_mirror_ver prebuilts this run's legs link (non-200 URLs above) -- every leg would die on a fail-closed 404. Publish the v$v8_mirror_ver release per the recipe in .cargo/config.toml (every triple in v8_published_triples plus SHA256SUMS, gh release create --verify-tag), then pin it with scripts/v8-asset-digests.sh $v8_mirror_ver; or, if Cargo.toml's oam_v8 tag moved by mistake, put it back"
   fi
-  ok "the YawLabs mirror serves v$v8_mirror_ver for every leg's target triple"
+  ok "YawLabs/oam_v8 serves v$v8_mirror_ver for every leg's target triple"
   # And the committed digest manifest pins every one of those assets: each leg
   # refuses an asset with no pinned SHA-256, so a manifest that lags Cargo.lock
-  # would otherwise surface on the first leg's seed, minutes in.
-  v8_digests_cover "$v8_mirror_ver" "${v8_mirror_triples[@]}" \
-    || fail ".cargo/rusty_v8-assets.sha256 does not pin every v$v8_mirror_ver asset the legs fetch (missing names above) -- regenerate it with scripts/v8-asset-digests.sh $v8_mirror_ver and commit it"
-  ok "every v$v8_mirror_ver asset the legs fetch has a pinned SHA-256"
+  # would otherwise surface on the first leg's seed, minutes in. Over every
+  # PUBLISHED triple too, not only this run's legs: the tag ships the manifest,
+  # and a WSL build of it (aarch64-unknown-linux-gnu, the arm64 box's linux
+  # conformance step) or a later run without OAM_SKIP_* must find its pins in
+  # it. Local and instant; no URL is fetched for the extra triples.
+  mapfile -t v8_pin_triples < <({ v8_published_triples; printf '%s\n' "${v8_mirror_triples[@]}"; } | sort -u)
+  v8_digests_cover "$v8_mirror_ver" "${v8_pin_triples[@]}" \
+    || fail ".cargo/rusty_v8-assets.sha256 does not pin every v$v8_mirror_ver asset oam_v8 publishes (missing names above) -- regenerate it with scripts/v8-asset-digests.sh $v8_mirror_ver and commit it"
+  ok "every v$v8_mirror_ver asset oam_v8 publishes (${#v8_pin_triples[@]} triples) has a pinned SHA-256"
 }
 
 # --- preflight, slow half: the build Mac, the release key, Windows signing ----
@@ -1229,6 +1245,15 @@ if ! cargo about generate about.hbs -o "$attr_tmp" 2>"$attr_err" >/dev/null; the
   rm -f "$attr_tmp" "$attr_err"
   fail "cargo about generate failed (see above) -- a rejected license fails here too, so do not route around it; fix about.toml or the dependency and re-run"
 fi
+# Before the match/regenerate branch: the auto-reconcile below would otherwise
+# land a file that silently lost the V8 binding crate's MIT notice
+# (attribution_lists_crate says why that can happen). Re-read from Cargo.lock.
+attr_v8_pkg="$(v8_locked_package)" || attr_v8_pkg=""
+attr_v8_ver="$(v8_locked_version)" || attr_v8_ver=""
+if ! attribution_lists_crate "$attr_tmp" "$attr_v8_pkg" "$attr_v8_ver"; then
+  rm -f "$attr_tmp" "$attr_err"
+  fail "cargo about does not list the V8 binding crate '${attr_v8_pkg:-?} ${attr_v8_ver:-?}' -- its MIT notice would be missing from THIRD_PARTY_LICENSES.md (a publish = false crate is dropped by about.toml's private.ignore); fix the crate's publish setting or about.toml, do not ship without it"
+fi
 if attribution_matches "$attr_tmp" THIRD_PARTY_LICENSES.md; then
   rm -f "$attr_tmp" "$attr_err"
   ok "THIRD_PARTY_LICENSES.md matches the dependency graph"
@@ -1430,12 +1455,13 @@ free_locked_bin target/release
 # binding are hashed before the binary is copied, signed or smoked. Not under
 # the local gate's control: OAM_SKIP_LOCAL_GATE=1 skips ci-local.sh, not this.
 # The locked version is read again here, not reused from the preflight.
-v8_build_ver="$(v8_locked_version)" || fail "could not read the locked v8 version from Cargo.lock"
+v8_build_ver="$(v8_locked_version)" || fail "could not read the locked V8 binding-crate version from Cargo.lock"
+v8_build_pkg="$(v8_locked_package)" || fail "could not read the V8 binding crate's package name from Cargo.lock"
 v8_seed_verified "$v8_build_ver" aarch64-pc-windows-msvc x86_64-pc-windows-msvc \
-  || fail "the rusty_v8 prebuilt for the Windows assets could not be verified against .cargo/rusty_v8-assets.sha256 (reason above) -- nothing unverified was kept"
+  || fail "the oam_v8 prebuilt for the Windows assets could not be verified against .cargo/rusty_v8-assets.sha256 (reason above) -- nothing unverified was kept"
 cargo build --release -p oam_cli
 assert_v8_linked_digests "$v8_build_ver" target/release \
-  || fail "the V8 the native Windows build linked does not match .cargo/rusty_v8-assets.sha256 (reason above) -- run 'cargo clean -p v8 --release' and re-run; the asset was not copied or signed"
+  || fail "the V8 the native Windows build linked does not match .cargo/rusty_v8-assets.sha256 (reason above) -- run 'cargo clean -p $v8_build_pkg --release' and re-run; the asset was not copied or signed"
 # After the build as well as before it: cargo read the sources for minutes.
 assert_head_is_tag "after the native Windows build"
 cp target/release/oam.exe "$RELEASE_DIR/oam-aarch64-pc-windows-msvc.exe"
@@ -1469,7 +1495,7 @@ else
   CARGO_TARGET_DIR=target/x64-host \
     cargo +"$pinned_rust-x86_64-pc-windows-msvc" build --release -p oam_cli
   assert_v8_linked_digests "$v8_build_ver" target/x64-host/release \
-    || fail "the V8 the win-x64 build linked does not match .cargo/rusty_v8-assets.sha256 (reason above) -- run 'CARGO_TARGET_DIR=target/x64-host cargo clean -p v8 --release' and re-run; the asset was not copied or signed"
+    || fail "the V8 the win-x64 build linked does not match .cargo/rusty_v8-assets.sha256 (reason above) -- run 'CARGO_TARGET_DIR=target/x64-host cargo clean -p $v8_build_pkg --release' and re-run; the asset was not copied or signed"
   assert_head_is_tag "after the win-x64 build"
   cp target/x64-host/release/oam.exe "$RELEASE_DIR/oam-x86_64-pc-windows-msvc.exe"
   sign_win_asset "$RELEASE_DIR/oam-x86_64-pc-windows-msvc.exe"

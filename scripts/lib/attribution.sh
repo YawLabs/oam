@@ -102,6 +102,20 @@ attribution_matches() {
   diff -q <(tr -d '\r' <"$fresh") <(tr -d '\r' <"$committed") >/dev/null 2>&1
 }
 
+# attribution_lists_crate <file> <name> <version> -- 0 when the generated file
+# lists the crate as its own `- name version` line (CR-insensitive), 1
+# otherwise. For a crate that must never fall out of the attribution: the V8
+# binding crate (oam_v8, MIT, the Deno authors). about.toml's
+# `private = { ignore = true }` -- which keeps oam's own crates out -- drops
+# every `publish = false` crate silently, so if the fork ever set it again a
+# regenerated file would match the graph without that notice. An empty name
+# or version is a 1, not a match.
+attribution_lists_crate() {
+  local file="$1" name="$2" version="$3"
+  [ -n "$name" ] && [ -n "$version" ] && [ -r "$file" ] || return 1
+  tr -d '\r' <"$file" | grep -qxF -- "- $name $version"
+}
+
 # attribution_delta <committed> <fresh> -- the crate-level story of a drift,
 # for a commit body or a log line: one `+ name version` per crate that entered
 # the graph, one `- name version` per crate that left, in file order. The

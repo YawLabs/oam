@@ -97,40 +97,43 @@ rustflags = ["-C", "target-feature=+crt-static", "-C", "link-arg=libcmt.lib"]
 [env]
 RUST_TEST_THREADS = "4"
 
-# v8 = "150"'s build.rs fetches the prebuilt static V8 lib AND the matching
-# src_binding_*.rs for each fresh OUT_DIR from {RUSTY_V8_MIRROR}/v{version}/...
-# (v8-150.0.0 build.rs:590-600 and :894-898). With no mirror set that base is
-# denoland/rusty_v8's GitHub releases -- a single source we do not control.
-# YawLabs/rusty_v8 is our fork holding an unmodified mirror of the whole
-# v150.0.0 release (all 52 assets, byte-identical), so a build survives
-# upstream deleting/renaming the release or the org going away. Costs one
-# extra hop through the same GitHub asset CDN, so there is no latency to
-# trade off.
+# The V8 binding crate's build.rs fetches the prebuilt static V8 lib AND the
+# matching src_binding_*.rs for each fresh OUT_DIR from
+# {RUSTY_V8_MIRROR}/v{version}/... The binding crate is oam_v8, oam's fork of
+# rusty_v8 (https://github.com/YawLabs/oam_v8; Cargo.toml's
+# `v8 = { package = "oam_v8", git = ..., tag = ... }`), whose build.rs has NO
+# default origin: without this variable a prebuilt build panics. The
+# prebuilts are oam's own: each YawLabs/oam_v8 release carries the static
+# libs and bindings YawLabs built from that tag's sources (V8 from upstream
+# plus the patches recorded in the fork's FORK.md), plus a SHA256SUMS of them.
+# Nothing a build fetches comes from denoland/rusty_v8 any more, and the
+# YawLabs/rusty_v8 mirror of denoland's v150.0.0 release (the hedge this
+# entry used to point at) is retired.
 #
-# Keep this in lockstep with Cargo.lock, not just Cargo.toml's `v8`
-# requirement: {version} is CARGO_PKG_VERSION, i.e. the LOCKED version
-# (Cargo.lock `name = "v8"` -> `version = ...`), so a `cargo update -p v8`
-# within the caret range changes the mirror path without any Cargo.toml
-# edit. A stale mirror 404s and the build fails loudly (v8's download
-# helper is `curl -f` and panics on failure -- it does NOT silently fall
-# back to denoland). Re-mirror with <X.Y.Z> = Cargo.lock's locked version:
-# `gh release download v<X.Y.Z> --repo denoland/rusty_v8 --dir <tmp>`, then
-# copy the TAG (our fork only carries tags that existed when it was forked;
-# without one, `gh release create` silently creates the tag pointing at the
-# fork's stale main and the release sits on the wrong commit): in a fork
-# clone, `git fetch https://github.com/denoland/rusty_v8.git
-# refs/tags/v<X.Y.Z>` && `git push origin refs/tags/v<X.Y.Z>`, then
-# `gh release create v<X.Y.Z> --repo YawLabs/rusty_v8 --verify-tag <tmp>/*`
-# (--verify-tag aborts if the tag step was skipped). Then pin the bytes:
-# `scripts/v8-asset-digests.sh <X.Y.Z>` rewrites .cargo/rusty_v8-assets.sha256
-# (it refuses unless both releases' GitHub digests match what it measured),
-# and that file goes in the same commit as the Cargo.lock bump. Every build
-# that gates or ships -- scripts/ci-local.sh, scripts/build-remote.sh (the mac
-# and linux legs) and scripts/release-local.sh (the two Windows assets) --
-# seeds the prebuilt through scripts/lib/v8-mirror.sh's v8_seed_verified,
-# which refuses an asset whose SHA-256 is not pinned there, and afterwards
-# hashes the lib it linked and the binding it compiled
-# (assert_v8_linked_digests); v8's build.rs itself checks nothing but the URL.
-# config [env] does not override an already-set environment variable, so an
-# environment override still wins at the cargo level -- the gates refuse it.
-RUSTY_V8_MIRROR = "https://github.com/YawLabs/rusty_v8/releases/download"
+# Keep this in lockstep with Cargo.lock: {version} is CARGO_PKG_VERSION, i.e.
+# the LOCKED version (Cargo.lock `name = "oam_v8"` -> `version = ...`, which
+# the git tag fixes: tag v<X.Y.Z> carries version X.Y.Z), so moving the tag
+# moves the release path. A missing release 404s and the build fails loudly
+# (the download helper is `curl -f` and panics on failure; oam_v8 has no
+# fallback origin at all). Publish recipe for a new <X.Y.Z>: in a YawLabs/oam_v8
+# checkout of tag v<X.Y.Z>, build each triple in lib/v8-mirror.sh's
+# v8_published_triples (oam's five release legs, plus aarch64-unknown-linux-gnu
+# for WSL on the arm64 Windows box) with V8_FROM_SOURCE=1 and
+# collect, per triple, the gzipped static lib (rusty_v8_release_<triple>.lib.gz
+# or librusty_v8_release_<triple>.a.gz) and src_binding_release_<triple>.rs;
+# write `sha256sum * > SHA256SUMS` over those files; then
+# `gh release create v<X.Y.Z> --repo YawLabs/oam_v8 --verify-tag <dir>/*`
+# (--verify-tag refuses to invent a tag if the tag was never pushed). Then pin
+# the bytes: `scripts/v8-asset-digests.sh <X.Y.Z>` rewrites
+# .cargo/rusty_v8-assets.sha256 (it refuses unless the release's SHA256SUMS
+# and GitHub's own per-asset digests both match what it measured), and that
+# file goes in the same commit as the Cargo.toml tag / Cargo.lock bump. Every
+# build that gates or ships -- scripts/ci-local.sh, scripts/build-remote.sh
+# (the mac and linux legs) and scripts/release-local.sh (the two Windows
+# assets) -- seeds the prebuilt through scripts/lib/v8-mirror.sh's
+# v8_seed_verified, which refuses an asset whose SHA-256 is not pinned there,
+# and afterwards hashes the lib it linked and the binding it compiled
+# (assert_v8_linked_digests); oam_v8's build.rs itself checks nothing but the
+# URL. config [env] does not override an already-set environment variable, so
+# an environment override still wins at the cargo level -- the gates refuse it.
+RUSTY_V8_MIRROR = "https://github.com/YawLabs/oam_v8/releases/download"
