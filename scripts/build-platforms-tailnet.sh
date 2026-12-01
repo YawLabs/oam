@@ -62,7 +62,13 @@
 #                                            holds ~/$OAM_REMOTE_DIR.lock on
 #                                            the Mac; a second run on the same
 #                                            dir stops BUSY instead of
-#                                            replacing the tree under it.
+#                                            replacing the tree under it. The
+#                                            lock heals itself: a run that
+#                                            dies or loses the network leaves
+#                                            it to be taken over at once by
+#                                            the next run from the same box
+#                                            (its pid is gone) and by any run
+#                                            once its heartbeat is 15 min old.
 #   OAM_SKIP_MAC_X64=1  drop the x86_64-apple-darwin asset (release mode)
 #   OAM_SIGN_REQUIRED=1 refuse an ad-hoc (bootstrap) mac build: with no SHA-1
 #                       in scripts/mac-signing-identity.sha1, fail instead
@@ -259,9 +265,12 @@ MAC_DISPATCH_PID="$REMOTE_DIR.dispatch.pid"
 # mac_dispatch <user@host> "[VAR=value...] bash scripts/build-remote.sh <x>"
 # -- that command in ~/$REMOTE_DIR, its pid recorded (`exec env` keeps it).
 # Every word is validated or a literal from this file (see the knob checks
-# at the top).
+# at the top). Returns non-zero, too, when the build-tree lock is no longer
+# this run's once the dispatch is over (mac_tree_still_ours): every pull
+# follows a dispatch, so no run pulls outputs from a tree another run took.
 mac_dispatch(){
-  ssh "${SSH_OPTS[@]}" "$1" "cd $REMOTE_DIR && echo \$\$ > ~/$MAC_DISPATCH_PID && exec env $2"
+  ssh "${SSH_OPTS[@]}" "$1" "cd $REMOTE_DIR && echo \$\$ > ~/$MAC_DISPATCH_PID && exec env $2" || return 1
+  mac_tree_still_ours "$1"
 }
 
 # mac_reap_dispatch <user@host> -- stop a dispatch an earlier run left
@@ -320,6 +329,10 @@ mac_reclaim(){
   ssh "${SSH_OPTS[@]}" "$1" "cd $REMOTE_DIR && bash scripts/build-remote.sh gc"
 }
 
+# --- mac build-tree lock: begin ------------------------------------------------
+# (The markers bracket everything the lock is: scripts/test-scripts.sh slices
+# this section out and drives it against a stubbed ssh.)
+#
 # The build-tree lock: ~/$REMOTE_DIR.lock on the Mac, a directory (mkdir is the
 # atomic test-and-set) holding one `owner` file. sync_src empties $REMOTE_DIR
 # and unpacks a new tree into it, so two runs on the same dir -- a measure,
@@ -328,36 +341,547 @@ mac_reclaim(){
 # running cargo. Held from before the sync until this script exits.
 #
 # This is NOT the linux leg's ~/.lima-build.lock: that one guards the Mac's
-# memory around a VM and has its own takeover protocol. This one guards one
-# directory and is never taken over: a run that died without releasing it
-# leaves it held, and the BUSY message prints the command that clears it.
+# memory around a VM and has its own takeover protocol (v1.2). This one guards
+# one directory, and heals itself the same way in spirit -- a run that died, or
+# lost the network, must never leave it held for a human to clear (2026-12-01:
+# a tailnet reset killed a release's mac leg mid-build, the EXIT trap's single
+# unlock ssh timed out, and the dead run's lock would have stopped every later
+# run -- the release's own OAM_RELEASE_LEG_ATTEMPTS retry included -- BUSY).
+#
+#   owner      run=<id> host=<hostname> pid=<this script's pid>
+#              pidns=<the pid table that pid is in> machine=<machine id>
+#              mode=<mode> started=<UTC>, written to owner.tmp.<pid> and renamed
+#              in, so a reader sees a whole owner or none. pidns is the kernel
+#              name, the MSYS/Cygwin install root (each has its own pid table)
+#              and the Linux pid-namespace inode; machine is /etc/machine-id,
+#              Windows' MachineGuid or the Mac's IOPlatformUUID. Either one
+#              that cannot be read is "unknown".
+#   mutex      ~/$REMOTE_DIR.lock.takeover: every change to a HELD lock --
+#              takeover, renewal, unlock -- runs in one remote shell under it
+#              (mkdir, then a nonce file with this run's id; held for
+#              milliseconds). One older than 60 s is a dead taker's: it is
+#              renamed to a name of this run's own and removed only if the
+#              moved dir still carries the nonce judged stale and is still that
+#              old -- otherwise it was another taker's fresh one, and goes back.
+#   heartbeat  while the lock is held, a background job renews the owner file's
+#              mtime every MAC_TREE_LOCK_HEARTBEAT seconds (only while its run=
+#              is this run's), logging failures to
+#              $STAGE_DIR/logs/mac-heartbeat.log and each success to
+#              mac-heartbeat.ok. The mtime is the run's proof of life. The job
+#              reads a pipe only this script holds open, so it ends at EOF when
+#              the script dies however it dies (SIGKILL included, where no trap
+#              runs and a parent-pid check could be fooled by pid reuse).
+#   STALE      when mkdir fails, the held lock is taken over when EITHER
+#              (a) its owner ran HERE -- same host, pidns and machine, none of
+#              them unknown -- and kill -0 says its pid does not exist (ESRCH
+#              only: EPERM is a live process of another account); a reused pid
+#              reads as alive, which errs BUSY, and (b) catches it later --
+#              OR (b) the owner file's mtime is older than
+#              MAC_TREE_LOCK_STALE_AFTER, whatever host owns it, OR (c) there is
+#              no owner file and the lock dir is older than that (a run that
+#              died between its mkdir and its owner). An age that cannot be
+#              read, or an owner file with no usable run=, is NEVER stale: BUSY.
+#   takeover   under the mutex: re-check that the owner is still the run judged
+#              stale (or still none), and for (b)/(c) still that old, then
+#              rename this run's owner over it; a lock that changed in between
+#              is BUSY. The dead run's dispatch, if still running, is stopped
+#              by mac_reap_dispatch at the top of build_mac, under this lock.
+#   ownership  a live run that lost the lock (its renewals failed past the
+#              stale window and another run took it over) must not touch the
+#              tree again: build_mac re-checks (mac_tree_still_ours, a renewal
+#              under the mutex, so it cannot interleave with a takeover's
+#              re-check) before the sync, after every dispatch -- every pull
+#              follows one -- and before the closing reclaim.
+#   release    the EXIT trap stops the heartbeat, then unlocks under the mutex,
+#              retrying with backoff (MAC_TREE_UNLOCK_DELAYS) before leaving
+#              the lock to heal itself by the rules above.
+#
+# Lock-protocol ssh calls are short, so they get their own keepalive
+# (MAC_TREE_SSH): a dead connection is given up in ~30 s, not the 5 min
+# SSH_OPTS allows a build -- or the EXIT trap could stall for most of an hour.
 #
 # Every word spliced into the remote command lines is validated or generated
 # here: $REMOTE_DIR (checked at the top), the run id (digits and '-'), the
-# sanitized host name, and $MODE (one of the four the arg parser accepts).
+# sanitized host, pidns and machine id, this script's pid, the window (a
+# literal), and $MODE (one of the four the arg parser accepts). A run id read
+# back from another run's owner file is spliced into the takeover only after
+# it passes the same [A-Za-z0-9._-] check (mac_tree_word).
 MAC_TREE_LOCK="$REMOTE_DIR.lock"
 MAC_LOCK_RUN="$RUNID-$$-$RANDOM"
-MAC_LOCK_HOST="$(hostname 2>/dev/null | tr -cd 'A-Za-z0-9._-')"
+MAC_LOCK_PID="$$"
+# OpenSSH takes the FIRST value given for an option, so these go before
+# SSH_OPTS. ConnectTimeout=15 still comes from SSH_OPTS.
+MAC_TREE_SSH=(-o ServerAliveInterval=10 -o ServerAliveCountMax=2 "${SSH_OPTS[@]}")
+
+# mac_tree_pidns  -- which pid table this shell's pids are in. Never fails
+# (this runs at startup under set -e and pipefail).
+mac_tree_pidns(){
+  local k="" r="" ns=""
+  k="$(uname -s 2>/dev/null)" || k=""
+  if command -v cygpath >/dev/null 2>&1; then r="$(cygpath -m / 2>/dev/null)" || r=""; fi
+  ns="$(readlink /proc/self/ns/pid 2>/dev/null)" || ns=""
+  k="${k//[!A-Za-z0-9._-]/}"; r="${r//[!A-Za-z0-9._-]/}"; ns="${ns//[!A-Za-z0-9._-]/}"
+  if [ -n "$k" ]; then printf '%s' "${k}-${r}-${ns}"; fi
+  return 0
+}
+# mac_tree_machine  -- this box's machine id; empty when none can be read.
+mac_tree_machine(){
+  local id="" f=/proc/registry/HKEY_LOCAL_MACHINE/SOFTWARE/Microsoft/Cryptography/MachineGuid
+  if [ -r /etc/machine-id ]; then id="$(cat /etc/machine-id 2>/dev/null)" || id=""; fi
+  if [ -z "$id" ] && [ -r "$f" ]; then id="$(tr -d '\0' < "$f" 2>/dev/null)" || id=""; fi
+  if [ -z "$id" ] && command -v ioreg >/dev/null 2>&1; then
+    id="$(ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null | awk -F'"' '/IOPlatformUUID/ { print $4; exit }')" || id=""
+  fi
+  id="${id//[!A-Za-z0-9._-]/}"
+  if [ "${#id}" -ge 8 ]; then printf '%s' "${id:0:64}"; fi
+  return 0
+}
+MAC_LOCK_HOST="$(hostname 2>/dev/null)" || MAC_LOCK_HOST=""
+MAC_LOCK_HOST="${MAC_LOCK_HOST//[!A-Za-z0-9._-]/}"
 [ -n "$MAC_LOCK_HOST" ] || MAC_LOCK_HOST="unknown"
+MAC_LOCK_PIDNS="$(mac_tree_pidns)"
+[ -n "$MAC_LOCK_PIDNS" ] || MAC_LOCK_PIDNS="unknown"
+MAC_LOCK_MACHINE="$(mac_tree_machine)"
+[ -n "$MAC_LOCK_MACHINE" ] || MAC_LOCK_MACHINE="unknown"
 MAC_LOCK_TAKEN=0
-# mac_tree_lock <user@host>  -- exit 0 taken, 3 held by another run (its owner
-# file on stderr), anything else (ssh's 255 among them) could not tell. A lock
-# whose owner file could not be written is removed again (exit 4): the unlock
-# matches on that file, so an ownerless lock would never be released.
-mac_tree_lock(){
-  ssh "${SSH_OPTS[@]}" "$1" "if mkdir $MAC_TREE_LOCK 2>/dev/null; then printf 'run=%s\nhost=%s\nmode=%s\nstarted=%s\n' $MAC_LOCK_RUN $MAC_LOCK_HOST $MODE \"\$(date -u +%Y-%m-%dT%H:%M:%SZ)\" > $MAC_TREE_LOCK/owner || { rm -rf $MAC_TREE_LOCK; exit 4; }; else cat $MAC_TREE_LOCK/owner >&2 2>/dev/null || echo '<no owner file>' >&2; exit 3; fi" </dev/null
+# The linux leg's window (LOCK_STALE_AFTER=900, mac-linux-vm.sh), 15 heartbeats.
+MAC_TREE_LOCK_STALE_AFTER=900
+MAC_TREE_LOCK_HEARTBEAT=60
+# A renewal this long overdue is warned about (see mac_tree_still_ours).
+MAC_TREE_RENEW_WARN=300
+# Unlock attempts in the EXIT trap: the seconds to wait before each (~100 s of
+# waiting plus at most ~30 s per attempt, see MAC_TREE_SSH).
+MAC_TREE_UNLOCK_DELAYS="0 10 30 60"
+MAC_HEARTBEAT_PID=""
+MAC_HEARTBEAT_FD=""
+MAC_LOCK_MSG=""
+
+# mac_tree_remote <user@host> <verb> <word>...  -- the lock's Mac-side half,
+# piped to `bash -s` (bash 3.2 on macOS: nothing newer is used). Verbs:
+#   lock <dir> <run> <host> <pid> <pidns> <machine> <mode>
+#       0 taken; 3 held -- stdout says by whom: owner=present|none, age=<s>
+#       (the owner file's age, or the ownerless dir's; empty when unreadable),
+#       then owner.<key>=<value> per owner line; 4 the owner could not be
+#       written (the dir is removed again: an ownerless lock is never
+#       released by its run); 5 the lock kept vanishing under the look.
+#   takeover <dir> <judged run|ownerless> <a|b|c> <window> <run> <host> <pid> <pidns> <machine> <mode>
+#       0 taken over (or found free and taken); 3 not taken -- the lock is no
+#       longer the one judged stale, or the mutex is busy (why on stderr);
+#       4 the owner could not be written.
+#   renew <dir> <run>     touch the owner while it is <run>'s: 0 renewed,
+#       1 another run's, 2 no owner file (or no lock), 3 mutex busy.
+#   unlock <dir> <run>    remove the lock while it is <run>'s: 0 removed, or
+#       not <run>'s (left alone), or gone; 3 mutex busy.
+# Anything else (ssh's 255 among them) could not tell.
+mac_tree_remote(){
+  local hp="$1"; shift
+  ssh "${MAC_TREE_SSH[@]}" "$hp" "bash -s -- $*" <<'MACTREE'
+set -u
+verb="$1"; L="$HOME/$2"; shift 2
+M="$L.takeover"
+NONCE=""
+age_of(){
+  local m now
+  m="$(stat -f %m "$1" 2>/dev/null || true)"
+  case "$m" in ''|*[!0-9]*) m="$(stat -c %Y "$1" 2>/dev/null || true)" ;; esac
+  case "$m" in ''|*[!0-9]*) return 1 ;; esac
+  now="$(date +%s)"
+  if [ "$now" -gt "$m" ]; then echo $(( now - m )); else echo 0; fi
+  }
+old_enough(){
+  case "$1" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$1" -gt "$2" ]
+  }
+write_owner(){
+  local t="$L/owner.tmp.$$"
+  if printf 'run=%s\nhost=%s\npid=%s\npidns=%s\nmachine=%s\nmode=%s\nstarted=%s\n' "$1" "$2" "$3" "$4" "$5" "$6" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" > "$t" \
+     && mv -f "$t" "$L/owner"; then return 0; fi
+  rm -f "$t"; return 1
+  }
+mutex_release(){
+  if [ -n "$NONCE" ] && [ "$(cat "$M/nonce" 2>/dev/null)" = "$NONCE" ]; then rm -rf "$M"; fi
+  }
+# mutex_take <nonce>  -- 0 held (released on exit), 3 busy (why on stderr).
+mutex_take(){
+  local n0 ma n1 a1 d="$M.dead.$1"
+  for _ in 1 2 3 4 5 6; do
+    if mkdir "$M" 2>/dev/null; then
+      if echo "$1" > "$M/nonce"; then NONCE="$1"; trap mutex_release EXIT; return 0; fi
+      rm -rf "$M"; echo "could not write the takeover mutex's nonce" >&2; return 3
+    fi
+    n0="$(cat "$M/nonce" 2>/dev/null || true)"
+    ma="$(age_of "$M")" || ma=""
+    case "$ma" in ''|*[!0-9]*) echo "the takeover mutex ~/${M##*/} is there and its age cannot be read" >&2; return 3 ;; esac
+    if [ "$ma" -le 60 ]; then sleep 1; continue; fi
+    # A dead taker's, judged by (nonce, age). Moved to a name only this run
+    # uses, then judged again where nobody else can touch it.
+    [ ! -e "$d" ] || { echo "~/${d##*/} is in the way of breaking a stale takeover mutex" >&2; return 3; }
+    mv "$M" "$d" 2>/dev/null || { sleep 1; continue; }
+    n1="$(cat "$d/nonce" 2>/dev/null || true)"
+    a1="$(age_of "$d")" || a1=""
+    if [ "$n1" = "$n0" ] && old_enough "$a1" 60; then
+      rm -rf "$d"
+      echo "removed a takeover mutex left ${a1}s ago by a taker that died (nonce ${n0:-<none>})" >&2
+      continue
+    fi
+    if [ ! -e "$M" ] && mv "$d" "$M" 2>/dev/null; then
+      echo "another taker replaced the stale takeover mutex meanwhile -- its fresh one is put back" >&2
+    else
+      echo "another taker replaced the stale takeover mutex meanwhile, and it could not go back: left at ~/${d##*/}" >&2
+    fi
+    return 3
+  done
+  echo "another run is holding the takeover mutex ~/${M##*/}" >&2
+  return 3
+  }
+case "$verb" in
+  lock)
+    for _ in 1 2 3; do
+      if mkdir "$L" 2>/dev/null; then
+        write_owner "$@" || { rm -rf "$L"; exit 4; }
+        exit 0
+      fi
+      if [ -f "$L/owner" ]; then
+        a="$(age_of "$L/owner")" || a=""
+        echo "owner=present"; echo "age=$a"
+        awk -F= '/^[a-z]+=/ { k = $1; sub(/^[^=]*=/, ""); print "owner." k "=" $0 }' "$L/owner" 2>/dev/null || true
+        exit 3
+      fi
+      if [ -d "$L" ]; then
+        a="$(age_of "$L")" || a=""
+        echo "owner=none"; echo "age=$a"
+        exit 3
+      fi
+    done
+    echo "the lock dir kept vanishing between mkdir and the look" >&2
+    exit 5 ;;
+  takeover)
+    judged="$1" rule="$2" window="$3"; shift 3
+    mutex_take "$1.$$" || exit 3
+    if [ ! -d "$L" ]; then
+      mkdir "$L" 2>/dev/null || { echo "the lock was released and taken again meanwhile" >&2; exit 3; }
+      write_owner "$@" || { rm -rf "$L"; exit 4; }
+      echo "the lock was released meanwhile -- taken fresh" >&2
+      exit 0
+    fi
+    if [ "$judged" = ownerless ]; then
+      if [ -e "$L/owner" ]; then echo "the lock gained an owner meanwhile: $(tr '\n' ' ' < "$L/owner" 2>/dev/null)" >&2; exit 3; fi
+      ref="$L"
+    else
+      if ! grep -qxF "run=$judged" "$L/owner" 2>/dev/null; then echo "the lock changed hands meanwhile: $(tr '\n' ' ' < "$L/owner" 2>/dev/null)" >&2; exit 3; fi
+      ref="$L/owner"
+    fi
+    case "$rule" in
+      b|c)
+        a="$(age_of "$ref")" || { echo "the lock's age could not be read again" >&2; exit 3; }
+        if [ "$a" -le "$window" ]; then echo "the lock was refreshed meanwhile (now ${a}s old)" >&2; exit 3; fi ;;
+    esac
+    write_owner "$@" || exit 4
+    exit 0 ;;
+  renew)
+    [ -f "$L/owner" ] || exit 2
+    mutex_take "$1.$$" || exit 3
+    [ -f "$L/owner" ] || exit 2
+    grep -qxF "run=$1" "$L/owner" 2>/dev/null || exit 1
+    touch -c "$L/owner"
+    exit ;;
+  unlock)
+    [ -d "$L" ] || exit 0
+    mutex_take "$1.$$" || exit 3
+    if grep -qxF "run=$1" "$L/owner" 2>/dev/null; then rm -rf "$L"; fi
+    exit 0 ;;
+esac
+echo "mac_tree_remote: unknown verb '$verb'" >&2
+exit 2
+MACTREE
 }
-# mac_tree_unlock <user@host>  -- removes the lock only while it is this run's.
+
+# mac_tree_kv <key> <text>  -- the value of the first <key>= line; 1 when none.
+mac_tree_kv(){
+  local line
+  while IFS= read -r line; do
+    case "$line" in "$1="*) printf '%s' "${line#*=}"; return 0 ;; esac
+  done <<<"$2"
+  return 1
+}
+# mac_tree_word <value>  -- 0 when it may go on a remote command line.
+mac_tree_word(){
+  case "$1" in ""|-*|*[!A-Za-z0-9._-]*) return 1 ;; esac
+  [ "${#1}" -le 128 ]
+}
+# mac_tree_known <value>  -- 0 when an identity field says something.
+mac_tree_known(){
+  case "$1" in ""|unknown) return 1 ;; esac
+  return 0
+}
+# mac_tree_pid_gone <pid>  -- 0 only when kill -0 says there is no such
+# process (ESRCH). EPERM -- a live process of another account -- and any
+# other answer mean alive.
+mac_tree_pid_gone(){
+  local e
+  if e="$(LC_ALL=C kill -0 "$1" 2>&1)"; then return 1; fi
+  case "$e" in *"No such process"*) return 0 ;; esac
+  return 1
+}
+
+# mac_tree_judge <present|none> <age> <owner host> <owner pid> <owner pidns>
+# <owner machine>  -- the staleness rule (see the block above), pure but for
+# kill -0. Sets MAC_TREE_VERDICT (stale-a|stale-b|stale-c|live-pid|
+# live-heartbeat|live-young|unknown) and MAC_TREE_WHY; 0 when STALE.
+mac_tree_judge(){
+  local present="$1" age="$2" host="$3" pid="$4" pidns="$5" machine="$6" here=0
+  MAC_TREE_VERDICT=unknown
+  MAC_TREE_WHY="its age could not be read -- never judged stale"
+  case "$age" in ''|*[!0-9]*) return 1 ;; esac
+  # "here": the owner's pid is one this shell can ask about -- the same host,
+  # pid table and machine, every one of them actually known.
+  case "$pid" in
+    ''|*[!0-9]*) ;;
+    *)
+      if [ "${#pid}" -le 10 ] \
+         && mac_tree_known "$host" && mac_tree_known "$pidns" && mac_tree_known "$machine" \
+         && mac_tree_known "$MAC_LOCK_HOST" && mac_tree_known "$MAC_LOCK_PIDNS" && mac_tree_known "$MAC_LOCK_MACHINE" \
+         && [ "$host" = "$MAC_LOCK_HOST" ] && [ "$pidns" = "$MAC_LOCK_PIDNS" ] && [ "$machine" = "$MAC_LOCK_MACHINE" ]; then
+        here=1
+      fi ;;
+  esac
+  if [ "$present" = present ]; then
+    if [ "$here" = 1 ] && mac_tree_pid_gone "$pid"; then
+      MAC_TREE_VERDICT=stale-a
+      MAC_TREE_WHY="rule (a): its owner ran on this host ($host) and its pid $pid no longer exists (heartbeat ${age}s ago)"
+      return 0
+    fi
+    if [ "$age" -gt "$MAC_TREE_LOCK_STALE_AFTER" ]; then
+      MAC_TREE_VERDICT=stale-b
+      MAC_TREE_WHY="rule (b): its heartbeat is ${age}s old (stale past ${MAC_TREE_LOCK_STALE_AFTER}s)"
+      return 0
+    fi
+    if [ "$here" = 1 ]; then
+      MAC_TREE_VERDICT=live-pid
+      MAC_TREE_WHY="judged live: its pid $pid is alive on this host, heartbeat ${age}s ago"
+    else
+      MAC_TREE_VERDICT=live-heartbeat
+      MAC_TREE_WHY="judged live: its heartbeat is ${age}s old (stale past ${MAC_TREE_LOCK_STALE_AFTER}s)"
+    fi
+    return 1
+  fi
+  if [ "$age" -gt "$MAC_TREE_LOCK_STALE_AFTER" ]; then
+    MAC_TREE_VERDICT=stale-c
+    MAC_TREE_WHY="rule (c): no owner file, and the lock dir is ${age}s old (stale past ${MAC_TREE_LOCK_STALE_AFTER}s)"
+    return 0
+  fi
+  MAC_TREE_VERDICT=live-young
+  MAC_TREE_WHY="judged live: no owner file, but the lock dir is only ${age}s old -- another run is mid-acquire (stale past ${MAC_TREE_LOCK_STALE_AFTER}s)"
+  return 1
+}
+
+# mac_tree_err <file>  -- a remote stderr capture on one line, for fail()'s
+# `echo -e`: control bytes (an ESC from an owner file among them) dropped,
+# backslashes doubled.
+mac_tree_err(){
+  local e
+  e="$(tr '\r\n' '  ' < "$1" 2>/dev/null | tr -cd '[:print:]')" || e=""
+  e="${e% }"
+  printf '%s' "${e//\\/\\\\}"
+}
+
+# The renewal record: when this run last proved, under the mutex, that it
+# holds the lock (the epoch in mac-heartbeat.ok), and what went wrong between
+# (mac-heartbeat.log). Never fails: the heartbeat job and the EXIT trap use it.
+mac_tree_alive_mark(){
+  local f="$STAGE_DIR/logs/mac-heartbeat.ok"
+  { date +%s > "$f.tmp.$BASHPID" && mv -f "$f.tmp.$BASHPID" "$f"; } 2>/dev/null || true
+}
+mac_tree_hb_log(){
+  { echo "$(date -u +%Y-%m-%dT%H:%M:%SZ) $*" >> "$STAGE_DIR/logs/mac-heartbeat.log"; } 2>/dev/null || true
+}
+# mac_tree_alive_age  -- seconds since the last proof; 1 when none is recorded.
+mac_tree_alive_age(){
+  local t
+  t="$(cat "$STAGE_DIR/logs/mac-heartbeat.ok" 2>/dev/null)" || t=""
+  case "$t" in ''|*[!0-9]*) return 1 ;; esac
+  echo $(( $(date +%s) - t ))
+}
+
+# mac_tree_acquire <user@host>  -- take the lock, or take over a stale one.
+# 0 held; 3 BUSY (another run holds it live, or the takeover lost a race);
+# anything else could not tell. MAC_LOCK_MSG says why on non-zero. Runs in the
+# caller's shell (it sets variables); remote stderr goes to
+# $STAGE_DIR/logs/mac-lock.err.
+mac_tree_acquire(){
+  local hp="$1" errf="$STAGE_DIR/logs/mac-lock.err" out rc=0 present age run host pid pidns machine owner judged rule k v e
+  MAC_LOCK_MSG=""
+  out="$(mac_tree_remote "$hp" lock "$MAC_TREE_LOCK" "$MAC_LOCK_RUN" "$MAC_LOCK_HOST" "$MAC_LOCK_PID" "$MAC_LOCK_PIDNS" "$MAC_LOCK_MACHINE" "$MODE" 2>"$errf")" || rc=$?
+  if [ "$rc" = 0 ]; then mac_tree_alive_mark; return 0; fi
+  if [ "$rc" != 3 ]; then
+    e="$(mac_tree_err "$errf")"
+    MAC_LOCK_MSG="could not take the mac build-tree lock ~/$MAC_TREE_LOCK on $hp (exit $rc): ${e:-ssh printed nothing}"
+    return "$rc"
+  fi
+  present="$(mac_tree_kv owner "$out")" || present=""
+  age="$(mac_tree_kv age "$out")" || age=""
+  run="$(mac_tree_kv owner.run "$out")" || run=""
+  host="$(mac_tree_kv owner.host "$out")" || host=""
+  pid="$(mac_tree_kv owner.pid "$out")" || pid=""
+  pidns="$(mac_tree_kv owner.pidns "$out")" || pidns=""
+  machine="$(mac_tree_kv owner.machine "$out")" || machine=""
+  # The owner as shown to the operator: known keys only, every value cut to
+  # printable word characters.
+  owner=""
+  for k in run host pid mode started; do
+    v="$(mac_tree_kv "owner.$k" "$out")" || continue
+    owner="$owner $k=${v//[!A-Za-z0-9._:-]/?}"
+  done
+  owner="${owner# }"
+  case "$present" in
+    present) [ -n "$owner" ] || owner="<owner file with no readable keys>" ;;
+    none) owner="<no owner file>" ;;
+    *)
+      MAC_LOCK_MSG="could not take the mac build-tree lock ~/$MAC_TREE_LOCK on $hp: the Mac answered BUSY but did not say by whom -- never judged stale. If no run is using it:  ssh $hp 'rm -rf ~/$MAC_TREE_LOCK'"
+      return 3 ;;
+  esac
+  if [ "$present" = present ] && ! mac_tree_word "$run"; then
+    MAC_LOCK_MSG="BUSY: ~/$MAC_TREE_LOCK on $hp is held, but its owner file names no usable run= ($owner) -- never judged stale. If no run is using it:  ssh $hp 'rm -rf ~/$MAC_TREE_LOCK'"
+    return 3
+  fi
+  if ! mac_tree_judge "$present" "$age" "$host" "$pid" "$pidns" "$machine"; then
+    MAC_LOCK_MSG="BUSY: another run holds the mac build tree ~/$REMOTE_DIR on $hp (~/$MAC_TREE_LOCK: $owner) -- $MAC_TREE_WHY. Syncing now would replace the source under its build: wait for it."
+    if [ "$MAC_TREE_VERDICT" = unknown ]; then
+      MAC_LOCK_MSG="$MAC_LOCK_MSG If that run is over:  ssh $hp 'rm -rf ~/$MAC_TREE_LOCK'"
+    fi
+    return 3
+  fi
+  if [ "$present" = present ]; then judged="$run"; else judged=ownerless; fi
+  rule="${MAC_TREE_VERDICT#stale-}"
+  warn "taking over a STALE mac build-tree lock ~/$MAC_TREE_LOCK on $hp ($owner) -- $MAC_TREE_WHY"
+  rc=0
+  mac_tree_remote "$hp" takeover "$MAC_TREE_LOCK" "$judged" "$rule" "$MAC_TREE_LOCK_STALE_AFTER" "$MAC_LOCK_RUN" "$MAC_LOCK_HOST" "$MAC_LOCK_PID" "$MAC_LOCK_PIDNS" "$MAC_LOCK_MACHINE" "$MODE" >/dev/null 2>"$errf" || rc=$?
+  case "$rc" in
+    0)
+      [ ! -s "$errf" ] || warn "takeover: $(mac_tree_err "$errf")"
+      mac_tree_alive_mark
+      return 0 ;;
+    3)
+      MAC_LOCK_MSG="BUSY: the mac build-tree lock ~/$MAC_TREE_LOCK on $hp was judged stale ($owner; $MAC_TREE_WHY), but the takeover found it changed: $(mac_tree_err "$errf")"
+      return 3 ;;
+    *)
+      MAC_LOCK_MSG="could not take over the stale mac build-tree lock ~/$MAC_TREE_LOCK on $hp (exit $rc): $(mac_tree_err "$errf")"
+      return "$rc" ;;
+  esac
+}
+
+# mac_tree_unlock <user@host>  -- removes the lock, under the mutex, only
+# while it is this run's (0 too when it is not, or is gone). The verb prints
+# nothing on stdout; stdout is not sent to stderr, which may be gone here.
 mac_tree_unlock(){
-  ssh "${SSH_OPTS[@]}" "$1" "if grep -qxF run=$MAC_LOCK_RUN $MAC_TREE_LOCK/owner 2>/dev/null; then rm -rf $MAC_TREE_LOCK; fi" </dev/null >&2
+  mac_tree_remote "$1" unlock "$MAC_TREE_LOCK" "$MAC_LOCK_RUN" </dev/null >/dev/null
 }
+
+# mac_tree_still_ours <user@host>  -- 0 while the lock's owner is still this
+# run, renewing it (under the mutex, so no takeover's re-check can fall
+# between the check and the renewal). One retry when it cannot tell (ssh
+# failed, mutex busy). Warns when the last renewal is long overdue: the
+# heartbeat's own connections have been failing, and the log says how.
+mac_tree_still_ours(){
+  local rc=0 try last
+  if last="$(mac_tree_alive_age)" && [ "$last" -gt "$MAC_TREE_RENEW_WARN" ]; then
+    warn "the mac build-tree lock was last renewed ${last}s ago -- the heartbeat cannot reach $1 (see $STAGE_DIR/logs/mac-heartbeat.log); past ${MAC_TREE_LOCK_STALE_AFTER}s another run may take it over"
+  fi
+  for try in 1 2; do
+    rc=0
+    mac_tree_remote "$1" renew "$MAC_TREE_LOCK" "$MAC_LOCK_RUN" </dev/null >/dev/null 2>&1 || rc=$?
+    case "$rc" in
+      3|255) if [ "$try" = 1 ]; then warn "could not confirm this run still holds the mac build-tree lock (exit $rc) -- retrying once"; sleep 5; continue; fi ;;
+    esac
+    break
+  done
+  case "$rc" in
+    0) mac_tree_alive_mark; return 0 ;;
+    1) warn "this run (run $MAC_LOCK_RUN) no longer holds the mac build-tree lock ~/$MAC_TREE_LOCK -- another run took it over as stale (this run's renewals had not reached the Mac for over ${MAC_TREE_LOCK_STALE_AFTER}s), so ~/$REMOTE_DIR is that run's now; not touching it" ;;
+    2) warn "the mac build-tree lock ~/$MAC_TREE_LOCK is gone from $1 (removed by hand, or released) -- this run no longer holds ~/$REMOTE_DIR; not touching it" ;;
+    *) warn "could not confirm this run still holds the mac build-tree lock ~/$MAC_TREE_LOCK (exit $rc, twice) -- not touching a tree that could be another run's" ;;
+  esac
+  return 1
+}
+
+# The heartbeat. One tick renews the owner (under the mutex) only while its
+# run= is this run's; every outcome but success is logged, and nothing else
+# happens -- a tick that cannot reach the Mac waits for the next one.
+mac_tree_heartbeat_tick(){
+  local rc=0
+  mac_tree_remote "$1" renew "$MAC_TREE_LOCK" "$MAC_LOCK_RUN" </dev/null >/dev/null 2>&1 || rc=$?
+  case "$rc" in
+    0) mac_tree_alive_mark ;;
+    1) mac_tree_hb_log "the lock is another run's now -- not renewed" ;;
+    2) mac_tree_hb_log "the lock is gone -- not renewed" ;;
+    *) mac_tree_hb_log "renewal failed (exit $rc) -- next try in ${MAC_TREE_LOCK_HEARTBEAT}s" ;;
+  esac
+  return 0
+}
+# mac_tree_heartbeat_loop <user@host> <script pid>  -- the job's body. Its
+# stdin is a pipe whose only writer is the script: a read that ends in EOF
+# instead of timing out means the script is gone (or stopping it), however
+# it ended. The pid check is a second, weaker signal.
+mac_tree_heartbeat_loop(){
+  trap - EXIT
+  trap 'exit 0' HUP TERM
+  local rc
+  while :; do
+    rc=0
+    IFS= read -r -t "$MAC_TREE_LOCK_HEARTBEAT" _ || rc=$?
+    if [ "$rc" -le 128 ]; then exit 0; fi
+    kill -0 "$2" 2>/dev/null || exit 0
+    mac_tree_heartbeat_tick "$1"
+  done
+}
+# Started on a process substitution this script holds the write end of, with
+# its stdout and stderr on /dev/null from its first instruction: the script's
+# stdout is captured with ART=$(...), and a job holding that pipe would hang
+# the capture past the script's exit. Commands that may outlive the script
+# should not inherit the write end: build_mac runs with it closed.
+mac_tree_heartbeat_start(){
+  exec {MAC_HEARTBEAT_FD}> >(exec >/dev/null 2>&1; mac_tree_heartbeat_loop "$1" "$MAC_LOCK_PID")
+  MAC_HEARTBEAT_PID=$!
+}
+mac_tree_heartbeat_stop(){
+  if [ -n "$MAC_HEARTBEAT_FD" ]; then exec {MAC_HEARTBEAT_FD}>&- 2>/dev/null; MAC_HEARTBEAT_FD=""; fi
+  if [ -n "$MAC_HEARTBEAT_PID" ]; then kill_proc_tree "$MAC_HEARTBEAT_PID"; MAC_HEARTBEAT_PID=""; fi
+  return 0
+}
+
 # The EXIT trap's body. Nothing on stdout: the artifact dir is its last line.
+# Errexit is OFF and SIGPIPE ignored here: on a hangup stderr may be closed,
+# or a pipe whose reader (a tee) is dead, and a warn that cannot be written
+# must neither end the release before its retries nor kill the shell. The heartbeat goes first; then
+# the unlock is tried once per entry of MAC_TREE_UNLOCK_DELAYS, each retry
+# announced. An interrupt during the waits runs the `exit 1` trap, which ends
+# the retries (and this trap) at once: the first Ctrl-C starts the release, a
+# second one abandons it, and the lock then heals itself as the final warning
+# says.
 mac_tree_release(){
+  set +e
+  trap '' PIPE
+  mac_tree_heartbeat_stop
   [ "$MAC_LOCK_TAKEN" = "1" ] || return 0
   MAC_LOCK_TAKEN=0
-  mac_tree_unlock "$MAC_USER@$MAC_HOST" \
-    || warn "could not release the mac build-tree lock (run $MAC_LOCK_RUN) -- the next run on this dir will stop BUSY until it is cleared: ssh $MAC_USER@$MAC_HOST 'rm -rf ~/$MAC_TREE_LOCK'"
+  local hp="$MAC_USER@$MAC_HOST" d n=0 total
+  # shellcheck disable=SC2086  # a list of literal numbers
+  total="$(set -- $MAC_TREE_UNLOCK_DELAYS; echo $#)"
+  for d in $MAC_TREE_UNLOCK_DELAYS; do
+    n=$((n + 1))
+    if [ "$d" -gt 0 ]; then
+      warn "could not release the mac build-tree lock (run $MAC_LOCK_RUN) -- attempt $n/$total in ${d}s (interrupt again to stop retrying; the lock heals itself either way)"
+      sleep "$d"
+    fi
+    if mac_tree_unlock "$hp"; then
+      if [ "$n" -gt 1 ]; then ok "released the mac build-tree lock on attempt $n/$total"; fi
+      return 0
+    fi
+  done
+  warn "could not release the mac build-tree lock ~/$MAC_TREE_LOCK (run $MAC_LOCK_RUN) after $total attempts -- it heals itself: the next run from this box takes it over at once (this run's pid $MAC_LOCK_PID will be gone), and any run does once its heartbeat is ${MAC_TREE_LOCK_STALE_AFTER}s old"
+  return 0
 }
+# --- mac build-tree lock: end --------------------------------------------------
 
 # --- preflight ----------------------------------------------------------------
 if [ "$PREFLIGHT_ONLY" = "1" ]; then
@@ -491,6 +1015,8 @@ mkdir -p "$STAGE_DIR/logs" "$ARTIFACTS_DIR"
 # (bash suppresses set -e inside the || call tree).
 build_mac(){
   local hp="$MAC_USER@$MAC_HOST" free
+  # Still this run's lock (renewed under its mutex) before touching the tree.
+  mac_tree_still_ours "$hp" || return 1
   mac_reap_dispatch "$hp" \
     || { warn "could not stop a dispatch an earlier run left running in ~/$REMOTE_DIR on $hp -- not syncing over it"; return 1; }
   sync_src "$hp" || return 1
@@ -552,8 +1078,13 @@ build_mac(){
   esac
   # Reclaim AFTER this mode's outputs are pulled, every run, so target/ never
   # accretes until the check above has to act. Advisory: the leg has already
-  # succeeded, and a failed cleanup must not retract that.
-  mac_reclaim "$hp" || warn "post-build reclaim failed (non-blocking -- outputs are already pulled)"
+  # succeeded, and a failed cleanup must not retract that -- nor may it run on
+  # a tree that is no longer this run's.
+  if mac_tree_still_ours "$hp"; then
+    mac_reclaim "$hp" || warn "post-build reclaim failed (non-blocking -- outputs are already pulled)"
+  else
+    warn "post-build reclaim skipped: the build tree is no longer this run's (non-blocking -- outputs are already pulled)"
+  fi
 }
 
 # surface-gaps: what the darwin section looks like BEFORE the leg, so the verify
@@ -578,21 +1109,20 @@ trap mac_tree_release EXIT
 trap 'exit 1' HUP INT TERM
 MAC_LOCK_TAKEN=1
 mac_lock_rc=0
-mac_tree_lock "$MAC_USER@$MAC_HOST" 2>"$STAGE_DIR/logs/mac-lock.err" || mac_lock_rc=$?
+mac_tree_acquire "$MAC_USER@$MAC_HOST" || mac_lock_rc=$?
 if [ "$mac_lock_rc" != "0" ]; then
-  mac_lock_err="$(tr -d '\r' < "$STAGE_DIR/logs/mac-lock.err" | tr '\n' ' ')"
-  mac_lock_err="${mac_lock_err//\\/\\\\}"
-  if [ "$mac_lock_rc" = "3" ]; then
-    # Another run's lock: nothing of this run's to release.
-    MAC_LOCK_TAKEN=0
-    fail "BUSY: another run holds the mac build tree ~/$REMOTE_DIR on $MAC_USER@$MAC_HOST (~/$MAC_TREE_LOCK: ${mac_lock_err:-<no owner file>}) -- syncing now would replace the source under its build. Wait for it; if that run is over and left the lock behind:  ssh $MAC_USER@$MAC_HOST 'rm -rf ~/$MAC_TREE_LOCK'"
-  fi
-  fail "could not take the mac build-tree lock ~/$MAC_TREE_LOCK on $MAC_USER@$MAC_HOST (exit $mac_lock_rc): ${mac_lock_err:-ssh printed nothing}"
+  # BUSY: another run's lock, nothing of this run's to release.
+  if [ "$mac_lock_rc" = "3" ]; then MAC_LOCK_TAKEN=0; fi
+  fail "$MAC_LOCK_MSG"
 fi
 ok "mac build-tree lock taken (~/$MAC_TREE_LOCK, run $MAC_LOCK_RUN)"
+mac_tree_heartbeat_start "$MAC_USER@$MAC_HOST"
 
 step "Run mac --mode=$MODE on $MAC_USER@$MAC_HOST"
-build_mac > "$STAGE_DIR/logs/mac.log" 2>&1 \
+# With the heartbeat's pipe closed for everything build_mac starts: an ssh
+# that outlived a killed script would otherwise hold it open and keep a dead
+# run's lock renewed (see mac_tree_heartbeat_start).
+build_mac {MAC_HEARTBEAT_FD}>&- > "$STAGE_DIR/logs/mac.log" 2>&1 \
   || { tail -30 "$STAGE_DIR/logs/mac.log" >&2; fail "mac leg failed -- see $STAGE_DIR/logs/mac.log"; }
 ok "mac leg ok"
 

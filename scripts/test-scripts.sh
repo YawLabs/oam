@@ -4249,6 +4249,431 @@ case "$REL_MACPF_CALL" in
 esac
 
 # =============================================================================
+group "build-platforms-tailnet.sh -- the mac build-tree lock takeover"
+# =============================================================================
+# ~/$OAM_REMOTE_DIR.lock on the build Mac. 2026-12-01: a tailnet reset killed
+# a release's mac leg mid-build, its EXIT trap's one unlock ssh timed out, and
+# the dead run's lock would have stopped every later run -- its own
+# OAM_RELEASE_LEG_ATTEMPTS retry included -- BUSY until a human cleared it by
+# hand. The lock section (between its begin and end markers) is sliced out of
+# the script verbatim and driven by a small driver; ssh is a stub that runs
+# the "remote" command with bash against a fixture home on this box, so the
+# Mac-side half runs for real. Nothing here reaches a Mac.
+TL="$SUITE_TMP/tl"
+mkdir -p "$TL/bin" "$TL/stage/logs"
+TL_REAL_STAT="$(command -v stat)"
+TL_REAL_MV="$(command -v mv)"
+TL_LK="$TL/home/oam-build.lock"
+sed -n '/^# --- mac build-tree lock: begin/,/^# --- mac build-tree lock: end/p' scripts/build-platforms-tailnet.sh > "$TL/section.sh"
+{ grep '^MAC_DISPATCH_PID=' scripts/build-platforms-tailnet.sh; sed -n '/^mac_dispatch(){/,/^}/p' scripts/build-platforms-tailnet.sh; } > "$TL/dispatch.sh"
+# The stub ssh: logs every call; with $TL/ssh-fail holding N > 0, the next N
+# calls fail like a dropped tailnet (255); with $TL/race, the next takeover
+# call first plays another run: "owner" hands the lock to run r-new, "touch"
+# renews its heartbeat.
+cat > "$TL/bin/ssh" <<EOF
+#!/bin/bash
+echo "\$*" >> "$TL/ssh-log"
+if [ -f "$TL/ssh-fail" ]; then
+  n="\$(cat "$TL/ssh-fail")"
+  if [ "\$n" -gt 0 ]; then
+    echo \$((n - 1)) > "$TL/ssh-fail"
+    echo "ssh: connect to host mac port 22: Connection timed out" >&2; exit 255
+  fi
+fi
+while [ \$# -gt 0 ]; do case "\$1" in -i|-o) shift 2 ;; -*) shift ;; *) break ;; esac; done
+shift
+case "\$*" in
+  *" takeover "*)
+    if [ -f "$TL/race" ]; then
+      mode="\$(cat "$TL/race")"; rm -f "$TL/race"
+      case "\$mode" in
+        owner) printf 'run=r-new\nhost=elsewhere\npid=1\npidns=x\nmachine=y\nmode=bench\nstarted=2026-12-01T00:00:00Z\n' > "$TL_LK/owner" ;;
+        touch) touch "$TL_LK/owner" ;;
+      esac
+    fi ;;
+esac
+cd "$TL/home" && HOME="$TL/home" exec bash -c "\$*"
+EOF
+# ...a stat that, with $TL/stat-none, answers neither BSD nor GNU syntax...
+cat > "$TL/bin/stat" <<EOF
+#!/bin/bash
+if [ -f "$TL/stat-none" ]; then echo "stat: illegal option" >&2; exit 1; fi
+exec "$TL_REAL_STAT" "\$@"
+EOF
+# ...and an mv that, with $TL/mv-race, plays a second taker who broke the
+# stale takeover mutex and made its own fresh one between this taker's look
+# at the stale one and its rename of it.
+cat > "$TL/bin/mv" <<EOF
+#!/bin/bash
+if [ -f "$TL/mv-race" ] && [ "\$1" = "$TL_LK.takeover" ]; then
+  case "\$2" in
+    "$TL_LK.takeover.dead."*)
+      rm -f "$TL/mv-race"
+      rm -r "\$1" && mkdir "\$1" && echo other-taker.1 > "\$1/nonce" ;;
+  esac
+fi
+exec "$TL_REAL_MV" "\$@"
+EOF
+chmod +x "$TL/bin/ssh" "$TL/bin/stat" "$TL/bin/mv"
+cat > "$TL/drive.sh" <<EOF
+#!/bin/bash
+set -euo pipefail
+REMOTE_DIR=oam-build RUNID=20261201-000000 MODE=release
+MAC_USER=u MAC_HOST=mac
+SSH_OPTS=(-i "$TL/key" -o BatchMode=yes)
+STAGE_DIR="$TL/stage"
+warn(){ echo "[warn] \$*" >&2; }
+ok(){ echo "[ok] \$*" >&2; }
+. "$REPO_DIR/scripts/lib/host-helpers.sh"
+. "$TL/section.sh"
+. "$TL/dispatch.sh"
+eval "\$1"
+EOF
+# tl_drive <snippet>  -- the snippet after the section; sets TL_OUT and TL_ERR
+# (each snippet echoes the status it asserts on).
+tl_drive(){
+  TL_OUT="$(PATH="$TL/bin:$PATH" bash "$TL/drive.sh" "$1" 2>"$TL/err" </dev/null)"
+  TL_ERR="$(cat "$TL/err")"
+}
+TL_ACQ='rc=0; mac_tree_acquire u@mac || rc=$?; echo "rc=$rc"; echo "run=$MAC_LOCK_RUN"; echo "msg=$MAC_LOCK_MSG"'
+tl_reset(){
+  rm -rf "${TL:?}/home" "$TL/ssh-fail" "$TL/race" "$TL/mv-race" "$TL/stat-none" "$TL/ssh-log" "$TL/stage/logs"
+  mkdir -p "$TL/home" "$TL/stage/logs"
+}
+# tl_plant <run> <host> <pid> <pidns> <machine>  -- a lock another run holds.
+tl_plant(){
+  mkdir -p "$TL_LK"
+  printf 'run=%s\nhost=%s\npid=%s\npidns=%s\nmachine=%s\nmode=release\nstarted=2026-12-01T18:20:13Z\n' "$1" "$2" "$3" "$4" "$5" > "$TL_LK/owner"
+}
+# tl_age <path> <seconds>  -- backdate an mtime (the lk_age recipe).
+tl_age(){
+  local t=$(( $(date +%s) - $2 )) stamp
+  stamp="$(date -d "@$t" +%Y%m%d%H%M.%S 2>/dev/null || date -r "$t" +%Y%m%d%H%M.%S)"
+  touch -t "$stamp" "$1"
+}
+tl_mtime_age(){ echo $(( $(date +%s) - $("$TL_REAL_STAT" -c %Y "$1" 2>/dev/null || "$TL_REAL_STAT" -f %m "$1") )); }
+tl_kv(){ sed -n "s/^$1=//p" <<<"$TL_OUT" | head -n 1; }
+tl_owner_run(){ sed -n 's/^run=//p' "$TL_LK/owner" 2>/dev/null; }
+# tl_gone <pid>  -- the pid does not exist here right now (ESRCH), as the
+# script itself judges it.
+tl_gone(){ local e; e="$(LC_ALL=C kill -0 "$1" 2>&1)" && return 1; case "$e" in *"No such process"*) return 0 ;; esac; return 1; }
+# A pid that is certainly gone (far above any pid_max a host hands out, and
+# checked), and one that is certainly alive.
+TL_DEAD=2147480000
+tl_gone "$TL_DEAD" || TL_DEAD=""
+TL_LIVE=$$
+tl_reset
+tl_drive 'echo "host=$MAC_LOCK_HOST"; echo "pidns=$MAC_LOCK_PIDNS"; echo "machine=$MAC_LOCK_MACHINE"'
+TL_HOST="$(tl_kv host)"; TL_NS="$(tl_kv pidns)"; TL_MID="$(tl_kv machine)"
+
+it "this host's lock identity reads (host, pidns, machine id) at startup under set -e and pipefail"
+if [ -n "$TL_HOST" ] && [ "$TL_HOST" != unknown ] && [ -n "$TL_NS" ] && [ "$TL_NS" != unknown ] && [ -n "$TL_MID" ]; then pass
+else fail "host='$TL_HOST' pidns='$TL_NS' machine='$TL_MID' err: $TL_ERR"; fi
+
+tl_reset
+tl_drive "$TL_ACQ"
+TL_KEYS="$(cut -d= -f1 "$TL_LK/owner" 2>/dev/null | tr '\n' ' ')"
+it "a free lock is taken: the owner carries run, host, pid, pidns, machine, mode, started (no temp file left)"
+if [ "$(tl_kv rc)" = 0 ] && [ "$TL_KEYS" = "run host pid pidns machine mode started " ] \
+   && [ "$(tl_owner_run)" = "$(tl_kv run)" ] && grep -qxF "host=$TL_HOST" "$TL_LK/owner" \
+   && grep -qE '^pid=[0-9]+$' "$TL_LK/owner" && [ "$(ls "$TL_LK")" = owner ]; then pass
+else fail "out: $TL_OUT keys: $TL_KEYS err: $TL_ERR"; fi
+
+it "lock-protocol ssh calls give up a dead connection in ~30 s (their own keepalive, ahead of SSH_OPTS)"
+if [ -s "$TL/ssh-log" ] && ! grep -v '^-o ServerAliveInterval=10 -o ServerAliveCountMax=2 -i ' "$TL/ssh-log" | grep -q .; then pass
+else fail "ssh calls: $(cat "$TL/ssh-log" 2>/dev/null)"; fi
+
+# Rule (a): the incident's own retry. Same host, pid table and machine, pid
+# gone, heartbeat fresh -- taken over at once.
+if [ -z "$TL_DEAD" ] || [ "$TL_MID" = unknown ]; then
+  it "rule (a) cases"; skip "no pid this host answers 'No such process' for, or no machine id here (machine=$TL_MID)"
+else
+tl_reset; tl_plant r-dead "$TL_HOST" "$TL_DEAD" "$TL_NS" "$TL_MID"
+tl_drive "$TL_ACQ"
+it "rule (a): a lock whose owner ran here and whose pid no longer exists is taken over at once, heartbeat fresh"
+if [ "$(tl_kv rc)" = 0 ] && [ "$(tl_owner_run)" = "$(tl_kv run)" ] && grep -qF 'STALE' <<<"$TL_ERR" \
+   && grep -qF 'rule (a)' <<<"$TL_ERR" && grep -qF 'run=r-dead' <<<"$TL_ERR" && [ ! -e "$TL_LK.takeover" ]; then pass
+else fail "out: $TL_OUT err: $TL_ERR"; fi
+
+# kill -0 fails with EPERM for a live process of another account (WSL: kill
+# -0 1 as uid 1000). Only ESRCH means gone.
+tl_reset; tl_plant r-other-uid "$TL_HOST" "$TL_DEAD" "$TL_NS" "$TL_MID"
+tl_drive 'kill(){ if [ "$1" = -0 ]; then echo "bash: kill: ($2) - Operation not permitted" >&2; return 1; fi; builtin kill "$@"; }; '"$TL_ACQ"
+it "rule (a) needs ESRCH: a pid kill -0 cannot signal (EPERM, another account's live process) is alive -- BUSY"
+if [ "$(tl_kv rc)" = 3 ] && [ "$(tl_owner_run)" = r-other-uid ] && grep -qF "is alive on this host" <<<"$TL_OUT"; then pass
+else fail "out: $TL_OUT err: $TL_ERR"; fi
+
+# The identity behind rule (a): a box with the same hostname, or another pid
+# table on this box (WSL, a second MSYS/Cygwin install), or any field that is
+# unknown, proves nothing about the pid -- only the heartbeat does.
+tl_reset; tl_plant r-wsl "$TL_HOST" "$TL_DEAD" "Linux--pid4026531836" "$TL_MID"
+tl_drive "$TL_ACQ"
+TL_ID_NS="$(tl_kv rc)|$(tl_owner_run)"
+tl_reset; tl_plant r-twin "$TL_HOST" "$TL_DEAD" "$TL_NS" "0123456789abcdef-another-box"
+tl_drive "$TL_ACQ"
+TL_ID_MID="$(tl_kv rc)|$(tl_owner_run)"
+tl_reset; tl_plant r-unk unknown "$TL_DEAD" "$TL_NS" "$TL_MID"
+tl_drive 'MAC_LOCK_HOST=unknown; '"$TL_ACQ"
+TL_ID_HOST="$(tl_kv rc)|$(tl_owner_run)"
+tl_reset; tl_plant r-nomid "$TL_HOST" "$TL_DEAD" "$TL_NS" unknown
+tl_drive 'MAC_LOCK_MACHINE=unknown; '"$TL_ACQ"
+TL_ID_NOMID="$(tl_kv rc)|$(tl_owner_run)|$(grep -c 'heartbeat is' <<<"$TL_OUT")"
+it "rule (a) is skipped for another pid table or machine on the same host name, and whenever host or machine is unknown"
+if [ "$TL_ID_NS" = "3|r-wsl" ] && [ "$TL_ID_MID" = "3|r-twin" ] && [ "$TL_ID_HOST" = "3|r-unk" ] && [ "$TL_ID_NOMID" = "3|r-nomid|1" ]; then pass
+else fail "pidns: $TL_ID_NS machine: $TL_ID_MID host-unknown: $TL_ID_HOST machine-unknown: $TL_ID_NOMID"; fi
+fi
+
+tl_reset; tl_plant r-live "$TL_HOST" "$TL_LIVE" "$TL_NS" "$TL_MID"
+tl_drive "$TL_ACQ"
+it "a live pid on this host with a fresh heartbeat is BUSY, says why (pid alive), owner untouched"
+if [ "$(tl_kv rc)" = 3 ] && [ "$(tl_owner_run)" = r-live ] && grep -qF 'BUSY' <<<"$TL_OUT" \
+   && grep -qF "pid $TL_LIVE is alive on this host" <<<"$TL_OUT" && ! grep -qF 'rm -rf' <<<"$TL_OUT"; then pass
+else fail "out: $TL_OUT err: $TL_ERR"; fi
+
+tl_reset; tl_plant r-far other-box 4242 Darwin-- feedface0123
+tl_age "$TL_LK/owner" 840
+tl_drive "$TL_ACQ"
+it "a foreign host's lock with a heartbeat under 15 min is BUSY, naming the owner and the heartbeat's age"
+if [ "$(tl_kv rc)" = 3 ] && [ "$(tl_owner_run)" = r-far ] && grep -qF 'run=r-far host=other-box pid=4242' <<<"$TL_OUT" \
+   && grep -qE 'heartbeat is 8[0-9]{2}s old' <<<"$TL_OUT"; then pass
+else fail "out: $TL_OUT err: $TL_ERR"; fi
+
+tl_reset; tl_plant r-far other-box 4242 Darwin-- feedface0123
+tl_age "$TL_LK/owner" 1000
+tl_drive "$TL_ACQ"
+it "rule (b): a foreign host's lock whose heartbeat is over 15 min old is taken over"
+if [ "$(tl_kv rc)" = 0 ] && [ "$(tl_owner_run)" = "$(tl_kv run)" ] && grep -qF 'rule (b)' <<<"$TL_ERR"; then pass
+else fail "out: $TL_OUT err: $TL_ERR"; fi
+
+# The incident's lock as it sits on the Mac: the old owner format, no pid.
+tl_reset; mkdir -p "$TL_LK"
+printf 'run=20261201-102009-99997-8907\nhost=release-box\nmode=release\nstarted=2026-12-01T18:20:13Z\n' > "$TL_LK/owner"
+tl_age "$TL_LK/owner" 3600
+tl_drive "$TL_ACQ"
+it "an old-format owner (no pid -- the 2026-12-01 lock) is taken over once its mtime passes the window"
+if [ "$(tl_kv rc)" = 0 ] && [ "$(tl_owner_run)" = "$(tl_kv run)" ] && grep -qF 'run=20261201-102009-99997-8907' <<<"$TL_ERR"; then pass
+else fail "out: $TL_OUT err: $TL_ERR"; fi
+
+tl_reset; mkdir -p "$TL_LK"; tl_age "$TL_LK" 840
+tl_drive "$TL_ACQ"
+TL_YOUNG="$(tl_kv rc)|$(grep -c 'mid-acquire' <<<"$TL_OUT")|$([ -e "$TL_LK/owner" ] && echo owner)"
+tl_age "$TL_LK" 1000
+tl_drive "$TL_ACQ"
+TL_OLD="$(tl_kv rc)|$(grep -c 'rule (c)' <<<"$TL_ERR")|$([ "$(tl_owner_run)" = "$(tl_kv run)" ] && echo ours)"
+it "rule (c): an ownerless lock dir is BUSY under 15 min (mid-acquire), taken over past it"
+if [ "$TL_YOUNG" = "3|1|" ] && [ "$TL_OLD" = "0|1|ours" ]; then pass
+else fail "young: $TL_YOUNG old: $TL_OLD out: $TL_OUT err: $TL_ERR"; fi
+
+tl_reset; tl_plant r-dead "$TL_HOST" "${TL_DEAD:-2147480000}" "$TL_NS" "$TL_MID"; tl_age "$TL_LK/owner" 5000
+: > "$TL/stat-none"
+tl_drive "$TL_ACQ"
+TL_UNREAD_OWNED="$(tl_kv rc)|$(tl_owner_run)|$(grep -c 'could not be read' <<<"$TL_OUT")"
+rm -f "$TL_LK/owner"
+tl_drive "$TL_ACQ"
+TL_UNREAD_NONE="$(tl_kv rc)|$(grep -c 'could not be read' <<<"$TL_OUT")|$(grep -c "rm -rf ~/oam-build.lock" <<<"$TL_OUT")"
+it "an age that cannot be read is never stale -- BUSY even for a dead pid on this host, and for an ownerless dir"
+if [ "$TL_UNREAD_OWNED" = "3|r-dead|1" ] && [ "$TL_UNREAD_NONE" = "3|1|1" ]; then pass
+else fail "owned: $TL_UNREAD_OWNED ownerless: $TL_UNREAD_NONE out: $TL_OUT"; fi
+
+tl_reset; mkdir -p "$TL_LK"; printf 'run=../x;rm\nhost=other\n' > "$TL_LK/owner"; tl_age "$TL_LK/owner" 5000
+tl_drive "$TL_ACQ"
+it "an owner whose run= is not one plain word is never judged stale (it would reach the takeover's command line)"
+if [ "$(tl_kv rc)" = 3 ] && grep -qF 'no usable run=' <<<"$TL_OUT" && ! grep -q 'takeover' "$TL/ssh-log"; then pass
+else fail "out: $TL_OUT log: $(cat "$TL/ssh-log" 2>/dev/null)"; fi
+
+# The takeover re-checks inside its mutex: a lock that changed hands, or
+# whose heartbeat was renewed, between the judgement and the takeover, stays.
+tl_reset; tl_plant r-far other-box 4242 Darwin-- feedface0123; tl_age "$TL_LK/owner" 1000
+echo owner > "$TL/race"
+tl_drive "$TL_ACQ"
+TL_RACE_OWNER="$(tl_kv rc)|$(tl_owner_run)|$(grep -c 'changed hands' <<<"$TL_OUT")|$(ls -d "$TL_LK".takeover* 2>/dev/null | wc -l | tr -d ' ')"
+tl_reset; tl_plant r-far other-box 4242 Darwin-- feedface0123; tl_age "$TL_LK/owner" 1000
+echo touch > "$TL/race"
+tl_drive "$TL_ACQ"
+TL_RACE_TOUCH="$(tl_kv rc)|$(tl_owner_run)|$(grep -c 'refreshed meanwhile' <<<"$TL_OUT")"
+it "takeover re-check: a lock that changed hands, or got a fresh heartbeat, after it was judged stale is BUSY, left alone"
+if [ "$TL_RACE_OWNER" = "3|r-new|1|0" ] && [ "$TL_RACE_TOUCH" = "3|r-far|1" ]; then pass
+else fail "owner: $TL_RACE_OWNER touch: $TL_RACE_TOUCH out: $TL_OUT"; fi
+
+tl_reset; tl_plant r-far other-box 4242 Darwin-- feedface0123; tl_age "$TL_LK/owner" 1000
+mkdir -p "$TL_LK.takeover"; echo live-taker.7 > "$TL_LK.takeover/nonce"
+tl_drive "$TL_ACQ"
+TL_MUTEX_FRESH="$(tl_kv rc)|$(tl_owner_run)|$(grep -c 'holding the takeover mutex' <<<"$TL_OUT")|$(cat "$TL_LK.takeover/nonce" 2>/dev/null)"
+echo dead-taker.9 > "$TL_LK.takeover/nonce"; tl_age "$TL_LK.takeover" 120
+tl_drive "$TL_ACQ"
+TL_MUTEX_OLD="$(tl_kv rc)|$([ "$(tl_owner_run)" = "$(tl_kv run)" ] && echo ours)|$(grep -c 'removed a takeover mutex' <<<"$TL_ERR")|$(ls -d "$TL_LK".takeover* 2>/dev/null | wc -l | tr -d ' ')"
+it "a takeover mutex under 60 s is a live taker's (waited on, then BUSY); an older one is a dead taker's, removed, and the takeover goes on"
+if [ "$TL_MUTEX_FRESH" = "3|r-far|1|live-taker.7" ] && [ "$TL_MUTEX_OLD" = "0|ours|1|0" ]; then pass
+else fail "fresh: $TL_MUTEX_FRESH old: $TL_MUTEX_OLD out: $TL_OUT err: $TL_ERR"; fi
+
+# Breaking a stale mutex must not break a FRESH one that replaced it: taker
+# A breaks the stale mutex and makes its own between taker B's look and B's
+# rename. B renames A's fresh mutex aside, sees a nonce it did not judge,
+# puts it back, and stops -- A keeps the only mutex.
+tl_reset; tl_plant r-far other-box 4242 Darwin-- feedface0123; tl_age "$TL_LK/owner" 1000
+mkdir -p "$TL_LK.takeover"; echo dead-taker.9 > "$TL_LK.takeover/nonce"; tl_age "$TL_LK.takeover" 120
+: > "$TL/mv-race"
+tl_drive "$TL_ACQ"
+it "a stale takeover mutex replaced by another taker's fresh one before the break is put back, not removed -- BUSY"
+if [ "$(tl_kv rc)" = 3 ] && [ "$(tl_owner_run)" = r-far ] && [ "$(cat "$TL_LK.takeover/nonce" 2>/dev/null)" = other-taker.1 ] \
+   && grep -qF 'put back' <<<"$TL_OUT" && [ "$(ls -d "$TL_LK".takeover* | wc -l | tr -d ' ')" = 1 ]; then pass
+else fail "out: $TL_OUT err: $TL_ERR mutex: $(ls -d "$TL_LK".takeover* 2>/dev/null)"; fi
+
+# Two takers at once against one stale lock and one stale mutex: exactly one
+# takes the lock, the other is BUSY, and nothing is left behind.
+tl_reset; tl_plant r-far other-box 4242 Darwin-- feedface0123; tl_age "$TL_LK/owner" 1000
+mkdir -p "$TL_LK.takeover"; echo dead-taker.9 > "$TL_LK.takeover/nonce"; tl_age "$TL_LK.takeover" 120
+PATH="$TL/bin:$PATH" bash "$TL/drive.sh" "$TL_ACQ" > "$TL/t1.out" 2>"$TL/t1.err" </dev/null &
+TL_P1=$!
+PATH="$TL/bin:$PATH" bash "$TL/drive.sh" "$TL_ACQ" > "$TL/t2.out" 2>"$TL/t2.err" </dev/null &
+TL_P2=$!
+wait "$TL_P1" "$TL_P2"
+TL_R1="$(sed -n 's/^rc=//p' "$TL/t1.out")"; TL_R2="$(sed -n 's/^rc=//p' "$TL/t2.out")"
+TL_W="$(if [ "$TL_R1" = 0 ]; then sed -n 's/^run=//p' "$TL/t1.out"; else sed -n 's/^run=//p' "$TL/t2.out"; fi)"
+it "two concurrent takers of one stale lock: exactly one wins and owns it, the other is BUSY, no mutex left"
+if { [ "$TL_R1|$TL_R2" = "0|3" ] || [ "$TL_R1|$TL_R2" = "3|0" ]; } && [ "$(tl_owner_run)" = "$TL_W" ] \
+   && [ "$(ls -d "$TL_LK".takeover* 2>/dev/null | wc -l | tr -d ' ')" = 0 ]; then pass
+else fail "rc $TL_R1/$TL_R2 owner $(tl_owner_run) winner $TL_W; $(cat "$TL/t1.out" "$TL/t2.out" | tr '\n' ' ')"; fi
+
+tl_reset; echo 1 > "$TL/ssh-fail"
+tl_drive "$TL_ACQ"
+it "an ssh failure while taking the lock is an error, not BUSY and not a takeover"
+if [ "$(tl_kv rc)" = 255 ] && grep -qF 'Connection timed out' <<<"$TL_OUT" && [ ! -d "$TL_LK" ]; then pass
+else fail "out: $TL_OUT"; fi
+
+it "remote stderr reaches fail()'s echo -e without control bytes, backslashes doubled"
+printf 'run=a\033[2Jb\\c\r\nx\001y\n' > "$TL/stage/ctl.err"
+tl_drive 'echo "e=$(mac_tree_err "'"$TL"'/stage/ctl.err")"'
+TL_E="$(tl_kv e)"
+if [ "$TL_E" = 'run=a[2Jb\\c  xy' ]; then pass
+else fail "got: $(printf '%q' "$TL_E")"; fi
+
+# The release: the incident's unlock died on one ssh. It now retries, and
+# when every attempt fails the lock heals itself: the next run from this host
+# finds the dead pid (rule a) -- what release-local.sh's leg retry does.
+tl_reset
+tl_drive "$TL_ACQ"' && MAC_LOCK_TAKEN=1 && echo 2 > "'"$TL"'/ssh-fail" && MAC_TREE_UNLOCK_DELAYS="0 1 1" && mac_tree_release'
+it "release: the unlock is retried with backoff (each retry announced) and succeeds on a later attempt"
+if [ ! -d "$TL_LK" ] && grep -qF 'attempt 2/3 in 1s' <<<"$TL_ERR" && grep -qF 'attempt 3/3 in 1s' <<<"$TL_ERR" \
+   && grep -qF 'released the mac build-tree lock on attempt 3/3' <<<"$TL_ERR"; then pass
+else fail "err: $TL_ERR"; fi
+
+# A hangup can take stderr with it; under the script's set -e the first warn
+# then failed and ended the trap before any retry.
+tl_reset
+tl_drive "$TL_ACQ"' && MAC_LOCK_TAKEN=1 && echo 1 > "'"$TL"'/ssh-fail" && MAC_TREE_UNLOCK_DELAYS="0 1" && exec 2>&- && mac_tree_release; echo "after=$?"'
+TL_REL_CLOSED="$([ -d "$TL_LK" ] && echo held)|$(tl_kv after)"
+tl_reset
+tl_drive "$TL_ACQ"' && MAC_LOCK_TAKEN=1 && echo 1 > "'"$TL"'/ssh-fail" && MAC_TREE_UNLOCK_DELAYS="0 1" && exec 2> >(exit 0) && sleep 1 && mac_tree_release; echo "after=$?"'
+TL_REL_EPIPE="$([ -d "$TL_LK" ] && echo held)|$(tl_kv after)"
+it "release with stderr gone (closed, or a pipe whose reader died): unwritable warnings stop neither the retries nor the shell -- the lock is released"
+if [ "$TL_REL_CLOSED" = "|0" ] && [ "$TL_REL_EPIPE" = "|0" ]; then pass
+else fail "closed: $TL_REL_CLOSED broken pipe: $TL_REL_EPIPE out: $TL_OUT"; fi
+
+tl_reset
+tl_drive "$TL_ACQ"' && MAC_LOCK_TAKEN=1 && echo 9 > "'"$TL"'/ssh-fail" && MAC_TREE_UNLOCK_DELAYS="0 0" && mac_tree_release'
+TL_GIVEUP_ERR="$TL_ERR"; TL_GIVEUP_RUN="$(tl_kv run)"; TL_GIVEUP_PID="$(sed -n 's/^pid=//p' "$TL_LK/owner" 2>/dev/null)"
+rm -f "$TL/ssh-fail"
+tl_drive "$TL_ACQ"
+it "release: when every attempt fails it says the lock heals itself (no BUSY-until-cleared), and the next run from this host takes it over"
+if ! tl_gone "$TL_GIVEUP_PID"; then skip "the dead run's pid $TL_GIVEUP_PID was already reused on this host"
+elif [ "$(tl_owner_run)" = "$(tl_kv run)" ] && [ "$(tl_kv rc)" = 0 ] && grep -qF 'heals itself' <<<"$TL_GIVEUP_ERR" \
+   && ! grep -qF 'until it is cleared' <<<"$TL_GIVEUP_ERR" && grep -qF "run=$TL_GIVEUP_RUN" <<<"$TL_ERR" \
+   && grep -qF 'rule (a)' <<<"$TL_ERR"; then pass
+else fail "give-up: $TL_GIVEUP_ERR / next: $TL_OUT $TL_ERR"; fi
+
+# The unlock runs under the takeover mutex: while another run's takeover
+# holds it, the unlock does not remove the lock under that takeover's
+# re-check -- it gives up (to retry, or to heal) instead.
+tl_reset
+tl_drive "$TL_ACQ"' >/dev/null && mkdir "'"$TL_LK"'.takeover" && echo live-taker.7 > "'"$TL_LK"'.takeover/nonce" && MAC_LOCK_TAKEN=1 && MAC_TREE_UNLOCK_DELAYS=0 && mac_tree_release && echo "run=$MAC_LOCK_RUN"'
+it "unlock takes the takeover mutex: while a live taker holds it, the lock is left (and heals) rather than removed under it"
+if [ "$(tl_owner_run)" = "$(tl_kv run)" ] && grep -qF 'heals itself' <<<"$TL_ERR" && grep -qF 'holding the takeover mutex' <<<"$TL_ERR"; then pass
+else fail "owner: $(tl_owner_run) out: $TL_OUT err: $TL_ERR"; fi
+
+# The heartbeat: one tick renews this run's owner and nothing else, and logs
+# what it could not do.
+tl_reset
+tl_drive "$TL_ACQ"' && touch -t 202001010000 "'"$TL_LK"'/owner" && mac_tree_heartbeat_tick u@mac'
+TL_HB_OURS="$(tl_mtime_age "$TL_LK/owner")"
+tl_reset; tl_plant r-far other-box 4242 Darwin-- feedface0123; tl_age "$TL_LK/owner" 1000
+tl_drive 'mac_tree_heartbeat_tick u@mac; echo 1 > "'"$TL"'/ssh-fail"; mac_tree_heartbeat_tick u@mac'
+TL_HB_OTHER="$(tl_mtime_age "$TL_LK/owner")"
+TL_HB_LOG="$(cat "$TL/stage/logs/mac-heartbeat.log" 2>/dev/null)"
+tl_reset; mkdir -p "$TL_LK"
+tl_drive 'mac_tree_heartbeat_tick u@mac'
+it "heartbeat: a tick renews this run's owner, never another run's, never creates an owner file, and logs each failure"
+if [ "$TL_HB_OURS" -lt 60 ] && [ "$TL_HB_OTHER" -ge 1000 ] && [ ! -e "$TL_LK/owner" ] && [ -z "$TL_OUT" ] \
+   && grep -qE '^[0-9TZ:-]+ the lock is another run.s now' <<<"$TL_HB_LOG" && grep -qF 'renewal failed (exit 255)' <<<"$TL_HB_LOG"; then pass
+else fail "ours age ${TL_HB_OURS}s, other's ${TL_HB_OTHER}s, owner created: $([ -e "$TL_LK/owner" ] && echo yes), log: $TL_HB_LOG"; fi
+
+# The background job: started after the lock, ticking, stopped by the EXIT
+# trap's body before the unlock; and it never holds the script's stdout
+# open, so ART=$(...) returns when the script does.
+tl_reset
+tl_drive "$TL_ACQ"' && MAC_LOCK_TAKEN=1 && MAC_TREE_LOCK_HEARTBEAT=1 && touch -t 202001010000 "'"$TL_LK"'/owner" && mac_tree_heartbeat_start u@mac && sleep 3 && echo "hbage=$(( $(date +%s) - $(stat -c %Y '"$TL_LK"'/owner 2>/dev/null || stat -f %m '"$TL_LK"'/owner) ))" && hb=$MAC_HEARTBEAT_PID && mac_tree_release && sleep 1 && if kill -0 "$hb" 2>/dev/null; then echo hb=alive; else echo hb=gone; fi'
+it "heartbeat job: renews the owner while held; mac_tree_release stops it and then unlocks"
+if [ "$(tl_kv hbage)" -lt 5 ] 2>/dev/null && [ "$(tl_kv hb)" = gone ] && [ ! -d "$TL_LK" ]; then pass
+else fail "out: $TL_OUT err: $TL_ERR"; fi
+
+tl_reset
+TL_T0="$(date +%s)"
+TL_CAP="$(PATH="$TL/bin:$PATH" bash "$TL/drive.sh" '{ '"$TL_ACQ"'; } >/dev/null && MAC_TREE_LOCK_HEARTBEAT=8 && mac_tree_heartbeat_start u@mac && echo last-line' 2>/dev/null </dev/null)"
+TL_T1="$(date +%s)"
+it "heartbeat job: never writes to, or holds open, the script's stdout (a capture ends with the script)"
+if [ "$TL_CAP" = last-line ] && [ $((TL_T1 - TL_T0)) -lt 7 ]; then pass
+else fail "captured '$TL_CAP' in $((TL_T1 - TL_T0))s"; fi
+
+# SIGKILL runs no trap; the job must still end (its pipe's write end dies
+# with the script), or a reused parent pid would keep a dead run's lock fresh.
+tl_reset
+tl_drive "$TL_ACQ"' >/dev/null && MAC_TREE_LOCK_HEARTBEAT=1 && mac_tree_heartbeat_start u@mac && echo "$MAC_HEARTBEAT_PID" > "'"$TL"'/hb.pid" && kill -KILL $$'
+sleep 3
+TL_HBPID="$(cat "$TL/hb.pid" 2>/dev/null)"
+it "heartbeat job: ends on its own when the script is SIGKILLed (no trap ran)"
+if [ -n "$TL_HBPID" ] && ! kill -0 "$TL_HBPID" 2>/dev/null; then pass
+else kill -KILL "$TL_HBPID" 2>/dev/null; fail "heartbeat pid '${TL_HBPID}' still alive 3 s after its script was killed"; fi
+
+# Ownership: before the sync, after every dispatch (every pull follows one)
+# and before the closing reclaim, the lock is re-checked under its mutex.
+tl_reset; mkdir -p "$TL/home/oam-build"
+tl_drive "$TL_ACQ"'; r=0; mac_dispatch u@mac "true" || r=$?; echo "kept=$r"; printf "run=r-new\n" > "'"$TL_LK"'/owner"; r=0; mac_dispatch u@mac "true" || r=$?; echo "lost=$r"; rm -f "'"$TL_LK"'/owner"; r=0; mac_tree_still_ours u@mac || r=$?; echo "gone=$r"; echo 2 > "'"$TL"'/ssh-fail"; r=0; mac_tree_still_ours u@mac || r=$?; echo "nossh=$r"'
+it "ownership: passes while the lock is this run's; fails, each with its own warning, once another run owns it, once the lock is gone, and when the Mac stays unreachable"
+if [ "$(tl_kv kept)" = 0 ] && [ "$(tl_kv lost)" = 1 ] && [ "$(tl_kv gone)" = 1 ] && [ "$(tl_kv nossh)" = 1 ] \
+   && grep -qF 'another run took it over' <<<"$TL_ERR" && grep -qF 'is gone from' <<<"$TL_ERR" \
+   && grep -qF 'retrying once' <<<"$TL_ERR" && grep -qF 'twice' <<<"$TL_ERR"; then pass
+else fail "out: $TL_OUT err: $TL_ERR"; fi
+
+tl_reset
+tl_drive "$TL_ACQ"'; echo 1 > "'"$TL"'/ssh-fail"; echo $(( $(date +%s) - 400 )) > "'"$TL"'/stage/logs/mac-heartbeat.ok"; r=0; mac_tree_still_ours u@mac || r=$?; echo "flap=$r"'
+it "ownership: one failed connection is retried (not a dead leg), and an overdue renewal is warned about"
+if [ "$(tl_kv flap)" = 0 ] && grep -qE 'last renewed 40[0-9]s ago' <<<"$TL_ERR"; then pass
+else fail "out: $TL_OUT err: $TL_ERR"; fi
+
+it "build_mac: re-checks ownership before the sync and before the closing reclaim; every pull follows a mac_dispatch (which re-checks)"
+TL_BM="$(sed -n '/^build_mac(){/,/^}/p' scripts/build-platforms-tailnet.sh | sed 's/#.*//')"
+TL_BAD="$(awk '/mac_dispatch "\$hp"/ { d = 1 } /^    [a-z-]+\)$/ { d = 0 } /(pull|pull_checked) "\$hp"/ && !d { print NR": "$0 }' <<<"$TL_BM")"
+TL_OWN1="$(grep -n 'mac_tree_still_ours "\$hp"' <<<"$TL_BM" | head -1 | cut -d: -f1)"
+TL_OWNL="$(grep -n 'mac_tree_still_ours "\$hp"' <<<"$TL_BM" | tail -1 | cut -d: -f1)"
+TL_SYNC="$(grep -n 'sync_src "\$hp"' <<<"$TL_BM" | cut -d: -f1)"
+TL_REC="$(grep -n 'mac_reclaim "\$hp"' <<<"$TL_BM" | tail -1 | cut -d: -f1)"
+if [ -z "$TL_BAD" ] && [ "$(grep -c 'mac_dispatch "\$hp"' <<<"$TL_BM")" = 4 ] \
+   && grep -qF 'mac_tree_still_ours "$1"' "$TL/dispatch.sh" \
+   && [ -n "$TL_OWN1" ] && [ -n "$TL_SYNC" ] && [ "$TL_OWN1" -lt "$TL_SYNC" ] \
+   && [ -n "$TL_REC" ] && [ "$TL_OWNL" -lt "$TL_REC" ] && [ "$TL_OWNL" -gt "$TL_SYNC" ]; then pass
+else fail "pulls before a dispatch: ${TL_BAD:-none}; own@$TL_OWN1/$TL_OWNL sync@$TL_SYNC reclaim@$TL_REC"; fi
+
+it "the EXIT trap is set before the lock is taken; the heartbeat starts after it; build_mac runs without the heartbeat's pipe"
+TL_MAIN="$(sed 's/#.*//' scripts/build-platforms-tailnet.sh)"
+TL_TRAP="$(grep -n '^trap mac_tree_release EXIT' <<<"$TL_MAIN" | cut -d: -f1)"
+TL_ACQL="$(grep -n '^mac_tree_acquire ' <<<"$TL_MAIN" | cut -d: -f1)"
+TL_HBL="$(grep -n '^mac_tree_heartbeat_start ' <<<"$TL_MAIN" | cut -d: -f1)"
+TL_BUILD="$(grep -n '^build_mac {MAC_HEARTBEAT_FD}>&- >' <<<"$TL_MAIN" | cut -d: -f1)"
+if [ -n "$TL_TRAP" ] && [ -n "$TL_ACQL" ] && [ -n "$TL_HBL" ] && [ -n "$TL_BUILD" ] \
+   && [ "$TL_TRAP" -lt "$TL_ACQL" ] && [ "$TL_ACQL" -lt "$TL_HBL" ] && [ "$TL_HBL" -lt "$TL_BUILD" ]; then pass
+else fail "trap@${TL_TRAP:-none} acquire@${TL_ACQL:-none} heartbeat@${TL_HBL:-none} build@${TL_BUILD:-none}"; fi
+
+# =============================================================================
 group "src-sync.sh -- source tarball ceiling"
 # =============================================================================
 # shellcheck source=lib/src-sync.sh
