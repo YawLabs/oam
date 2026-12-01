@@ -525,6 +525,68 @@ url${T}crates/a/.cargo/config.toml:2${T}RUSTY_V8_MIRROR = \"https://github.com/d
 rc=1"
 
 # =============================================================================
+group "deno-free.sh -- build-time code beyond build scripts"
+# =============================================================================
+it "a build-dependency's library (a repo path crate), what IT depends on, and a proc-macro are scanned like build scripts; run-time and dev-only crates are not"
+BT="$SUITE_TMP/buildtime"
+ws "$BT" 'rt = "1"' 'pm = "1"'
+printf '\n[build-dependencies]\nhelper = { path = "../helper" }\n\n[dev-dependencies]\ntdev = "1"\n' >> "$BT/crates/a/Cargo.toml"
+printf 'fn main() { helper::run(); }\n' | mk "$BT/crates/a/build.rs"
+printf '[package]\nname = "helper"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\ninner = "1"\n' | mk "$BT/crates/helper/Cargo.toml"
+printf 'pub fn run() { std::process::Command::new("deno").arg("https://deno.land/x/gen.ts").status().unwrap(); }\n' | mk "$BT/crates/helper/src/lib.rs"
+vend "$BT" inner 1.0.0
+printf 'pub const U: &str = "https://deno.land/x/gen.ts";\n' > "$BT/vendor/inner/src/lib.rs"
+vend "$BT" pm 1.0.0 '[lib]' 'proc-macro = true'
+printf 'pub fn expand() { std::process::Command::new("deno").status().unwrap(); }\n' > "$BT/vendor/pm/src/lib.rs"
+vend "$BT" rt 1.0.0
+printf 'pub fn at_run_time() { std::process::Command::new("deno").status().unwrap(); }\n' > "$BT/vendor/rt/src/lib.rs"
+vend "$BT" tdev 1.0.0
+printf 'pub fn in_tests() { std::process::Command::new("deno").status().unwrap(); }\n' > "$BT/vendor/tdev/src/lib.rs"
+lock "$BT"
+BT_WANT="tool${T}crates/helper/src/lib.rs:1
+tool${T}registry:pm-1.0.0/src/lib.rs:1
+url${T}crates/helper/src/lib.rs:1
+url${T}registry:inner-1.0.0/src/lib.rs:1
+rc=1"
+eq "$(run "$BT" | cut -f1,2)" "$BT_WANT"
+it "... the same with the node reducer"
+if command -v node >/dev/null 2>&1; then eq "$(DF_JSON_TOOL=node run "$BT" | cut -f1,2)" "$BT_WANT"; else skip "no node"; fi
+it "... and with jq"
+if command -v jq >/dev/null 2>&1; then eq "$(DF_JSON_TOOL=jq run "$BT" | cut -f1,2)" "$BT_WANT"; else skip "no jq"; fi
+
+it ".rs: deno on a line inside a multi-line literal or after a \\ continuation runs deno, as does the program name in any case; help text, and code after a stray quote in a comment or a char literal, do not"
+ML="$SUITE_TMP/multiline"
+ws "$ML"
+mk "$ML/crates/a/build.rs" <<'EOF'
+use std::process::Command;
+fn main() {
+    Command::new("sh").arg("-c").arg("echo hi
+deno run x.ts").status().unwrap();
+    Command::new("sh").arg("-c").arg("echo hi; \
+        deno run y.ts").status().unwrap();
+    let r = r#"set -e
+cd x && deno task gen"#;
+    let help = "usage:
+after `run` (the `deno run --flag` shape)
+or (deno run) in prose";
+    let deno = 1;
+    // a stray " quote in a comment
+    let q = '"';
+    let y = 2 +
+        deno;
+    Command::new("Deno").status().unwrap();
+    Command::new("C:\\tools\\DENO.EXE").status().unwrap();
+    let e = "Deno serializer: not implemented";
+}
+EOF
+lock "$ML"
+ML_WANT="crates/a/build.rs:17 crates/a/build.rs:18 crates/a/build.rs:4 crates/a/build.rs:6 crates/a/build.rs:8 rc=1 "
+eq "$(run "$ML" | cut -f2 | tr '\n' ' ')" "$ML_WANT"
+it "... the same in a CRLF checkout"
+sed 's/$/\r/' "$ML/crates/a/build.rs" > "$ML/crates/a/build.rs.tmp" && mv "$ML/crates/a/build.rs.tmp" "$ML/crates/a/build.rs"
+eq "$(run "$ML" | cut -f2 | tr '\n' ' ')" "$ML_WANT"
+
+# =============================================================================
 group "deno-free.sh -- git config"
 # =============================================================================
 it "a git insteadOf that rewrites to denoland is a finding; a remote pointing at denoland is not"
