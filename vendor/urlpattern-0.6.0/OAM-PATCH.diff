@@ -1,0 +1,36 @@
+diff -ruN a/src/constructor_parser.rs b/src/constructor_parser.rs
+--- a/src/constructor_parser.rs
++++ b/src/constructor_parser.rs
+@@ -115,7 +115,7 @@
+   }
+ 
+   // Ref: https://wicg.github.io/urlpattern/#get-a-safe-token
+-  fn get_safe_token(&self, index: usize) -> &Token {
++  fn get_safe_token(&self, index: usize) -> &Token<'_> {
+     if index < self.token_list.len() {
+       &self.token_list[index]
+     } else {
+diff -ruN a/src/parser.rs b/src/parser.rs
+--- a/src/parser.rs
++++ b/src/parser.rs
+@@ -354,7 +354,7 @@
+   fn consume_required_token(
+     &mut self,
+     kind: TokenType,
+-  ) -> Result<Token, Error> {
++  ) -> Result<Token<'_>, Error> {
+     self.try_consume_token(kind.clone()).ok_or_else(|| {
+       Error::Parser(ParserError::ExpectedToken(
+         kind,
+diff -ruN a/src/tokenizer.rs b/src/tokenizer.rs
+--- a/src/tokenizer.rs
++++ b/src/tokenizer.rs
+@@ -126,7 +126,7 @@
+ pub fn tokenize(
+   input: &str,
+   policy: TokenizePolicy,
+-) -> Result<Vec<Token>, Error> {
++) -> Result<Vec<Token<'_>>, Error> {
+   let mut tokenizer = Tokenizer {
+     input,
+     policy,

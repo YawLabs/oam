@@ -379,9 +379,10 @@ hyper = { path = "vendor/hyper-1.10.1" }
 # changes are watched as libuv watches them. vendor/notify-8.2.0/OAM-PATCH.md
 # has the diff and when to drop it.
 notify = { path = "vendor/notify-8.2.0" }
-# urlpattern 0.6.0, UNMODIFIED: vendored so that no crate in oam's build graph
+# urlpattern 0.6.0, vendored so that no crate in oam's build graph
 # is fetched from a Deno-owned crates.io package (the deno-free gate,
 # scripts/lib/deno-free.sh). It is still the Deno authors' MIT code, and is
-# attributed as such. vendor/urlpattern-0.6.0/OAM-PATCH.md says how to update
-# it.
+# attributed as such. Its one patch is lint-only (three elided lifetimes
+# spelled `'_`); vendor/urlpattern-0.6.0/OAM-PATCH.md has it and says how to
+# update.
 urlpattern = { path = "vendor/urlpattern-0.6.0" }

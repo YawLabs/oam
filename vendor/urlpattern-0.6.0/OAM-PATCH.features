@@ -1,0 +1,5 @@
+# Feature sets scripts/check-vendor.sh --build compiles this crate with, one
+# per line, each warning-free. urlpattern has no features, so the one set is
+# `none`. Listed so a rustc that grows a new warn-by-default lint on this code
+# fails step 11 instead of printing warnings on every build.
+none

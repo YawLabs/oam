@@ -19,7 +19,8 @@
 #   2. it is unpacked, OAM-PATCH.diff is applied, and the result must equal
 #      the vendored directory byte for byte (the OAM-PATCH.* files aside);
 #   3. with --build, the vendored crate must also compile, warning-free, for
-#      each feature set listed in OAM-PATCH.features, one per line. That is
+#      each feature set listed in OAM-PATCH.features, one per line (`none`
+#      for a crate that has no features). That is
 #      where a patch that compiles only in oam's own feature set shows up
 #      (the hyper patch once broke client + http2 without http1).
 #
@@ -132,7 +133,8 @@ for dir in "${dirs[@]}"; do
   # paths against the enclosing work tree. core.autocrlf off: a global
   # autocrlf=true (the Git for Windows default) would write the patched
   # files with CRLF, and every one of them would then differ.
-  # An EMPTY diff is a crate vendored unmodified (vendor/urlpattern-0.6.0):
+  # An EMPTY diff is a crate vendored unmodified (none today; urlpattern was
+  # until its rustc-1.100 lint fixes):
   # nothing to apply -- git apply refuses an empty patch -- and the byte
   # comparison below is the whole check.
   patch_file="$PWD/$dir/OAM-PATCH.diff"
@@ -157,6 +159,10 @@ for dir in "${dirs[@]}"; do
     probe="$WORK/probe"
     while IFS= read -r features || [ -n "$features" ]; do
       case "$features" in ''|'#'*) continue ;; esac
+      # `none`: the crate's own default-less build, for a crate with no
+      # features at all (vendor/urlpattern-0.6.0) -- an empty line would read
+      # as a blank and be skipped, and `""` is a feature named "".
+      [ "$features" = none ] && features=""
       rm -rf "$probe"
       mkdir -p "$probe/src"
       # The re-export USES the dependency: an empty probe trips cargo 1.100's

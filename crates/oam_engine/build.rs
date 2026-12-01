@@ -787,5 +787,12 @@ fn main() {
     let out = std::path::PathBuf::from(std::env::var("OUT_DIR").expect("OUT_DIR"))
         .join("oam_snapshot.bin");
     std::fs::write(&out, &*blob).expect("snapshot written");
-    println!("cargo:warning=oam startup snapshot: {} bytes", blob.len());
+    // Not a `cargo:warning`: that printed "warning: oam_engine@<ver>: oam
+    // startup snapshot: N bytes" on every build that reran this script, which
+    // read as a defect in a clean build. The size is the size of
+    // $OUT_DIR/oam_snapshot.bin, and this line is in the build script's
+    // captured stdout (cargo 1.100: target/<profile>/build/oam_engine/<hash>/
+    // run/stdout; `-vv` shows it). It is not a staleness signal: the linked
+    // V8 changes it too.
+    println!("oam startup snapshot: {} bytes", blob.len());
 }

@@ -48,12 +48,14 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
   checkout holds paths longer than MAX_PATH, which cargo's libgit2 writes only with that setting.
   `scripts/ci-local.sh` and `scripts/release-local.sh` check it before their first cargo step and
   name the fix, instead of dying inside cargo's checkout.
-- **`urlpattern` 0.6.0 is vendored, unmodified** (`vendor/urlpattern-0.6.0`, wired in with
+- **`urlpattern` 0.6.0 is vendored** (`vendor/urlpattern-0.6.0`, wired in with
   `[patch.crates-io]` like the hyper and notify copies). It was the last crate oam fetched from
-  a Deno-owned crates.io package; the code is byte for byte the published crate, still MIT,
-  the Deno authors, and still listed in `THIRD_PARTY_LICENSES.md`. `scripts/check-vendor.sh`
-  checks it against the published crate, and now accepts an empty `OAM-PATCH.diff` (a crate
-  vendored without changes).
+  a Deno-owned crates.io package; still MIT, the Deno authors, and still listed in
+  `THIRD_PARTY_LICENSES.md`. Its one patch is lint-only: three return types spell their elided
+  lifetime as `'_`, which silences the three `mismatched_lifetime_syntaxes` warnings rustc 1.100
+  printed on every build. `scripts/check-vendor.sh` checks it against the published crate plus
+  that patch, and builds it warning-free (`none` in `OAM-PATCH.features` names a crate with no
+  features).
 - **`scripts/ci-local.sh` enforces a deno-free build graph** (step 11, `scripts/lib/deno-free.sh`).
   It reads the locked graph from `cargo metadata` for every target and fails on a Deno-owned
   crate (by name, or by a manifest that names denoland or the Deno authors), a denoland or
