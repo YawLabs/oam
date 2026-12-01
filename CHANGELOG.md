@@ -56,8 +56,9 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
   It reads the locked graph from `cargo metadata` for every target and fails on a Deno-owned
   crate (by name, or by a manifest that names denoland or the Deno authors), a denoland or
   deno.land URL that a build script, a script under `scripts/`, a `.cargo/config`, a
-  `.gitmodules` or the git config can fetch, or a build script that runs `deno`; a crate it
-  cannot read fails it too. The mode is the committed `deno-free.mode` (`enforce`), never an
+  `.gitmodules` or the git config can fetch, or build-time code that runs `deno` (a build
+  script, a build-dependency's or proc-macro's library, or anything those depend on, read with
+  multi-line Rust string literals followed); a crate it cannot read fails it too. The mode is the committed `deno-free.mode` (`enforce`), never an
   environment variable. Its fixtures run in step 13 (`scripts/test-deno-free.sh`).
 
 ### Fixed

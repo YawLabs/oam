@@ -34,6 +34,8 @@
 #   * which crates are in the graph and where each one came from;
 #   * where each crate's build script is (the `custom-build` target's
 #     src_path -- `build = "..."`, the default build.rs, a build/main.rs);
+#   * what else runs at build time: the resolve graph's `build` edges and
+#     every `proc-macro` target, plus everything those depend on;
 #   * where the registry copy / git checkout / path package lives.
 # It also fails closed for free: a locked crate cargo cannot read (no
 # registry copy offline, no git checkout, a stale lock under --locked) makes
@@ -60,9 +62,15 @@
 #          For the oam_v8-checkout argument (read with --no-deps: it is not
 #          in oam's graph yet) a DECLARED git dependency under denoland is a
 #          crate finding at its manifest.
-#   tool   A build script that runs a Deno binary. Scanned: the WHOLE
+#   tool   Build-time code that runs a Deno binary. Scanned: the WHOLE
 #          directory tree that holds each build script (from metadata; for
 #          the usual root build.rs that is the crate's whole package dir),
+#          and the library source dir (src/ for the usual src/lib.rs) of
+#          every build-time package: a build-dependency, a proc-macro, and
+#          whatever those depend on through normal and build edges (a dev
+#          edge is not compiled for them) -- a downloader moved into a
+#          helper crate or a macro is still build-time code. A run-time-only
+#          library is not scanned: its code runs in oam, not in the build.
 #          *.rs plus the scripts a build script can hand off to (*.sh *.bash
 #          *.py *.ps1 *.psm1 *.bat *.cmd), target/ .git/ node_modules/
 #          pruned -- for every package of the graph (repo, registry copy,
@@ -71,7 +79,10 @@
 #          The rule is deliberately simple and conservative, COMMENTS
 #          INCLUDED, case-sensitive (a program is `deno`; "Deno serializer:"
 #          in an error message is prose; `deno` here also means a Windows
-#          shim, deno.exe / .cmd / .bat / .ps1, any case of the extension): a
+#          shim, deno.exe / .cmd / .bat / .ps1, any case of the extension;
+#          a .rs literal that is exactly the name, or a path ending in it,
+#          counts in ANY case -- "Deno", "C:\tools\DENO.EXE": PATH search on
+#          Windows and default APFS is case-insensitive): a
 #          string literal that is `deno` / a path ending in /deno or \deno,
 #          or starts with `deno ` (an argv string like "deno run x.ts") -- in
 #          .rs only "..." delimits a string; in the other files ' " and ` do
@@ -82,7 +93,13 @@
 #          C:\Windows\System32\cmd.exe /c or /usr/bin/env, counts too): in a
 #          non-.rs file on the line, in a .rs file inside each string literal
 #          ("..." with its escapes undone, r#"..."# as written: the string a
-#          build script hands to sh -c / cmd /c). v8 150's
+#          build script hands to sh -c / cmd /c). A .rs line that starts
+#          INSIDE a literal (a multi-line string, or a \ continuation) is
+#          read from that literal: the file is lexed for it (comments, char
+#          literals, raw strings, nested /* */) when the line would read
+#          differently there; in that first literal deno counts at its start
+#          or after ; | & or a keyword, but not after a backtick or a
+#          parenthesis (help text: "the `deno run` shape"). v8 150's
 #          downloader tries `which("deno")` before python and curl -- the
 #          case this kind exists for. A false positive (a data list ["node", "deno"], a
 #          quoted "deno" in a comment) is accepted: mark the line.
@@ -119,7 +136,9 @@
 # Known limits (a text scan over a resolved graph, not a build trace): a URL
 # or command BUILT at run time (ORG="deno"; ORG="${ORG}land") is not seen; a
 # reference split by a line continuation, or a code span wrapped over two
-# comment lines, is not joined; a '#' line inside a multi-line shell string
+# comment lines, is not joined (a .rs command word that starts a continued
+# line IS seen, above); a name spelled with escapes ("de\x6eo") is not
+# seen -- the scan keys on the letters; a '#' line inside a multi-line shell string
 # reads as a comment; a script without one of the extensions above that a
 # build script runs is not read; git config outside the scanned trees
 # (~/.gitconfig, include files) and cargo config outside the repo
@@ -143,6 +162,11 @@ DF_DENO_CRATES="v8 urlpattern serde_v8 deno_* fastwebsockets import_map eszip"
 #     (authors joined by \037: only the ones naming Deno are reported)
 #   B name ver source manifest build-script
 #   D name ver dep-name dep-source manifest     (declared git dependencies)
+#   L id name ver source manifest lib-src-path proc-macro(0|1)
+#                                               (library targets)
+#   E from-id to-id kinds                       (resolve edges: dep_kinds as
+#     normal/build/dev, comma-joined; "?" when cargo gave none = rc 2; none
+#     at all under --no-deps, where only proc-macros are build-time)
 # Paths with forward slashes; tabs and newlines in values become spaces.
 DF_JQ='def s: tostring | gsub("[\t\r\n]"; " ");
 def p: s | gsub("\\\\"; "/");
@@ -150,7 +174,9 @@ def p: s | gsub("\\\\"; "/");
 (.packages[] | . as $k | ($k.source // "" | s) as $src | ($k.manifest_path | p) as $m
  | "P\t\($k.name)\t\($k.version)\t\($src)\t\($m)\t\($k.repository // "" | s)\t\($k.homepage // "" | s)\t\($k.documentation // "" | s)\t\(($k.authors // []) | map(s) | join("\u001f"))",
    ($k.targets[] | select(.kind | index("custom-build")) | "B\t\($k.name)\t\($k.version)\t\($src)\t\($m)\t\(.src_path | p)"),
-   ($k.dependencies[]? | select((.source // "") | startswith("git+")) | "D\t\($k.name)\t\($k.version)\t\(.name)\t\(.source | s)\t\($m)"))'
+   ($k.targets[] | select(.kind | map(. == "lib" or . == "rlib" or . == "dylib" or . == "proc-macro") | any) | "L\t\($k.id | s)\t\($k.name)\t\($k.version)\t\($src)\t\($m)\t\(.src_path | p)\t\(if (.kind | index("proc-macro")) then 1 else 0 end)"),
+   ($k.dependencies[]? | select((.source // "") | startswith("git+")) | "D\t\($k.name)\t\($k.version)\t\(.name)\t\(.source | s)\t\($m)")),
+((.resolve // {nodes: []}).nodes[] | (.id | s) as $f | .deps[] | "E\t\($f)\t\(.pkg | s)\t\(if .dep_kinds == null then "?" else (.dep_kinds | map(.kind // "normal") | join(",")) end)")'
 DF_NODE='const m = JSON.parse(require("fs").readFileSync(0, "utf8"));
 const s = (v) => (v == null ? "" : String(v)).replace(/[\t\r\n]/g, " "), p = (v) => s(v).replace(/\\/g, "/");
 const o = ["W\t" + p(m.workspace_root)];
@@ -158,8 +184,11 @@ for (const k of m.packages) {
   const src = s(k.source), mp = p(k.manifest_path);
   o.push(["P", k.name, k.version, src, mp, s(k.repository), s(k.homepage), s(k.documentation), (k.authors || []).map(s).join("\x1f")].join("\t"));
   for (const t of k.targets) if (t.kind.includes("custom-build")) o.push(["B", k.name, k.version, src, mp, p(t.src_path)].join("\t"));
+  for (const t of k.targets) if (t.kind.some((x) => ["lib", "rlib", "dylib", "proc-macro"].includes(x))) o.push(["L", s(k.id), k.name, k.version, src, mp, p(t.src_path), t.kind.includes("proc-macro") ? 1 : 0].join("\t"));
   for (const d of k.dependencies || []) if (s(d.source).startsWith("git+")) o.push(["D", k.name, k.version, d.name, s(d.source), mp].join("\t"));
 }
+for (const n of (m.resolve || { nodes: [] }).nodes) for (const d of n.deps)
+  o.push(["E", s(n.id), s(d.pkg), d.dep_kinds == null ? "?" : d.dep_kinds.map((x) => x.kind || "normal").join(",")].join("\t"));
 process.stdout.write(o.join("\n") + "\n");'
 
 # df__ok / df__warn <msg> -- the caller's ok()/warn() when it defines one,
@@ -265,7 +294,40 @@ df__plan() {
       d = dirof($5); b = dirof($6); gl = ""
       lp = label($2, $3, $4, d); r = rel(b, d)
       lp = (r == "\001") ? lp "(build-dir)/" : lp slash(r)
-      print "MAP\t" b "/\t" lp "\tB"; print "GREP\t" b "\tB"; gmod()
+      print "MAP\t" b "/\t" lp "\tB"; grepdir(b); gmod()
+      next
+    }
+    # Library targets (L) and resolve edges (E): kept for END, which works
+    # out what else runs at build time.
+    $1 == "L" { nlib++; lid[nlib] = $2; ln[nlib] = $3; lv[nlib] = $4; lsrc[nlib] = $5; lman[nlib] = $6; ldir[nlib] = dirof($7)
+      if ($8 == 1) bt[$2] = 1
+      next }
+    $1 == "E" { if ($4 == "?") { print "ERR\tcargo metadata gave no dep_kinds for " $2 " -> " $3 " -- cannot tell build-time code from run-time code"; next }
+      ne++; ef[ne] = $2; et[ne] = $3; ek[ne] = "," $4 ","
+      if (index(ek[ne], ",build,")) bt[$3] = 1
+      next }
+    function grepdir(d) { if (!(d in gd)) { gd[d] = 1; ngd++; gdl[ngd] = d } }
+    END {
+      # Build-time code beyond build scripts: every build-dependency and
+      # every proc-macro (seeded above), plus everything THEY depend on
+      # (normal and build edges; a dev edge is not compiled for them), to a
+      # fixed point. Each one'"'"'s library source dir is scanned like a
+      # build-script dir.
+      do { ch = 0
+        for (e = 1; e <= ne; e++) if ((ef[e] in bt) && !(et[e] in bt) && (index(ek[e], ",normal,") || index(ek[e], ",build,"))) { bt[et[e]] = 1; ch = 1 }
+      } while (ch)
+      for (i = 1; i <= nlib; i++) {
+        if (!(lid[i] in bt)) continue
+        d = dirof(lman[i]); gl = ""
+        lp = label(ln[i], lv[i], lsrc[i], d); r = rel(ldir[i], d)
+        lp = (r == "\001") ? lp "(src-dir)/" : lp slash(r)
+        print "MAP\t" ldir[i] "/\t" lp "\tB"; grepdir(ldir[i])
+      }
+      # One grep per tree: a dir under another scanned dir is already read.
+      for (i = 1; i <= ngd; i++) {
+        for (j = 1; j <= ngd; j++) if (j != i && index(gdl[i], gdl[j] "/") == 1) break
+        if (j > ngd) print "GREP\t" gdl[i] "\tB"
+      }
     }
   '
 }
@@ -298,6 +360,85 @@ df__rules() {
     # is ; -- a command separator to a shell), r"..", r#".."# (and b/c
     # prefixed) taken as written; a char literal '\''"'\'' opens no string; a
     # literal still open at the end of the line runs to it.
+    # rsstate(t, st) -- the Rust lexer state after line t, entered in state
+    # st: "" code, "s" inside "..." (a trailing \ continues it), "R" h inside
+    # r h "..." h, "C" n inside n nested /* */. Enough to know whether a
+    # line STARTS inside a string literal: a // comment ends the line, a
+    # char literal (a quote in quotes) opens nothing, a lifetime is skipped.
+    function rsstate(t, st,   n, i, c, h, j, k, d) {
+      if (st == "" && t !~ /["'\''\/]/) return st
+      if (st == "s" && t !~ /[\\"]/) return st
+      n = length(t); i = 1
+      while (i <= n) {
+        c = substr(st, 1, 1)
+        if (c == "s") {
+          if (!match(substr(t, i), /[\\"]/)) return st
+          i += RSTART - 1
+          if (substr(t, i, 1) == "\\") { i += 2; continue }
+          st = ""; i++; continue
+        }
+        if (c == "R") {
+          h = substr(st, 2); k = index(substr(t, i), "\"" h)
+          if (!k) return st
+          st = ""; i += k + length(h); continue
+        }
+        if (c == "C") {
+          d = substr(st, 2) + 0
+          if (!match(substr(t, i), /\/\*|\*\//)) return st
+          i += RSTART + 1
+          if (substr(t, i - 2, 2) == "/*") d++; else d--
+          st = d ? "C" d : ""; continue
+        }
+        if (!match(substr(t, i), /["'\''\/]/)) return st
+        i += RSTART - 1; c = substr(t, i, 1)
+        if (c == "/") {
+          d = substr(t, i + 1, 1)
+          if (d == "/") return st
+          if (d == "*") { st = "C1"; i += 2; continue }
+          i++; continue
+        }
+        if (c == "'\''") {
+          if (substr(t, i + 1, 1) == "\\") { k = index(substr(t, i + 2), "'\''"); i += (k ? k + 2 : 1); continue }
+          if (substr(t, i + 2, 1) == "'\''") { i += 3; continue }
+          i++; continue
+        }
+        # A quote: raw when r and #s precede it (b/c prefixed, not mid-word).
+        j = i - 1; h = ""
+        while (j >= 1 && substr(t, j, 1) == "#") { h = h "#"; j-- }
+        if (j >= 1 && substr(t, j, 1) == "r") {
+          j--; if (j >= 1 && substr(t, j, 1) ~ /[bc]/) j--
+          if (j < 1 || substr(t, j, 1) !~ /[A-Za-z0-9_]/) { st = "R" h; i++; continue }
+        }
+        st = "s"; i++
+      }
+      return st }
+    # rsopen(file, line) -- the state line <line> of <file> starts in ("" when
+    # code). grep reports a file'"'"'s hits in line order, so the file is lexed
+    # once, only as far as its last hit (a backward step re-reads it).
+    function rsopen(f, ln,   x) {
+      if (f != lxf || ln <= lxn) { if (lxf != "") close(lxf); lxf = f; lxn = 0; lxs = "" }
+      while (lxn < ln - 1 && (getline x < f) > 0) { lxn++; sub(/\r$/, "", x); lxs = rsstate(x, lxs) }
+      return lxs }
+    # rstool(t, cont) -- does .rs line t (cont: it starts inside a literal,
+    # whose opening quote t was given) run deno from a string literal?
+    #  * a literal that is "deno" / a path ending in it, or starts "deno ";
+    #  * deno in command position inside a literal (sh -c / cmd /c; a
+    #    raw_arg("/c ...") carries the cmd switch in the string);
+    #  * a literal that IS the program name, any case (Deno, DENO.EXE: PATH
+    #    search on Windows and default APFS is case-insensitive) --
+    #    "Deno serializer: ..." is prose, not a name.
+    # The first literal of a continued line is the middle of a multi-line
+    # string: a shell line when deno starts it or follows ; | & or a keyword,
+    # but a backtick or a parenthesis there is help text ("after `run` (the
+    # `deno run --flag` shape)"), not a substitution.
+    function rstool(t, cont,   n, l, k, u, r) {
+      if (t ~ /"([^"]*[\/\\])?deno(\.([Ee][Xx][Ee]|[Cc][Mm][Dd]|[Bb][Aa][Tt]|[Pp][Ss]1))?("|[ \t][^"]*")/) return 1
+      n = split(rslits(t), l, "\001")
+      if (cont) gsub(/[`(){}]/, "_", l[1])
+      for (k = 1; k <= n; k++) { u = l[k]
+        if (u ~ /^([^ \t]*[\/\\])?[Dd][Ee][Nn][Oo](\.([Ee][Xx][Ee]|[Cc][Mm][Dd]|[Bb][Aa][Tt]|[Pp][Ss]1))?$/) return 1
+        sub(/^[ \t]*\/[CcKk][ \t]+/, "", u); if (shellcmd(u)) return 1 }
+      return 0 }
     function rslits(t,   n, i, j, k, c, d, h, u, o) {
       n = length(t); i = 1; o = ""
       while (i <= n) {
@@ -319,7 +460,11 @@ df__rules() {
           j = i + 1; u = ""
           while (j <= n) {
             d = substr(t, j, 1)
-            if (d == "\\") { d = substr(t, j + 1, 1); u = u (d == "n" ? ";" : d); j += 2; continue }
+            if (d == "\\") { d = substr(t, j + 1, 1); j += 2
+              if (d == "n") d = ";"
+              else if (d == "t") d = "\t"
+              else if (d == "r" || d == "0") d = " "
+              u = u d; continue }
             if (d == "\"") break
             u = u d; j++
           }
@@ -337,6 +482,7 @@ df__rules() {
       rest = substr(g, length(mp[best]) + 1)
       if (!match(rest, /:[0-9]+:/)) next
       where = ml[best] substr(rest, 1, RSTART - 1) ":" substr(rest, RSTART + 1, RLENGTH - 2)
+      file = mp[best] substr(rest, 1, RSTART - 1); lno = substr(rest, RSTART + 1, RLENGTH - 2) + 0
       text = substr(rest, RSTART + RLENGTH); low = tolower(text); mode = mm[best]
       if (index(low, "deno-free: allow")) { print "allowed\t" where "\t" trim(text); next }
       f = tolower(where); sub(/^.*\//, "", f); rs = (f ~ /\.rs:/)
@@ -350,12 +496,19 @@ df__rules() {
       if (p && !com) print "url\t" where "\t" trim(text)
       else if (p && (rec || ticks(substr(low, 1, p - 1)) % 2 == 1)) print "url\t" where "\t" trim(text) " [command in a comment]"
       if (mode == "C" || (mode == "S" && com)) next
-      if (rs) lit = (text ~ /"([^"]*[\/\\])?deno(\.([Ee][Xx][Ee]|[Cc][Mm][Dd]|[Bb][Aa][Tt]|[Pp][Ss]1))?("|[ \t][^"]*")/)
-      else lit = (text ~ /(["'\''`]|["'\''`][^"'\''`]*\/|["'\''`][^"'\''`]*\\)deno(\.([Ee][Xx][Ee]|[Cc][Mm][Dd]|[Bb][Aa][Tt]|[Pp][Ss]1))?(["'\''` \t])/)
-      # .rs: no shell line, but a string literal can be one (sh -c / cmd /c;
-      # a raw_arg("/c ...") carries the cmd switch in the string).
-      if (rs && !lit) { nl = split(rslits(text), ls, "\001")
-        for (k = 1; k <= nl && !lit; k++) { u = ls[k]; sub(/^[ \t]*\/[CcKk][ \t]+/, "", u); lit = shellcmd(u) } }
+      if (!rs) lit = (text ~ /(["'\''`]|["'\''`][^"'\''`]*\/|["'\''`][^"'\''`]*\\)deno(\.([Ee][Xx][Ee]|[Cc][Mm][Dd]|[Bb][Aa][Tt]|[Pp][Ss]1))?(["'\''` \t])/)
+      # .rs: the line as code first. Only when it would read differently from
+      # inside a string literal (a multi-line one, or after a \ continuation)
+      # is the file lexed for the state the line really starts in.
+      else if (!(lit = rstool(text, 0)) && low ~ /(^|[^a-z0-9_])deno([^a-z0-9_]|$)/) {
+        h = ""; x = text
+        while (match(x, /"#+/)) { if (RLENGTH - 1 > length(h)) h = substr(x, RSTART + 1, RLENGTH - 1); x = substr(x, RSTART + RLENGTH) }
+        if (rstool("\"" text, 1) || rstool("r\"" text, 1) || (h != "" && rstool("r" h "\"" text, 1))) {
+          st = rsopen(file, lno)
+          if (st == "s") lit = rstool("\"" text, 1)
+          else if (st ~ /^R/) lit = rstool("r" substr(st, 2) "\"" text, 1)
+        }
+      }
       if (lit || (!rs && shellcmd(text))) print "tool\t" where "\truns deno: " trim(text)
     }
   '
