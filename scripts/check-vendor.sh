@@ -132,16 +132,25 @@ for dir in "${dirs[@]}"; do
   # paths against the enclosing work tree. core.autocrlf off: a global
   # autocrlf=true (the Git for Windows default) would write the patched
   # files with CRLF, and every one of them would then differ.
+  # An EMPTY diff is a crate vendored unmodified (vendor/urlpattern-0.6.0):
+  # nothing to apply -- git apply refuses an empty patch -- and the byte
+  # comparison below is the whole check.
   patch_file="$PWD/$dir/OAM-PATCH.diff"
-  (cd "$WORK/$crate/a" && GIT_CEILING_DIRECTORIES="$WORK" git -c core.autocrlf=false -c core.eol=lf apply --whitespace=nowarn "$patch_file") \
-    || fail "$dir/OAM-PATCH.diff does not apply to the published $crate"
+  if [ -s "$patch_file" ]; then
+    (cd "$WORK/$crate/a" && GIT_CEILING_DIRECTORIES="$WORK" git -c core.autocrlf=false -c core.eol=lf apply --whitespace=nowarn "$patch_file") \
+      || fail "$dir/OAM-PATCH.diff does not apply to the published $crate"
+  fi
   if ! drift="$(cd "$WORK/$crate" && diff -r a b)"; then
     # `|| true`: head closing the pipe early must not end the script (set -e,
     # pipefail) before the fail line below names the cause.
     printf '%s\n' "$drift" | head -40 >&2 || true
     fail "$dir differs from the published $crate plus OAM-PATCH.diff (above) -- an edit under vendor/ must land in OAM-PATCH.diff too ('scripts/check-vendor.sh --regen', then review)"
   fi
-  echo "check-vendor: $dir = crates.io $crate (sha256 ${want:0:12}...) + OAM-PATCH.diff"
+  if [ -s "$patch_file" ]; then
+    echo "check-vendor: $dir = crates.io $crate (sha256 ${want:0:12}...) + OAM-PATCH.diff"
+  else
+    echo "check-vendor: $dir = crates.io $crate (sha256 ${want:0:12}...), unmodified"
+  fi
 
   if [ "$BUILD" = 1 ] && [ -f "$dir/OAM-PATCH.features" ]; then
     vendored_native="$(native_path "$PWD/$dir")"

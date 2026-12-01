@@ -46,6 +46,12 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
   checkout holds paths longer than MAX_PATH, which cargo's libgit2 writes only with that setting.
   `scripts/ci-local.sh` and `scripts/release-local.sh` check it before their first cargo step and
   name the fix, instead of dying inside cargo's checkout.
+- **`urlpattern` 0.6.0 is vendored, unmodified** (`vendor/urlpattern-0.6.0`, wired in with
+  `[patch.crates-io]` like the hyper and notify copies). It was the last crate oam fetched from
+  a Deno-owned crates.io package; the code is byte for byte the published crate, still MIT,
+  the Deno authors, and still listed in `THIRD_PARTY_LICENSES.md`. `scripts/check-vendor.sh`
+  checks it against the published crate, and now accepts an empty `OAM-PATCH.diff` (a crate
+  vendored without changes).
 
 ### Fixed
 
