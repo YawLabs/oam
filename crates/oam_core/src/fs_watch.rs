@@ -337,15 +337,24 @@ mod tests {
         // without one), so every one of them is skipped rather than the
         // first alone: holding it to one would be asserting a count nobody
         // took. The deadline still bounds the loop.
-        let mut own_creation = vec![0u8];
-        own_creation.extend_from_slice(dir.file_name().unwrap().as_encoded_bytes());
+        //
+        // Either event TYPE is skipped, not `rename` alone: the v0.23.0 mac
+        // release leg (2026-12-01) failed on `change` + the directory's name.
+        // FSEvents coalesces flags into one record (ItemCreated together with
+        // ItemInodeMetaMod or ItemModified for the directory), and notify's
+        // `translate_flags` (vendor/notify-8.2.0/src/fsevent.rs) splits such a
+        // record into one event per flag -- a Create (`rename`) and a
+        // Modify (`change`) -- where libuv reports one event per record.
+        // Which flags arrive depends on timing, hence the flake.
+        let own_name = dir.file_name().unwrap().as_encoded_bytes().to_vec();
+        let is_own_creation = |bytes: &[u8]| bytes.len() > 1 && bytes[1..] == own_name[..];
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let outcome =
                 rt.block_on(async { tokio::time::timeout_at(deadline, next(&registry, id)).await });
             match outcome {
                 Ok(OpOutcome::Bytes(bytes))
-                    if cfg!(target_os = "macos") && bytes == own_creation => {}
+                    if cfg!(target_os = "macos") && is_own_creation(&bytes) => {}
                 Ok(OpOutcome::Bytes(bytes)) => {
                     let needle = b"new.txt";
                     assert!(
