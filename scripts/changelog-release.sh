@@ -9,8 +9,15 @@
 # it recurs. The preflight now refuses a release whose entries are still under
 # [Unreleased]; this is the one command that fixes that.
 #
-# Idempotent: a version already promoted is left alone, so a re-run after a
-# failed release is a no-op.
+# Idempotent, and it REPAIRS a hand promotion: when `## [x.y.z]` already exists
+# (renamed by hand from [Unreleased], or a re-run after a failed release) the
+# entries are left where they are, but the compare links at the foot are made
+# right -- exactly one `[Unreleased]: .../compare/vX.Y.Z...HEAD` and one
+# `[X.Y.Z]: .../compare/vPREV...vX.Y.Z` -- and an empty `## [Unreleased]`
+# heading is put back above it for the next cycle if the rename removed it.
+# A file that is already right is left byte-identical ("nothing to do").
+# release-local.sh runs this in its preflight and commits the result, so
+# neither state needs a hand fix any more.
 #
 #   scripts/changelog-release.sh 0.16.5            # dated today
 #   scripts/changelog-release.sh 0.16.5 2026-09-21 # dated explicitly
@@ -39,10 +46,30 @@ has_heading() {
   awk -v head="## [$1]" 'index($0, head) == 1 { found = 1; exit } END { exit !found }' "$2"
 }
 
+tmp="$(mktemp)"
+trap 'rm -f "$tmp" "$tmp.2"' EXIT
+
 if has_heading "$version" "$file"; then
-  echo "CHANGELOG.md already has a [${version}] heading -- nothing to do"
-  exit 0
-fi
+  promoted=0
+  # The version this one follows: the next version heading BELOW ours.
+  prev="$(awk -v head="## [$version]" '
+    !inside && index($0, head) == 1 { inside = 1; next }
+    inside && /^##[[:space:]]*\[[0-9]/ {
+      s = $0; sub(/^##[[:space:]]*\[/, "", s); sub(/\].*$/, "", s); print s; exit
+    }
+  ' "$file")"
+  # Put back an empty [Unreleased] heading if the hand rename took it away,
+  # directly above ours, so the next cycle has somewhere to write.
+  if awk '/^#+[[:space:]]*\[?[Uu]nreleased\]?/ { found = 1; exit } END { exit !found }' "$file"; then
+    cp "$file" "$tmp"
+  else
+    awk -v head="## [$version]" '
+      !done && index($0, head) == 1 { print "## [Unreleased]"; print ""; done = 1 }
+      { print }
+    ' "$file" > "$tmp"
+  fi
+else
+promoted=1
 
 # The heading first: the body scan below cannot tell a missing heading from an
 # empty section -- both read as no entries -- and "write them" sends the author
@@ -65,9 +92,6 @@ prev="$(awk '/^##[[:space:]]*\[[0-9]/ {
   s = $0; sub(/^##[[:space:]]*\[/, "", s); sub(/\].*$/, "", s); print s; exit
 }' "$file")"
 
-tmp="$(mktemp)"
-trap 'rm -f "$tmp" "$tmp.2"' EXIT
-
 # Insert the version heading directly under [Unreleased], which keeps every
 # entry where it is and leaves [Unreleased] empty for the next cycle. The
 # heading is found at any depth, as the release gate and the checks above
@@ -79,9 +103,13 @@ awk -v v="$version" -v d="$date" '
 ' "$file" > "$tmp"
 has_heading "$version" "$tmp" \
   || { echo "inserting the [${version}] heading under [Unreleased] did not take effect -- CHANGELOG.md is unchanged" >&2; exit 1; }
+fi
 
 # Link references, matched literally as the headings are: the new version's
-# above the newest existing one, and [Unreleased] moved on to compare from it.
+# above the previous version's, and [Unreleased] moved on to compare from it.
+# Any existing `[x.y.z]:` line for THIS version is dropped first (a hand edit
+# may have written it wrong, or twice), and only the first `[Unreleased]:`
+# line is kept, so the result is the one right line of each.
 #
 # Each rewrite is judged by its EFFECT: the line it must have produced is
 # looked for in its output, exactly once. awk exits 0 whether or not any line
@@ -99,6 +127,7 @@ link_landed() { # link_landed <line> <file> <what is missing>
 if [ -n "$prev" ]; then
   version_link="[${version}]: https://github.com/YawLabs/oam/compare/v${prev}...v${version}"
   awk -v v="$version" -v p="$prev" '
+    index($0, "[" v "]:") == 1 { next }
     !done && index($0, "[" p "]:") == 1 {
       print "[" v "]: https://github.com/YawLabs/oam/compare/v" p "...v" v
       done = 1
@@ -113,7 +142,8 @@ fi
 unreleased_link="[Unreleased]: https://github.com/YawLabs/oam/compare/v${version}...HEAD"
 awk -v v="$version" '
   index(tolower($0), "[unreleased]:") == 1 {
-    print "[Unreleased]: https://github.com/YawLabs/oam/compare/v" v "...HEAD"
+    if (!seen) print "[Unreleased]: https://github.com/YawLabs/oam/compare/v" v "...HEAD"
+    seen = 1
     next
   }
   { print }
@@ -123,6 +153,14 @@ link_landed "$unreleased_link" "$tmp.2" \
   || exit 1
 mv "$tmp.2" "$tmp"
 
+if cmp -s "$tmp" "$file"; then
+  echo "CHANGELOG.md already has a [${version}] heading and its compare links -- nothing to do"
+  exit 0
+fi
 cp "$tmp" "$file"
-echo "CHANGELOG.md: [Unreleased] -> ## [${version}] - ${date}${prev:+ (compare link from v$prev)}"
+if [ "$promoted" = "1" ]; then
+  echo "CHANGELOG.md: [Unreleased] -> ## [${version}] - ${date}${prev:+ (compare link from v$prev)}"
+else
+  echo "CHANGELOG.md: [${version}] was already promoted -- repaired its compare links${prev:+ (from v$prev)} and the [Unreleased] heading"
+fi
 echo "next: git add CHANGELOG.md && git commit -m \"docs(changelog): release ${version}\""

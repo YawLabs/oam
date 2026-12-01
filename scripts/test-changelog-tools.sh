@@ -272,6 +272,38 @@ ck untouched
 it "re-run on a promoted file: still exactly one [0.16.5] link"
 eq "$(count_line "[0.16.5]: https://github.com/YawLabs/oam/compare/v0.16.4...v0.16.5" "$C")" 1
 
+# v0.23.0: [Unreleased] renamed to `## [0.23.0] - date` by hand -- no
+# [Unreleased] heading left, the foot still comparing from the previous tag and
+# no line for the new version. The helper used to call that "nothing to do",
+# and the gate refused; now the helper repairs it and the gate passes.
+printf '%s\n' "# Changelog" "" "## [0.16.5] - 2026-09-21" "" "### Fixed" "" "- **a fix.**" "" \
+  "## [0.16.4] - 2026-09-20" "" "- old" "" "$(unreleased_link 0.16.4)" "$(version_link 0.16.4)" > "$C"
+HELPER_OUT="$(helper 0.16.5 2026-09-21)"; HELPER_RC=$?
+it "hand-promoted, stale links: exits 0 and says it repaired them"
+if [ "$HELPER_RC" -eq 0 ]; then case "$HELPER_OUT" in *"repaired its compare links"*) pass ;; *) fail "output: $HELPER_OUT" ;; esac
+else fail "rc=$HELPER_RC output: $HELPER_OUT"; fi
+it "hand-promoted, stale links: [Unreleased] now compares from the version, exactly once"
+eq "$(count_line "$(unreleased_link 0.16.5)" "$C")$(count_line "$(unreleased_link 0.16.4)" "$C")" 10
+it "hand-promoted, stale links: the version's compare link is added, exactly once"
+eq "$(count_line "[0.16.5]: https://github.com/YawLabs/oam/compare/v0.16.4...v0.16.5" "$C")" 1
+it "hand-promoted, stale links: an empty [Unreleased] heading is put back above the version"
+eq "$(awk '/^## \[Unreleased\]/ { print "u"; next } /^## \[0\.16\.5\]/ { print "v"; exit }' "$C" | tr -d '\n')" uv
+it "hand-promoted, stale links: the gate passes the repaired file"
+eq "$(gate "$HR" v0.16.5)" PASS
+snapshot
+HELPER_OUT="$(helper 0.16.5 2026-09-21)"
+it "hand-promoted, repaired: a re-run has nothing to do and touches nothing"
+if untouched; then case "$HELPER_OUT" in *"nothing to do"*) pass ;; *) fail "output: $HELPER_OUT" ;; esac
+else fail "file changed on re-run, output: $HELPER_OUT"; fi
+
+it "hand-promoted, version link wrong and pasted twice: replaced by the one right line"
+printf '%s\n' "# Changelog" "" "## [Unreleased]" "" "## [0.16.5] - 2026-09-21" "" "- **a fix.**" "" \
+  "## [0.16.4] - 2026-09-20" "" "- old" "" "$(unreleased_link 0.16.5)" \
+  "[0.16.5]: https://github.com/YawLabs/oam/compare/v0.16.3...v0.16.5" \
+  "[0.16.5]: https://github.com/YawLabs/oam/compare/v0.16.3...v0.16.5" "$(version_link 0.16.4)" > "$C"
+helper 0.16.5 >/dev/null
+eq "$(grep -c '^\[0\.16\.5\]:' "$C")$(count_line "[0.16.5]: https://github.com/YawLabs/oam/compare/v0.16.4...v0.16.5" "$C")" 11
+
 it "a '### Unreleased' heading (wrong depth, no brackets) is found and promoted under"
 fixture "### Unreleased" 0.16.4 "- **a fix.**" "$(unreleased_link 0.16.4)" "$(version_link 0.16.4)"
 helper 0.16.5 2026-09-21 >/dev/null

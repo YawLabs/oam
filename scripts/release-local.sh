@@ -824,6 +824,32 @@ esac
 v8_git_longpaths >/dev/null \
   || fail "git core.longpaths is not true for cargo on this box (global or system config) -- cargo cannot check out the oam_v8 git dependency, whose paths run past MAX_PATH. Fix: git config --global core.longpaths true"
 ok "git core.longpaths is set (cargo can check out the oam_v8 git dependency)"
+# Promote the changelog HERE instead of refusing and sending the author off to
+# do it by hand: scripts/changelog-release.sh moves [Unreleased]'s entries under
+# a dated `## [x.y.z]` heading and rewrites the compare links, and when the
+# heading was already promoted by hand it repairs the links (the stale
+# [Unreleased] compare that stopped v0.23.0's first two attempts). It leaves
+# the file byte-identical when there is nothing to do, and untouched when it
+# refuses (no entries at all) -- the gate below then says why. A change is
+# committed and landed on main like the version bump, so the tag can carry it.
+# The tree is known clean here, so CHANGELOG.md is the only path committed.
+if [ -f CHANGELOG.md ] && [ -f scripts/changelog-release.sh ]; then
+  if changelog_out="$(bash scripts/changelog-release.sh "${TAG#v}" 2>&1)"; then
+    if ! git diff --quiet -- CHANGELOG.md; then
+      printf '%s\n' "$changelog_out" | sed -n '1p' | sed 's/^/        /' >&2
+      on_main_branch \
+        || fail "CHANGELOG.md needed promoting for ${TAG#v}, but HEAD is not on main, so the fix cannot be landed -- switch to main and re-run"
+      git add CHANGELOG.md || fail "could not stage CHANGELOG.md"
+      git commit -q -s -m "docs(changelog): release ${TAG#v}" \
+        || fail "could not commit the CHANGELOG.md promotion"
+      land_on_main "docs(changelog): release ${TAG#v}" \
+        "$(awk -F'"' '/^version = /{print $2; exit}' Cargo.toml)"
+      ok "CHANGELOG.md promoted for ${TAG#v} and landed on main"
+    fi
+  else
+    warn "scripts/changelog-release.sh ${TAG#v} declined (CHANGELOG.md unchanged): $(printf '%s' "$changelog_out" | head -1)"
+  fi
+fi
 # The commit the checks below judge. Re-read after the slow half: the
 # CHANGELOG verdict holds only for the commit it read.
 preflight_head="$(git rev-parse HEAD)"
