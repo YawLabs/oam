@@ -438,7 +438,8 @@ v8_build_outputs() {
 #     seed (no .sum receipt) and one downloaded earlier (a receipt) are judged
 #     the same way, by what they are;
 #   * at least one v8 build-script output in the dir names that lib's asset
-#     ("static lib URL: .../<lib>.gz"), and for every such run the binding it
+#     ("static lib URL: <mirror base>/v<version>/<lib>.gz", the whole URL),
+#     and for every such run the binding it
 #     told rustc to compile (cargo:rustc-env=RUSTY_V8_SRC_BINDING_PATH=...)
 #     hashes to its pinned digest, and was NOT downloaded by build.rs (a
 #     "Downloading .../src_binding_*" line): a run that downloaded compiled
@@ -450,7 +451,7 @@ v8_build_outputs() {
 # copy another target dir rewrote after this one compiled. 1, with the reason
 # on stderr, otherwise. Prints nothing on stdout unless every check passed.
 assert_v8_linked_digests() {
-  local version="${1:-}" base dir obj stem ext lib got libname triple want out outs bind seen msg pkg
+  local version="${1:-}" base dir obj stem ext lib got libname triple want out outs bind seen msg pkg url
   local -a oks=()
   [ -n "$version" ] || { echo "assert_v8_linked_digests: version required" >&2; return 1; }
   shift
@@ -480,12 +481,18 @@ assert_v8_linked_digests() {
     triple="${triple%".$ext"}"
     want="$(v8_expected_digest "$version" "src_binding_release_${triple}.rs")" || return 1
     outs="$(v8_build_outputs "$dir")"
+    url="${base}/v${version}/${libname}.gz"
     seen=0
     while IFS= read -r out; do
       [ -n "$out" ] || continue
       # Only the runs that produced THIS lib (a dir can hold host and target
-      # runs, and stale ones from older fingerprints).
-      tr -d '\r' < "$out" | grep -q "^static lib URL: .*/${libname}\.gz\$" || continue
+      # runs, and stale ones from older fingerprints). Matched on the whole
+      # URL -- base, version and name -- because the lib NAME carries no
+      # version: a run left behind by an earlier pin (another mirror base, an
+      # older v8, or the other binding crate's build/v8/ dir, which `cargo
+      # clean -p oam_v8` never removes) names the same file and must not be
+      # judged as this build's.
+      tr -d '\r' < "$out" | grep -qxF "static lib URL: $url" || continue
       seen=1
       if tr -d '\r' < "$out" | grep -q '^Downloading .*/src_binding_'; then
         pkg="$(v8_locked_package 2>/dev/null)" || pkg=oam_v8

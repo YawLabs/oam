@@ -1923,12 +1923,12 @@ pf_stdout(){ # pf_stdout <lib asset> <binding path> [downloaded] -- write the ru
   {
     printf 'cargo:rerun-if-env-changed=RUSTY_V8_SRC_BINDING_PATH\n'
     if [ "${3:-}" = downloaded ]; then
-      printf 'Downloading https://mirror.invalid/v%s/%s\n' "$PF_VER" "$PF_BIND"
+      printf 'Downloading %s/v%s/%s\n' "$PF_BASE" "$PF_VER" "$PF_BIND"
     else
       printf 'Copying /seed/%s to "%s"\n' "$PF_BIND" "$2"
     fi
     printf 'cargo:rustc-env=RUSTY_V8_SRC_BINDING_PATH=%s\n' "$2"
-    printf 'static lib URL: https://mirror.invalid/v%s/%s.gz\n' "$PF_VER" "$1"
+    printf 'static lib URL: %s/v%s/%s.gz\n' "$PF_BASE" "$PF_VER" "$1"
   } > "$PF_RUN/stdout"
 }
 pf_stdout "$PF_LLIB" "$PF_GEN/$PF_BIND"
@@ -1976,6 +1976,32 @@ case "$PF_OUT" in
   *) fail "expected a refusal for no matching run; got: $PF_OUT" ;;
 esac
 pf_stdout "$PF_LLIB" "$PF_GEN/$PF_BIND"
+
+it "v8-pin: a stale run from an earlier pin names the same lib file but is not this build's, and is not judged"
+# The v0.23.0 release gate: target/debug kept build/v8/<hash>/run/stdout from
+# the crates.io v8 150.0.0 era (another mirror base, another version, a
+# downloaded binding) beside the oam_v8 run. The lib NAME is the same across
+# pins, so a name-only match judged the stale run -- and `cargo clean -p
+# oam_v8`, the fix it printed, never removes build/v8/.
+PF_STALE="$PF_OUTDIR/build/v8/fedcba9876543210/run"
+mkdir -p "$PF_STALE"
+{
+  printf 'Downloading https://stale.invalid/download/v0.9.0/%s\n' "$PF_BIND"
+  printf 'cargo:rustc-env=RUSTY_V8_SRC_BINDING_PATH=%s\n' "$PF_ROOT/stale.rs"
+  printf 'static lib URL: https://stale.invalid/download/v0.9.0/%s.gz\n' "$PF_LLIB"
+  printf 'static lib URL: %s/v0.9.0/%s.gz\n' "$PF_BASE" "$PF_LLIB"
+} > "$PF_STALE/stdout"
+eq "$(pf_run -- assert_v8_linked_digests "$PF_VER" target/debug | tail -n1)" "rc=0"
+
+it "v8-pin: stale runs alone cannot vouch for the linked lib"
+mv "$PF_RUN/stdout" "$PF_ROOT/run.stdout.bak"
+PF_OUT="$(pf_run -- assert_v8_linked_digests "$PF_VER" target/debug)"
+case "$PF_OUT" in
+  *"no v8 build-script output"*"rc=1") pass ;;
+  *) fail "expected a refusal for no matching run; got: $PF_OUT" ;;
+esac
+mv "$PF_ROOT/run.stdout.bak" "$PF_RUN/stdout"
+rm -rf "$PF_OUTDIR/build/v8"
 
 it "v8-pin: the other OS's lib in a shared dir (WSL beside Windows) is not this build's, and is not judged"
 case "$PF_STEM" in rusty_v8) PF_OTHER="librusty_v8.a" ;; *) PF_OTHER="rusty_v8.lib" ;; esac
