@@ -38,6 +38,12 @@
 #                                            crates.io release plus the
 #                                            reviewed OAM-PATCH.diff, and
 #                                            builds for its feature sets)
+#      + deno-free gate                   (GATING while the committed
+#                                            deno-free.mode says enforce;
+#                                            scripts/lib/deno-free.sh -- no
+#                                            Deno-owned crate, Deno-origin fetch
+#                                            or deno-running build script in
+#                                            the locked build graph)
 #  12. npm/ launcher packaging            (GATING when node is present --
 #                                            manifest drift against
 #                                            [workspace.package], plus the
@@ -52,6 +58,9 @@
 #                                            parsing, sshd detection, disk
 #                                            thresholds, and
 #                                            THIS script's miri-gate verdicts)
+#      + scripts/test-deno-free.sh        (GATING; the deno-free gate's
+#                                            fixtures, on real cargo
+#                                            workspaces, offline)
 #      + scripts/test-changelog-tools.sh  (GATING; release-local.sh's changelog
 #                                            gate block, sliced verbatim and run
 #                                            on fixtures, its position above the
@@ -210,6 +219,13 @@ ko()  { echo -e "${RED}  [fail]${NC} $*" >&2; exit 1; }
 # redistributable (rationale + method in the lib's header).
 # shellcheck source=lib/crt-linkage.sh
 . scripts/lib/crt-linkage.sh
+
+# The deno-free gate (step 11): what is left of Deno in the build graph --
+# Deno-owned crates in the locked graph, Deno-origin URLs a build or script can
+# fetch, build scripts that run deno. Its mode is the committed deno-free.mode,
+# never an environment variable (why in the lib's header).
+# shellcheck source=lib/deno-free.sh
+. scripts/lib/deno-free.sh
 
 # Step 14's pass/fail decision, extracted so scripts/test-scripts.sh can drive
 # it with captured miri output on boxes that have no nightly toolchain (which
@@ -894,7 +910,7 @@ else
   esac
 fi
 
-say "11/14 Unsafe budget (bidirectional ratchet -- AI-POLICY.md gate 5) + vendored crates"
+say "11/14 Unsafe budget (bidirectional ratchet -- AI-POLICY.md gate 5) + vendored crates + deno-free"
 # GATING. Replaces the old advisory `grep -c unsafe` loop: xtask lexes out the
 # noise that grep counted (#[unsafe(...)] attributes, // SAFETY: comments, and
 # unsafe extern "C" fn(...) POINTER TYPES) and ratchets the real count. A crate
@@ -925,6 +941,20 @@ if ! step_done_earlier 11-unsafe-budget; then
     2) ko "vendored-crate check could not run (above) -- NOT a clean result" ;;
     *) ko "vendored crate drifted from its release plus OAM-PATCH.diff, or does not build (above)" ;;
   esac
+  # The deno-free gate, in the mode deno-free.mode commits (enforce: any
+  # finding fails, and so does an input it could not read). It reads the
+  # graph from `cargo metadata --locked`, which needs every LOCKED crate on
+  # disk, not just this host's -- a macOS-only crate is never extracted by a
+  # Windows build, and an unread crate is an unreadable input, not a clean
+  # one. `cargo fetch` extracts every target's packages and is a no-op when
+  # they are present. The step's key is the whole tree, so flipping the mode
+  # file re-keys this step: a pass recorded under one mode is never replayed
+  # under the other.
+  cargo fetch --locked >/dev/null || ko "cargo fetch --locked failed -- the deno-free gate needs every locked crate on disk"
+  deno_mode="$(deno_free_mode .)" || ko "deno-free.mode is missing or not one of report/enforce (above)"
+  if ! deno_free_gate "$deno_mode" .; then
+    ko "deno-free gate ($deno_mode): Deno dependencies in the build graph, or an input could not be read (above) -- a real dependency must go; a false positive is a rule fix in scripts/lib/deno-free.sh, reviewed"
+  fi
   step_passed 11-unsafe-budget
 fi
 
@@ -1018,6 +1048,18 @@ if ! step_done_earlier 13-scripts; then
     else
       ko "script tests failed twice (see above; logs: $SCRIPTS_LOG_DIR/test-scripts-1.log and test-scripts-2.log) -- './scripts/test-scripts.sh -v' for per-case detail"
     fi
+  fi
+
+  # Still step 13: the deno-free gate's own fixtures -- every finding kind, the
+  # comment-vs-command rules, cargo's graph for registry, git and path
+  # sources, the unreadable inputs that must fail closed, and the committed
+  # mode file. Real `cargo metadata` on throwaway workspaces with their own
+  # CARGO_HOME, offline. Its own script beside the lib it covers, as the
+  # changelog suite below is. Spawn-bound: 2-6 min on the Windows box.
+  if bash scripts/test-deno-free.sh; then
+    ok "deno-free gate tests passed"
+  else
+    ko "deno-free gate tests failed (see above) -- './scripts/test-deno-free.sh -v' for per-case detail"
   fi
 
   # Still step 13: the changelog tooling. release-local.sh's changelog gate had

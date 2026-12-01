@@ -1,0 +1,4 @@
+# The deno-free gate's mode (scripts/lib/deno-free.sh, scripts/ci-local.sh
+# step 11): enforce = any Deno dependency in the build graph fails the gate;
+# report = warn lines only. One reviewed line; never an environment variable.
+enforce
