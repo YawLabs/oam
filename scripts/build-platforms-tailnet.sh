@@ -1125,6 +1125,9 @@ step "Run mac --mode=$MODE on $MAC_USER@$MAC_HOST"
 build_mac {MAC_HEARTBEAT_FD}>&- > "$STAGE_DIR/logs/mac.log" 2>&1 \
   || { tail -30 "$STAGE_DIR/logs/mac.log" >&2; fail "mac leg failed -- see $STAGE_DIR/logs/mac.log"; }
 ok "mac leg ok"
+# The mac-release dispatch's conformance step is advisory for node-differential
+# mismatches (scripts/build-remote.sh); measure mode is advisory throughout.
+if [ "$MODE" = "release" ]; then collect_follow_ups "$STAGE_DIR/logs/mac.log" mac-arm64; fi
 
 # --- verify -------------------------------------------------------------------
 step "Verify staged artifacts"

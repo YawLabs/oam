@@ -2376,6 +2376,25 @@ eq "$(OAM_DISK_MIN_GB=50 bash -c '. scripts/lib/host-helpers.sh; disk_below_floo
    "abort"
 
 # =============================================================================
+group "host-helpers.sh -- advisory conformance follow-ups"
+# =============================================================================
+
+fu_dir="$(mktemp -d)"
+printf 'pass 01.mjs\nFOLLOW-UP node-differential: 135-x.mjs (fail)\r\n  FOLLOW-UP indented is not one\nFOLLOW-UP node-differential: 9.mjs (timeout)\n' > "$fu_dir/conformance.log"
+
+it "each FOLLOW-UP line lands in the run's file, leg-prefixed, CR stripped"
+OAM_RELEASE_FOLLOW_UPS="$fu_dir/follow-ups" collect_follow_ups "$fu_dir/conformance.log" linux-x64 2>/dev/null
+eq "$(cat "$fu_dir/follow-ups")" $'linux-x64: FOLLOW-UP node-differential: 135-x.mjs (fail)\nlinux-x64: FOLLOW-UP node-differential: 9.mjs (timeout)'
+
+it "a log with none, or no log at all, records nothing and succeeds"
+printf 'pass 01.mjs\n' > "$fu_dir/clean.log"
+if OAM_RELEASE_FOLLOW_UPS="$fu_dir/none" collect_follow_ups "$fu_dir/clean.log" mac-arm64 2>/dev/null \
+   && OAM_RELEASE_FOLLOW_UPS="$fu_dir/none" collect_follow_ups "$fu_dir/missing.log" mac-arm64 2>/dev/null \
+   && [ ! -s "$fu_dir/none" ]; then pass
+else fail "recorded a follow-up from a clean or missing log"; fi
+rm -rf "$fu_dir"
+
+# =============================================================================
 group "host-helpers.sh -- what a failed command said"
 # =============================================================================
 

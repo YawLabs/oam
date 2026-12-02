@@ -126,13 +126,14 @@ function connect(port, { writes = [], hold = 4000, secure = false } = {}) {
       : net.connect(port, "127.0.0.1");
     let raw = "";
     let settled = false;
+    const wroteAt = [];
     const finish = (closed) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       socket.destroy();
       const statuses = [...raw.matchAll(/HTTP\/1\.1 \d{3}[^\r\n]*/g)].map((m) => m[0]);
-      resolve({ statuses: statuses.join(" + ") || "(nothing)", closed, elapsed: Date.now() - started, raw });
+      resolve({ statuses: statuses.join(" + ") || "(nothing)", closed, elapsed: Date.now() - started, wroteAt, raw });
     };
     const timer = setTimeout(() => finish(false), hold);
     socket.on("data", (d) => (raw += d.toString("latin1")));
@@ -141,7 +142,10 @@ function connect(port, { writes = [], hold = 4000, secure = false } = {}) {
     (async () => {
       for (const [delay, bytes] of writes) {
         await sleep(delay);
-        if (!socket.destroyed) socket.write(bytes);
+        if (!socket.destroyed) {
+          wroteAt.push(Date.now() - started);
+          socket.write(bytes);
+        }
       }
     })();
   });
@@ -159,6 +163,15 @@ async function serve(options, handler, setup) {
 
 const GET = "GET / HTTP/1.1\r\nHost: x\r\n\r\n";
 const FAST = { headersTimeout: 500, requestTimeout: 1000, connectionsCheckingInterval: 50 };
+// For the "clock starts again at the first byte" checks. The client and the
+// server share one event loop, so a stall on a loaded host (seen under
+// Rosetta on the linux release leg: node answered 408 at 563 and 662 ms)
+// can hold the client's first byte back past a 500 ms headersTimeout, and
+// the server then rightly times the connection out from the accept. A
+// 1500 ms headersTimeout leaves 1.2 s of slack for that, and the elapsed
+// time is measured from when the byte was actually written, so lateness
+// cannot read as a clock that never restarted (that would print ~1200).
+const SLOW_HEAD = { headersTimeout: 1500, requestTimeout: 3000, connectionsCheckingInterval: 50 };
 
 {
   const server = await serve(FAST);
@@ -171,11 +184,11 @@ const FAST = { headersTimeout: 500, requestTimeout: 1000, connectionsCheckingInt
   // The clock starts again at the first byte: part of a head, from 300 ms
   // on. (The client stops writing before the answer, so the server's close
   // never meets bytes it has not read.)
-  const server = await serve(FAST);
+  const server = await serve(SLOW_HEAD);
   const r = await connect(server.address().port, {
     writes: [[300, "G"], [100, "ET / HT"], [100, "TP/1.1\r\n"]],
   });
-  log("dripped head", r.statuses, `closed ${r.closed}`, within(r.elapsed, 800, 2800));
+  log("dripped head", r.statuses, `closed ${r.closed}`, "since the first byte", within(r.elapsed - r.wroteAt[0], 1500, 3500));
   server.close();
 }
 {
@@ -251,11 +264,13 @@ const FAST = { headersTimeout: 500, requestTimeout: 1000, connectionsCheckingInt
 }
 {
   // The second request's clock starts at its first byte.
-  const server = await serve({ ...FAST, keepAliveTimeout: 700, keepAliveTimeoutBuffer: 0 });
+  // (Same slack as the dripped head above; keepAliveTimeout outlasts it so a
+  // late second request still finds the connection open.)
+  const server = await serve({ ...SLOW_HEAD, keepAliveTimeout: 2000, keepAliveTimeoutBuffer: 0 });
   const r = await connect(server.address().port, {
     writes: [[0, GET], [300, "G"], [100, "ET /2 HT"], [100, "TP/1.1\r\n"]],
   });
-  log("dripped second request", r.statuses, `closed ${r.closed}`, within(r.elapsed, 800, 2800));
+  log("dripped second request", r.statuses, `closed ${r.closed}`, "since its first byte", within(r.elapsed - r.wroteAt[1], 1500, 3500));
   server.close();
 }
 {

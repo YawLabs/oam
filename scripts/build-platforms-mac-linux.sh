@@ -803,6 +803,7 @@ case "$MODE" in
       remote_step gate
       remote_step test
       remote_step conformance
+      collect_follow_ups "$STAGE_DIR/logs/conformance.log" linux-x64
       # The one place the Linux node-suite ratchet gates.
       remote_step node-suite
     fi
