@@ -24,6 +24,34 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
 
 ## [Unreleased]
 
+## [0.23.1] - 2026-12-02
+
+### Fixed
+
+- **On Linux and macOS, a timer armed from an fs, `dns.lookup` or zlib callback orders its
+  ticks and immediates as node does.** When such a callback arms a short timer and allocates
+  enough to trigger a scavenge, node runs the V8 task the scavenge posts in the same poll
+  phase, and closing that task's callback scope drains the pending ticks, so the timer's
+  `setImmediate` runs before its later `process.nextTick` callbacks. oam ran the task after
+  the timer and printed the tick first. V8 tasks posted from a threadpool-class completion
+  (fs, `dns.lookup` and `dns.lookupService`, async zlib and zstd) now run right after that
+  callback on unix. Socket, signal and child-process callbacks and every Windows completion
+  keep their order, which already matched node. Conformance case 690 now matches node in all
+  20 cells on linux-x64 and darwin-arm64, 200 runs each. (#503)
+
+**Release and CI scripts**
+
+- **A release no longer leaves oamjs.org on the previous version.** v0.23.0 shipped with the
+  downloads page still on v0.22.0: the site step runs after the release is public and skipped
+  the site because the security post had been reworded, and nothing said so until the final
+  live check. `scripts/release-local.sh`'s preflight, before the bump and the tag, now fails on
+  each condition that makes the site step skip: no oamjs.org checkout (`OAM_SKIP_SITE_CHECK=1`
+  releases without it), a checkout off main, dirty under `public/`, or with commits origin lacks
+  (a checkout that is only behind is fast-forwarded), no logged-in and linked netlify CLI, or
+  pages that the site's `refresh-downloads.sh --check` cannot retag. The site step itself now
+  fast-forwards a checkout that fell behind origin during the release instead of skipping it.
+  (#519)
+
 ## [0.23.0] - 2026-12-01
 
 ### Changed
@@ -6942,7 +6970,8 @@ releases.
 - The `fork` prewarm pool warms lazily, on first `fork()`.
 - `io_uring` read chunks grow from 64 KiB to 4 MiB, fixing large-file reads.
 
-[Unreleased]: https://github.com/YawLabs/oam/compare/v0.23.0...HEAD
+[Unreleased]: https://github.com/YawLabs/oam/compare/v0.23.1...HEAD
+[0.23.1]: https://github.com/YawLabs/oam/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/YawLabs/oam/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/YawLabs/oam/compare/v0.21.1...v0.22.0
 [0.21.2]: https://github.com/YawLabs/oam/compare/v0.21.1...v0.21.2
