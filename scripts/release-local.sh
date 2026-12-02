@@ -106,8 +106,14 @@
 #                           unless OAM_SKIP_MAC=1 and OAM_SKIP_LINUX=1
 #   OAM_SITE_DIR=<path>     the oamjs.org checkout the site step commits,
 #                           pushes and prod-deploys from (default
-#                           ../oamjs.org); it must be on main and level with
-#                           origin/main, or the site step is skipped
+#                           ../oamjs.org). The preflight requires it on main,
+#                           clean under public/, level with origin/main (it
+#                           fast-forwards a checkout that is only behind) and
+#                           its pages retaggable (refresh-downloads.sh
+#                           --check) -- the conditions the site step needs
+#   OAM_SKIP_SITE_CHECK=1   release without that preflight check (no site
+#                           checkout on this box, say); the site step after
+#                           publish then skips with a warning on any of them
 #   OAM_RELEASE_LEG_ATTEMPTS=2
 #                           run the local gate and each remote leg up to N
 #                           times (default 1 = fail-closed). Transient leg
@@ -1027,6 +1033,76 @@ assert_release_unpublished "preflight"
     || fail ".cargo/rusty_v8-assets.sha256 does not pin every v$v8_mirror_ver asset oam_v8 publishes (missing names above) -- regenerate it with scripts/v8-asset-digests.sh $v8_mirror_ver and commit it"
   ok "every v$v8_mirror_ver asset oam_v8 publishes (${#v8_pin_triples[@]} triples) has a pinned SHA-256"
 }
+
+# The oamjs.org checkout the site step publishes from. That step runs after
+# the release is public, and it SKIPS with only a warning when the checkout is
+# off main, dirty under public/, not level with origin/main, or its pages
+# cannot be retagged -- so each of those left the site advertising the previous
+# release, noticed only by the live check at the very end. v0.23.0 went out that
+# way: a blog edit had reworded the security post's retag anchor, and
+# refresh-downloads.sh refused the retag after the release was live. All of it
+# is checked here, before anything is bumped or tagged. The site step keeps its
+# own checks: hours pass between here and there.
+# site_bring_level <site-dir> -- 0 when the checkout's HEAD is origin/main,
+# fast-forwarding it there first when it is only BEHIND (what an operator would
+# do; git refuses a fast-forward that would overwrite local changes). 1 when
+# origin cannot be fetched or read, or HEAD has commits origin/main lacks --
+# those are a human's call: the deploy would carry commits origin does not
+# have. Never exits: the site step calls it after the release is live, where a
+# failure must warn and fall through. Used by the preflight and by the site
+# step, hours apart -- a blog post pushed to the site meanwhile no longer makes
+# the site step skip.
+site_bring_level() {
+  local head origin
+  git -C "$1" fetch -q origin main 2>/dev/null || return 1
+  origin="$(git -C "$1" rev-parse --verify --quiet origin/main)" || return 1
+  head="$(git -C "$1" rev-parse HEAD 2>/dev/null)" || return 1
+  [ "$head" = "$origin" ] && return 0
+  git -C "$1" merge-base --is-ancestor HEAD origin/main 2>/dev/null || return 1
+  git -C "$1" merge -q --ff-only origin/main >/dev/null 2>&1 || return 1
+  ok "fast-forwarded $1 to origin/main (${origin:0:12})"
+}
+
+# site_preflight -- fails the release, or returns ready (SITE_DIR set).
+site_preflight() {
+  local site_pf_branch site_pf_dirty site_pf_out
+  if [ "${OAM_SKIP_SITE_CHECK:-0}" = "1" ]; then
+    warn "OAM_SKIP_SITE_CHECK=1 -- $SITE_DIR not checked; the site step after publish skips the site on any problem, leaving it on the previous release"
+  elif [ ! -d "$SITE_DIR/public" ]; then
+    fail "no oamjs.org checkout at $SITE_DIR -- the site step would skip it and https://oamjs.org/downloads/ would stay on the previous release. Clone YawLabs/oamjs.org there or set OAM_SITE_DIR (OAM_SKIP_SITE_CHECK=1 releases without the site). Nothing has been bumped or tagged"
+  else
+    site_pf_branch="$(git -C "$SITE_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null)" || site_pf_branch=""
+    [ "$site_pf_branch" = "main" ] \
+      || fail "$SITE_DIR is on '${site_pf_branch:-<unreadable>}', not main -- the site step would skip it. Switch it to main (git -C \"$SITE_DIR\" switch main) and re-run. Nothing has been bumped or tagged"
+    site_pf_dirty="$(git -C "$SITE_DIR" status --porcelain --untracked-files=all -- public)" \
+      || fail "could not read git status in $SITE_DIR. Nothing has been bumped or tagged"
+    if [ -n "$site_pf_dirty" ]; then
+      printf '%s\n' "$site_pf_dirty" | sed 's/^/        /' >&2
+      fail "$SITE_DIR has uncommitted changes under public/ (above) -- the site step commits and deploys ALL of public/, so they would go live with the release pages. Commit and push them, or discard them, then re-run. Nothing has been bumped or tagged"
+    fi
+    site_bring_level "$SITE_DIR" \
+      || fail "$SITE_DIR's main is not level with origin/main and cannot be fast-forwarded to it (it has commits origin lacks, or origin could not be fetched) -- the site step would skip it. Push or reconcile them, then re-run. Nothing has been bumped or tagged"
+    # The deploy is the step that makes any of it live: without the CLI, or
+    # logged out, or with the checkout not linked to its Netlify project, the
+    # site step commits and pushes the new pages and then only warns that the
+    # deploy failed -- the live site stays on the previous release.
+    command -v netlify >/dev/null 2>&1 \
+      || fail "no netlify CLI on PATH -- the site step deploys oamjs.org with 'netlify deploy --prod'. Install it (npm i -g netlify-cli) and log in, then re-run. Nothing has been bumped or tagged"
+    site_pf_out="$(cd "$SITE_DIR" && netlify status 2>&1)" && grep -q 'Project Id' <<<"$site_pf_out" \
+      || fail "'netlify status' in $SITE_DIR does not show a logged-in user and a linked project -- the site step's deploy would fail after the release is public. Run 'netlify login' (and 'netlify link' in $SITE_DIR), then re-run. Nothing has been bumped or tagged"
+    [ -x "$SITE_DIR/scripts/refresh-downloads.sh" ] \
+      || fail "no executable scripts/refresh-downloads.sh in $SITE_DIR -- the site step could not regenerate the downloads page. Nothing has been bumped or tagged"
+    grep -q -- '"--check"' "$SITE_DIR/scripts/refresh-downloads.sh" \
+      || fail "$SITE_DIR/scripts/refresh-downloads.sh has no --check mode, so its pages cannot be checked before the release -- that checkout predates it; bring the site repo up to date. Nothing has been bumped or tagged"
+    if ! site_pf_out="$("$SITE_DIR/scripts/refresh-downloads.sh" --check 2>&1)"; then
+      printf '%s\n' "$site_pf_out" | sed 's/^/        /' >&2
+      fail "oamjs.org's release pages cannot be retagged (above) -- the site step's refresh would refuse them after the release is public and leave the downloads page on the previous release. Fix the page in $SITE_DIR (scripts/refresh-downloads.sh's header says what the retag needs), check it with scripts/refresh-downloads.sh --check, commit and push, then re-run. Nothing has been bumped or tagged"
+    fi
+    ok "oamjs.org checkout ready for the site step: on main, level with origin, pages retag cleanly"
+  fi
+}
+SITE_DIR="${OAM_SITE_DIR:-$REPO_DIR/../oamjs.org}"
+site_preflight
 
 # --- preflight, slow half: the build Mac, the release key, Windows signing ----
 # The mac build host, checked HERE for the reason the dirty-tree guard above
@@ -1985,15 +2061,12 @@ write_site_installers() {
 step "Publish installers + downloads page to oamjs.org"
 SITE_DIR="${OAM_SITE_DIR:-$REPO_DIR/../oamjs.org}"
 site_branch=""
-site_origin_main=""
 if [ ! -d "$SITE_DIR/public" ]; then
   warn "no site checkout at $SITE_DIR -- site NOT republished (clone YawLabs/oamjs.org, or set OAM_SITE_DIR)"
 elif ! site_branch="$(git -C "$SITE_DIR" rev-parse --abbrev-ref HEAD 2>/dev/null)" || [ "$site_branch" != "main" ]; then
   warn "$SITE_DIR is on '${site_branch:-<unreadable>}', not main -- site NOT republished (it would commit, push and deploy that branch's public/). Switch it to main and re-run the site step by hand: copy install/install.{sh,ps1} at $TAG into public/, scripts/refresh-downloads.sh $TAG, git add -A -- public, commit, push, then 'netlify deploy --prod --dir public'"
-elif ! git -C "$SITE_DIR" fetch -q origin main 2>/dev/null \
-     || ! site_origin_main="$(git -C "$SITE_DIR" rev-parse --verify --quiet origin/main)" \
-     || [ "$(git -C "$SITE_DIR" rev-parse HEAD 2>/dev/null)" != "$site_origin_main" ]; then
-  warn "$SITE_DIR's main is not level with origin/main (or origin could not be fetched) -- site NOT republished (the deploy would carry commits origin does not have, or miss ones it does). Bring it level and re-run the site step by hand: copy install/install.{sh,ps1} at $TAG into public/, scripts/refresh-downloads.sh $TAG, git add -A -- public, commit, push, then 'netlify deploy --prod --dir public'"
+elif ! site_bring_level "$SITE_DIR"; then
+  warn "$SITE_DIR's main is not level with origin/main and cannot be fast-forwarded to it (or origin could not be fetched) -- site NOT republished (the deploy would carry commits origin does not have, or miss ones it does). Bring it level and re-run the site step by hand: copy install/install.{sh,ps1} at $TAG into public/, scripts/refresh-downloads.sh $TAG, git add -A -- public, commit, push, then 'netlify deploy --prod --dir public'"
 else
   # Every command in this step is guarded, down to these copies: the release is
   # already live, so a failure here must warn and fall through to the taps, the

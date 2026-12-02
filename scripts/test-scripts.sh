@@ -10549,14 +10549,14 @@ chmod +x "$PS/bin/gh" "$PS/bin/netlify" "$PS/bin/curl"
   printf 'sh-edited-after-the-tag\n' > "$PS/repo/install/install.sh"
 } >/dev/null 2>&1
 PS_LOG="$(grep -E '^(ok|warn|fail|step)\(\)' scripts/release-local.sh)"
-PS_SITE_FNS="$(awk '/^site_refresh_reason\(\) \{$/ || /^refresh_site_downloads\(\) \{$/ || /^write_site_installers\(\) \{$/ { f = 1 } f { print } f && /^}$/ { f = 0 }' scripts/release-local.sh)"
+PS_SITE_FNS="$(awk '/^site_refresh_reason\(\) \{$/ || /^refresh_site_downloads\(\) \{$/ || /^write_site_installers\(\) \{$/ || /^site_bring_level\(\) \{$/ { f = 1 } f { print } f && /^}$/ { f = 0 }' scripts/release-local.sh)"
 PS_SITE_STEP="$(awk '/^step "Publish installers \+ downloads page to oamjs\.org"$/ { f = 1 } f { print } f && /^fi$/ { exit }' scripts/release-local.sh)"
 PS_VERIFY="$(awk '/^step "Verify oamjs\.org serves this release"$/ { f = 1 } f { print } f && /^done$/ { exit }' scripts/release-local.sh)"
 # ps_site <tag> -- a fresh site checkout (pushed to its own bare origin, its
 # installers the previous release's, a refresh-downloads.sh stub that writes
 # the downloads page), then the site step against it.
 ps_site(){
-  rm -rf "$PS/site" "$PS/site.git" "$PS/deployed"
+  rm -rf "$PS/site" "$PS/site.git" "$PS/deployed" "$PS/site-other"
   mkdir -p "$PS/site/public" "$PS/site/scripts"
   printf 'sh-previous\n' > "$PS/site/public/install.sh"; printf 'ps1-previous\n' > "$PS/site/public/install.ps1"
   printf '#!/bin/sh\nmkdir -p "$(dirname "$0")/../public/downloads"\necho "page for $1" > "$(dirname "$0")/../public/downloads/index.html"\n' > "$PS/site/scripts/refresh-downloads.sh"
@@ -10570,13 +10570,23 @@ ps_site(){
     ps_git "$PS/site" remote add origin "$PS/site.git" && ps_git "$PS/site" push -q -u origin main
   } >/dev/null 2>&1
   PS_SITE_HEAD0="$(ps_git "$PS/site" rev-parse HEAD 2>/dev/null)"
+  # PS_SITE_PUSHED_MEANWHILE=1: someone pushed to the site's origin after this
+  # checkout was level (the hours between preflight and site step).
+  if [ "${PS_SITE_PUSHED_MEANWHILE:-0}" = "1" ]; then
+    {
+      git clone -q -b main "$PS/site.git" "$PS/site-other"
+      printf 'a blog post\n' > "$PS/site-other/public/post.html"
+      ps_git "$PS/site-other" add -A && ps_git "$PS/site-other" commit -qm post && ps_git "$PS/site-other" push -q origin main
+    } >/dev/null 2>&1
+    PS_SITE_PUSHED="$(git -C "$PS/site.git" rev-parse main 2>/dev/null)"
+  fi
   PS_OUT="$(cd "$PS/repo" && GRN='' YEL='' RED='' CYA='' NC='' REPO_DIR="$PS/repo" TAG="$1" OAM_SITE_DIR="$PS/site" \
     PS_DEPLOYED="$PS/deployed" PATH="$PS/bin:$PATH" bash -c "set -euo pipefail; $PS_LOG; $PS_SITE_FNS; $PS_SITE_STEP"'
     echo "after rc=$?"' 2>&1)"
 }
 
 it "release-local post-release fixture: the three blocks were found, the tags hold what the cases assume"
-if [ -n "$PS_SITE_STEP" ] && [ -n "$PS_VERIFY" ] && [ "$(grep -c '() {$' <<<"$PS_SITE_FNS")" = "3" ] \
+if [ -n "$PS_SITE_STEP" ] && [ -n "$PS_VERIFY" ] && [ "$(grep -c '() {$' <<<"$PS_SITE_FNS")" = "4" ] \
    && grep -qF 'write_site_installers "$REPO_DIR" "$TAG" "$SITE_DIR/public"' <<<"$PS_SITE_STEP" \
    && [ "$(ps_git "$PS/repo" show v9.9.9:install/install.sh 2>/dev/null)" = "sh-at-v9.9.9" ] \
    && ! ps_git "$PS/repo" show v9.9.8:install/install.ps1 >/dev/null 2>&1; then pass; PS_OK=1
@@ -10621,6 +10631,22 @@ if [ "$PS_OK" = "1" ]; then
     fail "the two warnings are missing:$(printf '\n%s' "$PS_OUT")"
   elif ! grep -qx 'after rc=0' <<<"$PS_OUT"; then fail "fatal under set -euo pipefail:$(printf '\n%s' "$PS_OUT")"
   else pass; fi
+
+  # (c) The site's origin moved during the release (a blog post): the site step
+  # fast-forwards onto it and publishes, where it used to skip the site.
+  it "site step: a checkout only behind origin is fast-forwarded, then committed, pushed and deployed on top of it"
+  PS_SITE_PUSHED_MEANWHILE=1 ps_site v9.9.9
+  PS_HEAD="$(ps_git "$PS/site" rev-parse HEAD 2>/dev/null)"
+  if [ -z "${PS_SITE_PUSHED:-}" ] || [ "$PS_SITE_PUSHED" = "$PS_SITE_HEAD0" ]; then
+    fail "fixture: nothing was pushed to the site's origin"
+  elif [ "$(ps_git "$PS/site" rev-parse HEAD~1 2>/dev/null)" != "$PS_SITE_PUSHED" ] \
+       || [ "$(git -C "$PS/site.git" rev-parse main 2>/dev/null)" != "$PS_HEAD" ]; then
+    fail "the sync is not on top of origin's new commit, or not pushed:$(printf '\n%s' "$PS_OUT")"
+  elif ! grep -qF '[ok] fast-forwarded' <<<"$PS_OUT" || ! grep -qx 'deploy --prod --dir public' "$PS/deployed" 2>/dev/null \
+       || ! grep -qx 'after rc=0' <<<"$PS_OUT"; then
+    fail "not fast-forwarded and deployed:$(printf '\n%s' "$PS_OUT")"
+  else pass; fi
+  unset PS_SITE_PUSHED
 
   # (d) The live check. install.sh is served as the tag has it while the
   # working tree differs; install.ps1 is served as something else.
@@ -10700,6 +10726,122 @@ elif [ "$(ps_git "$PS/rc-tag" show HEAD:RECEIPT.md 2>/dev/null)" != "receipt-new
 elif ! grep -qF '[ok] landed on main: chore(release): land the conformance receipts the v9.9.9 gate rewrote' <<<"$PS_OUT" \
      || ! grep -qx 'after rc=0' <<<"$PS_OUT"; then fail "output:$(printf '\n%s' "$PS_OUT")"
 else pass; fi
+
+# =============================================================================
+group "release-local.sh -- the preflight proves the oamjs.org checkout ready for the site step"
+# =============================================================================
+# The site step runs after the release is public and SKIPS, warning only, on a
+# checkout off main, dirty under public/, not level with origin, or with pages
+# refresh-downloads.sh cannot retag -- v0.23.0 shipped with the downloads page
+# on v0.22.0 that way (a blog edit reworded the post's retag anchor).
+# site_preflight checks all of it before the bump and the tag. Read out of
+# release-local.sh verbatim and run with its real ok/warn/fail, against fixture
+# checkouts with local bare origins; refresh-downloads.sh is a stub whose
+# --check exits $SP_CHECK_RC.
+SP="$SUITE_TMP/site-pf"
+mkdir -p "$SP"
+SP_FN="$(awk '/^site_bring_level\(\) \{$/ || /^site_preflight\(\) \{$/ { f = 1 } f { print } f && /^}$/ { f = 0 }' scripts/release-local.sh)"
+# netlify is a stub: 'status' answers like a logged-in, linked checkout unless
+# SP_NETLIFY_RC says otherwise.
+mkdir -p "$SP/bin"
+printf '#!/bin/sh\n[ "${SP_NETLIFY_RC:-0}" = 0 ] || { echo "Not logged in"; exit "$SP_NETLIFY_RC"; }\necho "Project Id: fixture"\n' > "$SP/bin/netlify"
+chmod +x "$SP/bin/netlify"
+# sp_site [stub-has-check] -- a fresh site checkout on main, level with its own
+# bare origin, public/ clean.
+sp_site(){
+  rm -rf "$SP/site" "$SP/site.git" "$SP/other"
+  mkdir -p "$SP/site/public" "$SP/site/scripts"
+  printf 'page\n' > "$SP/site/public/index.html"
+  if [ "${1:-1}" = "1" ]; then
+    printf '#!/bin/sh\nif [ "$1" = "--check" ]; then echo "check said $SP_CHECK_RC"; exit "$SP_CHECK_RC"; fi\nexit 9\n' > "$SP/site/scripts/refresh-downloads.sh"
+  else
+    printf '#!/bin/sh\nexit 0\n' > "$SP/site/scripts/refresh-downloads.sh"
+  fi
+  chmod +x "$SP/site/scripts/refresh-downloads.sh"
+  {
+    git init -q --bare "$SP/site.git"
+    ps_git "$SP/site" init -q && ps_git "$SP/site" checkout -q -b main
+    ps_git "$SP/site" add -A && ps_git "$SP/site" commit -qm site
+    ps_git "$SP/site" remote add origin "$SP/site.git" && ps_git "$SP/site" push -q -u origin main
+  } >/dev/null 2>&1
+}
+# sp_run [site-dir] -- site_preflight against the fixture; SP_OUT gets all of
+# it, ending "after" only if it returned.
+sp_run(){
+  SP_OUT="$(GRN='' YEL='' RED='' CYA='' NC='' SITE_DIR="${1:-$SP/site}" SP_CHECK_RC="${SP_CHECK_RC:-0}" \
+    SP_NETLIFY_RC="${SP_NETLIFY_RC:-0}" PATH="$SP/bin:$PATH" bash -c "set -euo pipefail; $PS_LOG; $SP_FN; site_preflight; echo after" 2>&1)" || true
+}
+sp_head(){ ps_git "$SP/site" rev-parse "$1" 2>/dev/null; }
+
+it "site preflight: site_preflight was found, and runs in the preflight before the bump and the tag"
+SP_CALL="$(grep -n '^site_preflight$' scripts/release-local.sh | head -1 | cut -d: -f1)"
+SP_BUMP="$(grep -n 'bumping Cargo\.toml to' scripts/release-local.sh | head -1 | cut -d: -f1)"
+SP_TAGL="$(grep -n 'git tag -a "$TAG" -m "$TAG"' scripts/release-local.sh | head -1 | cut -d: -f1)"
+SP_PF="$(grep -n '^step "Preflight \$TAG"$' scripts/release-local.sh | head -1 | cut -d: -f1)"
+if [ "$(grep -c '() {$' <<<"$SP_FN")" != "2" ] || [ -z "$SP_CALL" ] || [ -z "$SP_BUMP" ] || [ -z "$SP_TAGL" ] || [ -z "$SP_PF" ]; then
+  fail "fn=${SP_FN:+found} call=$SP_CALL bump=$SP_BUMP tag=$SP_TAGL preflight=$SP_PF"
+elif [ "$SP_PF" -lt "$SP_CALL" ] && [ "$SP_CALL" -lt "$SP_BUMP" ] && [ "$SP_CALL" -lt "$SP_TAGL" ]; then pass
+else fail "preflight=$SP_PF call=$SP_CALL bump=$SP_BUMP tag=$SP_TAGL"; fi
+
+it "site preflight: a ready checkout passes, and --check is what ran"
+sp_site; SP_CHECK_RC=0 sp_run
+if grep -qF '[ok] oamjs.org checkout ready for the site step' <<<"$SP_OUT" && grep -qx 'after' <<<"$SP_OUT"; then pass
+else fail "output:$(printf '\n%s' "$SP_OUT")"; fi
+
+it "site preflight: pages that cannot be retagged fail the release, with the refresh script's reason"
+sp_site; SP_CHECK_RC=1 sp_run
+if grep -qF "release pages cannot be retagged" <<<"$SP_OUT" && grep -qF 'check said 1' <<<"$SP_OUT" \
+   && ! grep -qx 'after' <<<"$SP_OUT"; then pass
+else fail "output:$(printf '\n%s' "$SP_OUT")"; fi
+
+it "site preflight: a refresh-downloads.sh with no --check mode fails rather than passing unchecked"
+sp_site 0; sp_run
+if grep -qF 'has no --check mode' <<<"$SP_OUT" && ! grep -qx 'after' <<<"$SP_OUT"; then pass
+else fail "output:$(printf '\n%s' "$SP_OUT")"; fi
+
+it "site preflight: no checkout fails; OAM_SKIP_SITE_CHECK=1 lets it through with a warning"
+sp_run "$SP/nowhere"; SP_NOSITE="$SP_OUT"
+SP_OUT="$(GRN='' YEL='' RED='' CYA='' NC='' SITE_DIR="$SP/nowhere" OAM_SKIP_SITE_CHECK=1 \
+  bash -c "set -euo pipefail; $PS_LOG; $SP_FN; site_preflight; echo after" 2>&1)" || true
+if grep -qF 'no oamjs.org checkout at' <<<"$SP_NOSITE" && ! grep -qx 'after' <<<"$SP_NOSITE" \
+   && grep -qF '[warn] OAM_SKIP_SITE_CHECK=1' <<<"$SP_OUT" && grep -qx 'after' <<<"$SP_OUT"; then pass
+else fail "no site:$(printf '\n%s' "$SP_NOSITE") skipped:$(printf '\n%s' "$SP_OUT")"; fi
+
+it "site preflight: a checkout off main fails"
+sp_site; ps_git "$SP/site" checkout -q -b feature >/dev/null 2>&1; sp_run
+if grep -qF "is on 'feature', not main" <<<"$SP_OUT" && ! grep -qx 'after' <<<"$SP_OUT"; then pass
+else fail "output:$(printf '\n%s' "$SP_OUT")"; fi
+
+it "site preflight: uncommitted changes under public/ fail (the site step would deploy them)"
+sp_site; printf 'stray\n' > "$SP/site/public/stray.html"; sp_run
+if grep -qF 'uncommitted changes under public/' <<<"$SP_OUT" && grep -qF 'public/stray.html' <<<"$SP_OUT" \
+   && ! grep -qx 'after' <<<"$SP_OUT"; then pass
+else fail "output:$(printf '\n%s' "$SP_OUT")"; fi
+
+it "site preflight: a checkout only behind origin is fast-forwarded, then passes"
+sp_site
+{
+  git clone -q -b main "$SP/site.git" "$SP/other"
+  printf 'newer\n' > "$SP/other/public/index.html"
+  ps_git "$SP/other" commit -qam newer && ps_git "$SP/other" push -q origin main
+} >/dev/null 2>&1
+SP_WAS="$(sp_head HEAD)"; SP_WANT="$(git -C "$SP/site.git" rev-parse main)"; sp_run
+if [ "$SP_WAS" != "$SP_WANT" ] && [ "$(sp_head HEAD)" = "$SP_WANT" ] && grep -qF '[ok] fast-forwarded' <<<"$SP_OUT" \
+   && grep -qx 'after' <<<"$SP_OUT"; then pass
+else fail "HEAD=$(sp_head HEAD) want=$SP_WANT output:$(printf '\n%s' "$SP_OUT")"; fi
+
+it "site preflight: netlify logged out (or the checkout unlinked) fails -- the deploy would"
+sp_site; SP_NETLIFY_RC=1 sp_run
+if grep -qF "'netlify status'" <<<"$SP_OUT" && ! grep -qx 'after' <<<"$SP_OUT"; then pass
+else fail "output:$(printf '\n%s' "$SP_OUT")"; fi
+
+it "site preflight: a checkout with commits origin lacks fails, and is left as it was"
+sp_site
+{ printf 'local\n' > "$SP/site/public/index.html"; ps_git "$SP/site" commit -qam local; } >/dev/null 2>&1
+SP_WAS="$(sp_head HEAD)"; sp_run
+if grep -qF 'cannot be fast-forwarded to it' <<<"$SP_OUT" && ! grep -qx 'after' <<<"$SP_OUT" \
+   && [ "$(sp_head HEAD)" = "$SP_WAS" ]; then pass
+else fail "output:$(printf '\n%s' "$SP_OUT")"; fi
 
 # =============================================================================
 group "release-local.sh -- low-disk preflight prunes target/, not just warns"
