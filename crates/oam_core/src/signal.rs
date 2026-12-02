@@ -46,7 +46,7 @@
 //!   in libuv) and take the default. SIGTERM is accepted as a name but the
 //!   OS never produces it.
 
-use crate::{OpCompletion, OpOutcome, SIGNAL_OP_ID};
+use crate::{OpClass, OpCompletion, OpOutcome, SIGNAL_OP_ID};
 use std::sync::mpsc::Sender;
 
 // ============================================================ Unix backend
@@ -200,6 +200,7 @@ pub fn start_signal(
             let sent = tx.send(OpCompletion {
                 id: SIGNAL_OP_ID,
                 outcome: OpOutcome::Signal(nm.clone()),
+                class: OpClass::Poll,
             });
             // The receiver (op channel) is gone: the run is over, stop.
             if sent.is_err() {
@@ -544,6 +545,7 @@ fn deliver(name: &str) -> bool {
             .send(OpCompletion {
                 id: SIGNAL_OP_ID,
                 outcome: OpOutcome::Signal(name.to_string()),
+                class: OpClass::Poll,
             })
             .is_ok();
     }

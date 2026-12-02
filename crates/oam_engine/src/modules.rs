@@ -2839,6 +2839,19 @@ fn settle_received(
     tc: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>,
     completion: oam_core::OpCompletion,
 ) -> Result<(), Vec<Diagnostic>> {
+    // A V8 foreground-task wake only interrupts the loop's wait: the loop
+    // runs the queued tasks itself, each followed by its own drain. It is no
+    // callback, so it is no tick point either. Draining here ran a batch a
+    // handled throw left queued at a point where node runs nothing -- node's
+    // platform async handle with its queue already flushed calls no
+    // callback scope. A task the loop ran before this wake was read still
+    // sent it, so on unix, where a threadpool callback's tasks run at once
+    // (below), the stale wake that followed drained the batch ahead of the
+    // immediate (#503).
+    if completion.id == oam_core::PLATFORM_TASK_OP_ID {
+        return Ok(());
+    }
+    let class = completion.class;
     let completion = if let Some(state) = tc.get_slot_mut::<crate::replay::ReplayState>() {
         crate::replay::intercept_completion(state, completion)
     } else {
@@ -2855,6 +2868,23 @@ fn settle_received(
     }
     if let Some(failure) = drain_uncaught(tc) {
         return Err(failure);
+    }
+    // A threadpool op's callback (fs, dns.lookup, async zlib) on unix: node
+    // runs the V8 tasks it posted in the same poll phase, before the timers
+    // and check phases that follow (oam_core::OpClass) -- libuv's one
+    // uv__async_io pass runs the threadpool's async handle and then node's
+    // platform handle. That decides where a batch a later handled throw
+    // leaves drains: the GC task a busy-waiting fs callback posts runs here,
+    // before the timer it armed, so its callback scope has nothing to drain
+    // and the timer's batch waits for the check phase (#503; case 690's
+    // io-arm-busy cell). A poller-driven callback's tasks (a socket's 'data',
+    // a signal, a child exit) wait for the loop's next poll instead; so do
+    // both classes on Windows, where an async send is an IOCP packet the
+    // finished poll already dequeued past. Applied to every completion this
+    // misordered sockets: an Atomics.notify from a 'data' callback settled
+    // its waiter ahead of an immediate the callback queued (#501 review).
+    if cfg!(unix) && class == oam_core::OpClass::Threadpool && !entry_rejected(tc) {
+        run_platform_tasks(tc)?;
     }
     Ok(())
 }

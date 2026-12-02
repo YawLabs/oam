@@ -1734,6 +1734,73 @@ if (isMainThread) {
     assert_eq!(lines, ["finalized garbage", "worker compiled 42"]);
 }
 
+// Where a V8 foreground task an I/O callback posts runs, against an immediate
+// the same callback queued (#503). An `Atomics.notify` settles its
+// `Atomics.waitAsync` waiter through such a task, so the order of "waiter" and
+// "immediate" shows it without depending on the GC.
+//
+// node on unix runs a THREADPOOL completion's callback (fs here) and the tasks
+// it posted in one uv__async_io pass, so the waiter settles first. A socket
+// callback comes from the poller: its tasks wait for the next poll, after the
+// check phase, and the immediate comes first. On Windows both wait (an async
+// send is an IOCP packet the finished poll already dequeued past). Measured
+// 100/100 per row, node v26.13.1, on darwin-arm64, linux-x64 and win32-arm64.
+//
+// The socket row is the guard: running the tasks after EVERY unix completion,
+// as a version of #501 did, put the waiter first there.
+#[test]
+fn v8_tasks_after_threadpool_callbacks_run_in_the_same_poll_phase_on_unix() {
+    let main = write_temp(
+        "v8_tasks_io_class.mjs",
+        r#"import net from "node:net";
+import fs from "node:fs";
+const sab = new Int32Array(new SharedArrayBuffer(4));
+const out = [];
+const { async, value } = Atomics.waitAsync(sab, 0, 0);
+if (!async) throw new Error("waitAsync settled at once");
+value.then(() => out.push("waiter"));
+const fire = () => {
+  Atomics.notify(sab, 0);
+  setImmediate(() => out.push("immediate"));
+};
+process.on("exit", () => console.log(out.join("|")));
+if (process.argv[2] === "fs") {
+  fs.readFile(import.meta.filename, () => fire());
+} else {
+  const server = net.createServer((s) => s.end("x"));
+  server.listen(0, "127.0.0.1", () => {
+    const c = net.connect(server.address().port, "127.0.0.1");
+    c.on("data", () => {
+      fire();
+      c.destroy();
+      server.close();
+    });
+  });
+}
+"#,
+    );
+    let fs_order = if cfg!(unix) {
+        "waiter|immediate"
+    } else {
+        "immediate|waiter"
+    };
+    for (kind, want) in [("socket", "immediate|waiter"), ("fs", fs_order)] {
+        // A few runs each: the socket order is the one a wrong fix flips,
+        // and it must not flip on any run.
+        for _ in 0..5 {
+            let out = oam(&["--", main.to_str().unwrap(), kind]);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success(),
+                "{kind}: exit {:?}\nstdout:\n{stdout}\nstderr:\n{}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(stdout.trim(), want, "{kind} callback");
+        }
+    }
+}
+
 // ---------------------------------------------------- node: compat wave 1
 
 /// Run a script and return trimmed stdout, failing loudly on a bad exit.
