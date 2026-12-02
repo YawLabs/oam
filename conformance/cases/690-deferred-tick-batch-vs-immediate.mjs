@@ -13,10 +13,11 @@
 // cells differently on different hosts (200 runs/cell, node v26.13.1):
 //   io-arm-busy     windows "t2" first; macOS and Linux "immediate" first
 //   timer-arm-busy  "immediate" first (macOS flips a few runs in 200)
-// and oam answers io-arm-busy "t2" first on macOS and Linux as well
-// (docs/node-divergences.md #69). What decides a busy-waiting cell is a V8 GC
-// task the busy-wait posts, which node runs in its poll phase inside a callback
-// scope whose close drains the batch (#501). An earlier
+// and oam matches io-arm-busy on all three since #503 (docs/node-divergences.md
+// #69). What decides a busy-waiting cell is a V8 GC task the busy-wait posts,
+// which node runs in its poll phase inside a callback scope whose close drains
+// the batch (#501); on unix a task posted from a threadpool completion (the fs
+// callback here) runs in that same poll phase, before the timer (#503). An earlier
 // revision hardcoded the windows answers, so on macOS this case failed under
 // NODE and killed the mac leg of a release: node failed its own assertion,
 // while oam passed it. The differential compares this case's stdout between

@@ -7606,7 +7606,7 @@ fn op_zlib_async(
     let max_output = arg_max_output(scope, &args, 4);
     let finish_flush = arg_finish_flush(scope, &args, 5);
     let dictionary = arg_bytes(scope, &args, 6);
-    crate::ops::spawn_op(
+    crate::ops::spawn_threadpool_op(
         scope,
         &mut rv,
         oam_core::ops::zlib_transform(
@@ -7657,7 +7657,7 @@ fn op_zlib_stream_write(
         return;
     };
     let streams = core_runtime!(scope).zlib_streams();
-    crate::ops::spawn_op(
+    crate::ops::spawn_threadpool_op(
         scope,
         &mut rv,
         oam_core::ops::zlib_stream_write(streams, handle, chunk),
@@ -7676,7 +7676,7 @@ fn op_zlib_stream_flush(
     let handle = handle_id_arg(scope, &args, 0);
     let finish_flush = arg_finish_flush(scope, &args, 1);
     let streams = core_runtime!(scope).zlib_streams();
-    crate::ops::spawn_op(
+    crate::ops::spawn_threadpool_op(
         scope,
         &mut rv,
         oam_core::ops::zlib_stream_flush(streams, handle, finish_flush),
@@ -7700,7 +7700,7 @@ fn op_zlib_stream_params(
         Some(level.int32_value(scope).unwrap_or(-1))
     };
     let streams = core_runtime!(scope).zlib_streams();
-    crate::ops::spawn_op(
+    crate::ops::spawn_threadpool_op(
         scope,
         &mut rv,
         oam_core::ops::zlib_stream_params(streams, handle, level),
@@ -8056,7 +8056,7 @@ fn op_zstd_handle_write(
     let Some(engine) = zstd_engine(scope, handle) else {
         return;
     };
-    crate::ops::spawn_op(
+    crate::ops::spawn_threadpool_op(
         scope,
         &mut rv,
         oam_core::ops::zstd_handle_write(engine, flush, input, out_len),
@@ -8934,7 +8934,7 @@ fn op_fs_read_file(
         return;
     };
     // Always raw bytes; encodings decode JS-side (see the sync twin).
-    crate::ops::spawn_op(scope, &mut rv, oam_core::ops::fs_read_file(path));
+    crate::ops::spawn_threadpool_op(scope, &mut rv, oam_core::ops::fs_read_file(path));
 }
 
 fn op_fs_write_file(
@@ -8957,7 +8957,7 @@ fn op_fs_write_file(
     };
     let append = args.get(2).is_true();
     let mode = open_mode_arg(scope, &args, 3);
-    crate::ops::spawn_op(
+    crate::ops::spawn_threadpool_op(
         scope,
         &mut rv,
         oam_core::ops::fs_write_file(path, bytes, append, mode),
@@ -8973,7 +8973,7 @@ fn op_fs_stat(
         return;
     };
     let lstat = args.get(1).is_true();
-    crate::ops::spawn_op(scope, &mut rv, oam_core::ops::fs_stat(path, lstat));
+    crate::ops::spawn_threadpool_op(scope, &mut rv, oam_core::ops::fs_stat(path, lstat));
 }
 
 fn op_fs_fstat(
@@ -8986,7 +8986,7 @@ fn op_fs_fstat(
     let Some(file) = registered_fd(scope, &files, fd, "fstat") else {
         return;
     };
-    crate::ops::spawn_op(scope, &mut rv, oam_core::ops::fs_fstat(file));
+    crate::ops::spawn_threadpool_op(scope, &mut rv, oam_core::ops::fs_fstat(file));
 }
 
 // --------------------------------------------------------- fd-based fs ops
@@ -9075,7 +9075,7 @@ fn op_fs_fsync(
     let Some(file) = registered_fd(scope, &files, fd, "fsync") else {
         return;
     };
-    crate::ops::spawn_op(scope, &mut rv, oam_core::ops::fs_fsync(file, false));
+    crate::ops::spawn_threadpool_op(scope, &mut rv, oam_core::ops::fs_fsync(file, false));
 }
 
 fn op_fs_fdatasync(
@@ -9088,7 +9088,7 @@ fn op_fs_fdatasync(
     let Some(file) = registered_fd(scope, &files, fd, "fdatasync") else {
         return;
     };
-    crate::ops::spawn_op(scope, &mut rv, oam_core::ops::fs_fsync(file, true));
+    crate::ops::spawn_threadpool_op(scope, &mut rv, oam_core::ops::fs_fsync(file, true));
 }
 
 fn op_fs_ftruncate(
@@ -9102,7 +9102,7 @@ fn op_fs_ftruncate(
     let Some(file) = registered_fd(scope, &files, fd, "ftruncate") else {
         return;
     };
-    crate::ops::spawn_op(scope, &mut rv, oam_core::ops::fs_ftruncate(file, len));
+    crate::ops::spawn_threadpool_op(scope, &mut rv, oam_core::ops::fs_ftruncate(file, len));
 }
 
 fn op_fs_fchmod(
@@ -9116,7 +9116,7 @@ fn op_fs_fchmod(
     let Some(file) = registered_fd(scope, &files, fd, "fchmod") else {
         return;
     };
-    crate::ops::spawn_op(scope, &mut rv, oam_core::ops::fs_fchmod(file, mode));
+    crate::ops::spawn_threadpool_op(scope, &mut rv, oam_core::ops::fs_fchmod(file, mode));
 }
 
 fn op_fs_fchown(
@@ -9131,7 +9131,7 @@ fn op_fs_fchown(
     let Some(file) = registered_fd(scope, &files, fd, "fchown") else {
         return;
     };
-    crate::ops::spawn_op(scope, &mut rv, oam_core::ops::fs_fchown(file, uid, gid));
+    crate::ops::spawn_threadpool_op(scope, &mut rv, oam_core::ops::fs_fchown(file, uid, gid));
 }
 
 fn op_fs_futimes(
@@ -9145,7 +9145,7 @@ fn op_fs_futimes(
     let Some(file) = registered_fd(scope, &files, fd, "futime") else {
         return;
     };
-    crate::ops::spawn_op(
+    crate::ops::spawn_threadpool_op(
         scope,
         &mut rv,
         oam_core::ops::fs_futimes(file, atime, mtime),
@@ -9243,7 +9243,7 @@ fn op_fs_chown(
         return;
     };
     let (uid, gid) = chown_args(scope, &args);
-    crate::ops::spawn_op(
+    crate::ops::spawn_threadpool_op(
         scope,
         &mut rv,
         oam_core::ops::fs_chown(path, uid, gid, true),
@@ -9259,7 +9259,7 @@ fn op_fs_lchown(
         return;
     };
     let (uid, gid) = chown_args(scope, &args);
-    crate::ops::spawn_op(
+    crate::ops::spawn_threadpool_op(
         scope,
         &mut rv,
         oam_core::ops::fs_chown(path, uid, gid, false),
@@ -9275,7 +9275,7 @@ fn op_fs_utimes(
         return;
     };
     let (atime, mtime) = utime_args(scope, &args, 1);
-    crate::ops::spawn_op(
+    crate::ops::spawn_threadpool_op(
         scope,
         &mut rv,
         oam_core::ops::fs_utimes(path, atime, mtime, true),
@@ -9292,7 +9292,7 @@ fn op_fs_lutimes(
         return;
     };
     let (atime, mtime) = utime_args(scope, &args, 1);
-    crate::ops::spawn_op(
+    crate::ops::spawn_threadpool_op(
         scope,
         &mut rv,
         oam_core::ops::fs_utimes(path, atime, mtime, false),
@@ -9308,7 +9308,7 @@ fn op_fs_lchmod(
         return;
     };
     let mode = args.get(1).uint32_value(scope).unwrap_or(0o644);
-    crate::ops::spawn_op(scope, &mut rv, oam_core::ops::fs_lchmod(path, mode));
+    crate::ops::spawn_threadpool_op(scope, &mut rv, oam_core::ops::fs_lchmod(path, mode));
 }
 
 fn op_fs_chown_sync(
@@ -9420,7 +9420,7 @@ fn op_fs_statfs(
     let Some(path) = fs_path_arg(scope, &args, 0, FsAccess::Read, "statfs requires a path") else {
         return;
     };
-    crate::ops::spawn_op(scope, &mut rv, oam_core::ops::fs_statfs(path));
+    crate::ops::spawn_threadpool_op(scope, &mut rv, oam_core::ops::fs_statfs(path));
 }
 
 fn op_fs_readdir(
@@ -9432,7 +9432,7 @@ fn op_fs_readdir(
     let Some(path) = scandir_path_arg(scope, &args, raw, "readdir requires a path") else {
         return;
     };
-    crate::ops::spawn_op(scope, &mut rv, oam_core::ops::fs_readdir(path, raw));
+    crate::ops::spawn_threadpool_op(scope, &mut rv, oam_core::ops::fs_readdir(path, raw));
 }
 
 fn op_fs_mkdir(
@@ -9445,7 +9445,7 @@ fn op_fs_mkdir(
     };
     let recursive = args.get(1).is_true();
     let mode = dir_mode_arg(scope, &args, 2);
-    crate::ops::spawn_op(
+    crate::ops::spawn_threadpool_op(
         scope,
         &mut rv,
         oam_core::ops::fs_mkdir(path, recursive, mode),
@@ -9462,7 +9462,7 @@ fn op_fs_rm(
     };
     let recursive = args.get(1).is_true();
     let force = args.get(2).is_true();
-    crate::ops::spawn_op(scope, &mut rv, oam_core::ops::fs_rm(path, recursive, force));
+    crate::ops::spawn_threadpool_op(scope, &mut rv, oam_core::ops::fs_rm(path, recursive, force));
 }
 
 fn op_fs_rename(
@@ -9480,7 +9480,7 @@ fn op_fs_rename(
     let Some(to) = fs_path_of(scope, to, FsAccess::Write) else {
         return;
     };
-    crate::ops::spawn_op(scope, &mut rv, oam_core::ops::fs_rename(from, to));
+    crate::ops::spawn_threadpool_op(scope, &mut rv, oam_core::ops::fs_rename(from, to));
 }
 
 fn op_fs_copy_file(
@@ -9500,7 +9500,7 @@ fn op_fs_copy_file(
     let Some(to) = fs_path_of(scope, to, FsAccess::Write) else {
         return;
     };
-    crate::ops::spawn_op(
+    crate::ops::spawn_threadpool_op(
         scope,
         &mut rv,
         oam_core::ops::fs_copy_file(from, to, copy_mode),
@@ -9515,7 +9515,7 @@ fn op_fs_unlink(
     let Some(path) = fs_path_arg(scope, &args, 0, FsAccess::Write, "unlink requires a path") else {
         return;
     };
-    crate::ops::spawn_op(scope, &mut rv, oam_core::ops::fs_unlink(path));
+    crate::ops::spawn_threadpool_op(scope, &mut rv, oam_core::ops::fs_unlink(path));
 }
 
 fn op_fs_access(
@@ -9527,7 +9527,7 @@ fn op_fs_access(
         return;
     };
     let mode = args.get(1).int32_value(scope).unwrap_or(0);
-    crate::ops::spawn_op(scope, &mut rv, oam_core::ops::fs_access(path, mode));
+    crate::ops::spawn_threadpool_op(scope, &mut rv, oam_core::ops::fs_access(path, mode));
 }
 
 fn op_fs_realpath(
@@ -9539,7 +9539,7 @@ fn op_fs_realpath(
     else {
         return;
     };
-    crate::ops::spawn_op(scope, &mut rv, oam_core::ops::fs_realpath(path));
+    crate::ops::spawn_threadpool_op(scope, &mut rv, oam_core::ops::fs_realpath(path));
 }
 
 fn op_fs_mkdtemp(
@@ -9554,7 +9554,7 @@ fn op_fs_mkdtemp(
     if !check_fs_as_given(scope, &template, FsAccess::Write) {
         return;
     }
-    crate::ops::spawn_op(scope, &mut rv, oam_core::ops::fs_mkdtemp(template));
+    crate::ops::spawn_threadpool_op(scope, &mut rv, oam_core::ops::fs_mkdtemp(template));
 }
 
 fn op_fs_symlink(
@@ -9585,7 +9585,7 @@ fn op_fs_symlink(
     let Some(path) = fs_path_of(scope, link, FsAccess::Write) else {
         return;
     };
-    crate::ops::spawn_op(
+    crate::ops::spawn_threadpool_op(
         scope,
         &mut rv,
         oam_core::ops::fs_symlink(stored, kind, probe, path),
@@ -9601,7 +9601,7 @@ fn op_fs_readlink(
     else {
         return;
     };
-    crate::ops::spawn_op(scope, &mut rv, oam_core::ops::fs_readlink(path));
+    crate::ops::spawn_threadpool_op(scope, &mut rv, oam_core::ops::fs_readlink(path));
 }
 
 /// The existing path of a hard link, checked for read AND write, as node's
@@ -9632,7 +9632,7 @@ fn op_fs_link(
     let Some(new_path) = fs_path_of(scope, new_path, FsAccess::Write) else {
         return;
     };
-    crate::ops::spawn_op(scope, &mut rv, oam_core::ops::fs_link(existing, new_path));
+    crate::ops::spawn_threadpool_op(scope, &mut rv, oam_core::ops::fs_link(existing, new_path));
 }
 
 fn op_fs_chmod(
@@ -9644,7 +9644,7 @@ fn op_fs_chmod(
         return;
     };
     let mode = args.get(1).uint32_value(scope).unwrap_or(0o644);
-    crate::ops::spawn_op(scope, &mut rv, oam_core::ops::fs_chmod(path, mode));
+    crate::ops::spawn_threadpool_op(scope, &mut rv, oam_core::ops::fs_chmod(path, mode));
 }
 
 fn op_fs_symlink_sync(
@@ -9882,7 +9882,7 @@ fn op_fs_open(
         return;
     };
     let files = core_runtime!(scope).files();
-    crate::ops::spawn_op(
+    crate::ops::spawn_threadpool_op(
         scope,
         &mut rv,
         oam_core::ops::fs_open(files, path, flags, mode),
@@ -9916,7 +9916,7 @@ fn op_fs_read_chunk(
     // Resolved here, at the call: the number may be closed and reissued to
     // another file before the read runs (see `fs_read_chunk_of`).
     let file = oam_core::registered_file(&files, handle);
-    crate::ops::spawn_op(
+    crate::ops::spawn_threadpool_op(
         scope,
         &mut rv,
         oam_core::ops::fs_read_chunk_of(file, len, position),
@@ -9939,7 +9939,7 @@ fn op_fs_write_chunk(
     let files = core_runtime!(scope).files();
     // Resolved at the call, as op_fs_read_chunk does.
     let file = oam_core::registered_file(&files, handle);
-    crate::ops::spawn_op(
+    crate::ops::spawn_threadpool_op(
         scope,
         &mut rv,
         oam_core::ops::fs_write_chunk_of(file, bytes, position),
@@ -11736,7 +11736,7 @@ fn op_dns_lookup(
     // node's GetAddrInfo hands getaddrinfo the UTS #46 ToASCII form.
     let name = ada_url::Idna::ascii(&hostname);
 
-    crate::ops::spawn_op(
+    crate::ops::spawn_threadpool_op(
         scope,
         &mut rv,
         oam_core::dns::dns_lookup(hostname, name, family, all, flags),
@@ -11756,7 +11756,7 @@ fn op_dns_lookup_service(
         .uint32_value(scope)
         .and_then(|port| u16::try_from(port).ok())
         .unwrap_or(0);
-    crate::ops::spawn_op(
+    crate::ops::spawn_threadpool_op(
         scope,
         &mut rv,
         oam_core::dns::dns_lookup_service(address, port),

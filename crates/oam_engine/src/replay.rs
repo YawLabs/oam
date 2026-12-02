@@ -321,6 +321,7 @@ pub fn intercept_completion(state: &mut ReplayState, completion: OpCompletion) -
         return OpCompletion {
             id: completion.id,
             outcome,
+            class: completion.class,
         };
     }
     completion

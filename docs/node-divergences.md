@@ -5303,13 +5303,32 @@ first 200/200, oam `t2` first 200/200). On darwin-arm64 it is not flagged only b
 answered `t2` first in 1 of its 200 runs there; oam's answer is the same `t2` first, so it
 is the same gap.
 
-**Still divergent: `io-arm-busy` on macOS and Linux.** Matching it means running, right after
-a completion callback, the tasks it posted -- but only for threadpool-class ops (fs,
-`dns.lookup`, crypto, async zlib). For a socket, signal or child-process callback node defers
-the task to the next poll, and a review of a blanket version found it flips orders oam matches
-today (an `Atomics.notify` from a socket callback ahead of a `setImmediate`). oam's op
-completions do not record which kind they are; the fix needs that bit set at each of the ~120
-dispatch sites in `node_ops.rs` and `ops.rs` (#503).
+**Fixed for `io-arm-busy`** (#503): each op completion now carries its class
+(`oam_core::OpClass`), set at dispatch. The ops node runs on its libuv threadpool -- fs,
+`dns.lookup` / `dns.lookupService`, async zlib and zstd, `readTextFile` -- go through
+`spawn_threadpool_op` (40 sites); every other op stays poller-class. On unix the loop runs the
+V8 tasks a threadpool completion's callback posted right after it, as libuv's single
+`uv__async_io` pass does; socket, signal and child-process callbacks, and every callback on
+Windows, leave them for the next poll as before. A second change was needed: the wake a posted
+task sends was itself treated as a callback and drained the tick queue when the loop read it,
+after the timer, so it drained the batch even once the task had already run. A wake is no tick
+point now. (oam's crypto callbacks never reach the op channel -- they derive on the JS thread
+and queue the callback -- so they are not in the threadpool class.)
+
+Re-measured 200x per cell per runtime, node v26.13.1, after #503:
+
+| host | `io-arm-busy` node / oam | divergent cells |
+|---|---|---|
+| darwin-arm64 | `immediate` 200/200 / `immediate` 200/200 | none |
+| linux-x64 | `immediate` 200/200 / `immediate` 200/200 | none |
+| win32-arm64 | `t2` 200/200 / `t2` 200/200 | `timer-arm-busy` (an oam variant, 2/200; 1/400 on re-measure, where node gave 0/400 -- already in the table before #503 at 4/200) |
+
+The socket/threadpool split is pinned without the GC by an e2e
+(`v8_tasks_after_threadpool_callbacks_run_in_the_same_poll_phase_on_unix`): an
+`Atomics.notify` settles its `waitAsync` waiter through a V8 task, so a notify plus a
+`setImmediate` from a socket `'data'` callback puts `immediate` first everywhere, and from an
+fs callback puts `waiter` first on unix and `immediate` first on Windows -- node v26.13.1
+100/100 per row on darwin-arm64, linux-x64 and win32-arm64.
 
 The 20-cell matrix as measured before the fix:
 

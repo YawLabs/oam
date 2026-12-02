@@ -123,6 +123,7 @@ impl LoopWaker {
         let _ = self.0.send(OpCompletion {
             id: PLATFORM_TASK_OP_ID,
             outcome: OpOutcome::Done,
+            class: OpClass::Poll,
         });
     }
 }
@@ -457,10 +458,38 @@ impl OpOutcome {
     }
 }
 
+/// Where node would have run an op, which decides when the V8 foreground
+/// tasks its completion callback posts get to run (#503).
+///
+/// On unix, libuv delivers a threadpool request's completion through an
+/// async handle (`wq_async`), and runs every async handle in one
+/// `uv__async_io` pass -- the threadpool's before node's platform
+/// `flush_tasks_` handle. So a V8 task the completion callback posted (the
+/// GC task a busy-wait's allocations post) runs in the same poll phase,
+/// right after the callback, inside an `InternalCallbackScope`. A socket,
+/// signal or child-process callback comes from an epoll/kqueue event
+/// instead: the async fd is read only at the next poll, after the timers
+/// and check phases. On Windows every async send is an IOCP packet the
+/// finished poll already dequeued past, so both classes behave like the
+/// second one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum OpClass {
+    /// Driven by the OS event poller in node (sockets, pipes, timers,
+    /// signals, child processes, c-ares resolves), or a wake that is no op
+    /// at all.
+    #[default]
+    Poll,
+    /// Run on node's libuv threadpool: fs, `dns.lookup` and
+    /// `dns.lookupService`, async zlib.
+    Threadpool,
+}
+
 #[derive(Debug)]
 pub struct OpCompletion {
     pub id: OpId,
     pub outcome: OpOutcome,
+    /// Set at dispatch ([`CoreRuntime::spawn_threadpool_op`]).
+    pub class: OpClass,
 }
 
 /// Live streaming response bodies, keyed by handle. A std (not tokio)
@@ -1797,6 +1826,24 @@ impl CoreRuntime {
     where
         F: Future<Output = OpOutcome> + Send + 'static,
     {
+        self.spawn_op_of(OpClass::Poll, op)
+    }
+
+    /// [`Self::spawn_op`] for an op node runs on its libuv threadpool (fs,
+    /// `dns.lookup`, async zlib): its completion carries
+    /// [`OpClass::Threadpool`], which the engine's loop reads to decide when
+    /// the V8 tasks its callback posts run (#503).
+    pub fn spawn_threadpool_op<F>(&mut self, op: F) -> OpId
+    where
+        F: Future<Output = OpOutcome> + Send + 'static,
+    {
+        self.spawn_op_of(OpClass::Threadpool, op)
+    }
+
+    fn spawn_op_of<F>(&mut self, class: OpClass, op: F) -> OpId
+    where
+        F: Future<Output = OpOutcome> + Send + 'static,
+    {
         let id = self.next_id;
         self.next_id += 1;
         self.inflight += 1;
@@ -1816,7 +1863,7 @@ impl CoreRuntime {
                         OpOutcome::Failed(format!("panic: {msg}"))
                     }
                 };
-                let _ = tx.send(OpCompletion { id, outcome });
+                let _ = tx.send(OpCompletion { id, outcome, class });
             });
         id
     }

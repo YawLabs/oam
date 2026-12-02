@@ -249,6 +249,20 @@ pub(crate) fn spawn_op(
     spawn_with(scope, rv, |core| core.spawn_op(op));
 }
 
+/// Like `spawn_op`, for an op node runs on its libuv threadpool: fs,
+/// `dns.lookup` / `dns.lookupService`, async zlib. On unix the loop runs the
+/// V8 tasks its settling posts before anything else, as libuv's single
+/// `uv__async_io` pass does (`oam_core::OpClass`, #503). Not for sockets,
+/// pipes, child processes, c-ares resolves or timers: node delivers those
+/// from the poller, and their tasks wait for the next poll.
+pub(crate) fn spawn_threadpool_op(
+    scope: &mut v8::PinScope<'_, '_>,
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+    op: impl Future<Output = OpOutcome> + Send + 'static,
+) {
+    spawn_with(scope, rv, |core| core.spawn_threadpool_op(op));
+}
+
 /// Like `spawn_op`, but the op belongs to a handle JS can `ref()` /
 /// `unref()` -- a socket's read, a server's accept, the stdin read: it keeps
 /// the event loop alive only while the handle is referenced, and the runtime
@@ -356,7 +370,7 @@ fn op_read_text_file(
         crate::node_ops::throw_permission_denied(scope, &denial);
         return;
     }
-    spawn_op(scope, &mut rv, oam_core::ops::read_text_file(path));
+    spawn_threadpool_op(scope, &mut rv, oam_core::ops::read_text_file(path));
 }
 
 fn op_fetch(
