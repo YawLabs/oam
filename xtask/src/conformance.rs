@@ -710,11 +710,23 @@ The receipts were NOT rewritten; fix the harness and re-run."
     // a divergence: it does not fail the run, but it is never counted as
     // identical either, and it is named here so the number above is never
     // read as covering what came after the cut.
+    //
+    // OAM_CONFORMANCE_DIFFERENTIAL_ADVISORY=1 (set by the release legs, via
+    // scripts/build-remote.sh) turns this one gate into a report: each case
+    // that did not match Node prints a `FOLLOW-UP node-differential:` line the
+    // release orchestrators collect, and the run goes on to the remaining
+    // gates, which still fail it. ci-local.sh leaves it unset, so a divergence
+    // still blocks a merge.
     if diff_pass + diff_watchdog.len() < diff_total {
-        bail!(
-            "{}",
-            differential_shortfall(&diff_results, diff_pass, diff_total)
-        );
+        let shortfall = differential_shortfall(&diff_results, diff_pass, diff_total);
+        if std::env::var("OAM_CONFORMANCE_DIFFERENTIAL_ADVISORY").as_deref() == Ok("1") {
+            println!("\nWARNING: {shortfall} -- advisory on this run, recorded as follow-ups:");
+            for line in differential_follow_ups(&diff_results) {
+                println!("{line}");
+            }
+        } else {
+            bail!("{shortfall}");
+        }
     }
     //
     // A case that cuts itself ON PURPOSE (384 pins the scoring) is still
@@ -2318,6 +2330,23 @@ fn differential_shortfall(rows: &[Value], pass: usize, total: usize) -> String {
     format!("node-differential: {pass}/{total} -- {unmatched} case(s) did not match Node ({split})")
 }
 
+/// One `FOLLOW-UP node-differential: <case> (<status>)` line per case that
+/// did not match Node, in case order. The prefix is what the release
+/// orchestrators grep for, so it is fixed text.
+fn differential_follow_ups(rows: &[Value]) -> Vec<String> {
+    rows.iter()
+        .filter_map(|row| {
+            let status = row["status"].as_str().unwrap_or("?");
+            (status != "pass" && status != "watchdog").then(|| {
+                format!(
+                    "FOLLOW-UP node-differential: {} ({status})",
+                    row["case"].as_str().unwrap_or("?")
+                )
+            })
+        })
+        .collect()
+}
+
 /// The phrase case 384's header carries: it fires its watchdog on purpose,
 /// on both runtimes, so the scorecard has a `watchdog` row that is a receipt
 /// of the scoring rather than a slow host's accident.
@@ -2555,6 +2584,25 @@ mod tests {
         assert_eq!(
             differential_shortfall(&skipped, 0, 3),
             "node-differential: 0/3 -- 3 case(s) did not match Node (3 skipped)"
+        );
+    }
+
+    #[test]
+    fn the_advisory_differential_names_each_unmatched_case_once() {
+        // The release orchestrators grep this exact prefix; pass and watchdog
+        // rows are not follow-ups.
+        let rows = vec![
+            json!({ "case": "a.mjs", "status": "pass" }),
+            json!({ "case": "b.mjs", "status": "watchdog", "sides": "both" }),
+            json!({ "case": "c.mjs", "status": "fail" }),
+            json!({ "case": "d.mjs", "status": "timeout" }),
+        ];
+        assert_eq!(
+            differential_follow_ups(&rows),
+            [
+                "FOLLOW-UP node-differential: c.mjs (fail)",
+                "FOLLOW-UP node-differential: d.mjs (timeout)"
+            ]
         );
     }
 

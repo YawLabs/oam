@@ -146,3 +146,22 @@ kill_proc_tree() {
   wait "$pid" 2>/dev/null || true
   return 0
 }
+
+# collect_follow_ups <log> <leg>: the conformance step on a release leg runs
+# the node-differential gate as advisory (scripts/build-remote.sh
+# run_conformance), so a case that did not match Node leaves a
+# `FOLLOW-UP node-differential: <case> (<status>)` line in the leg's log
+# instead of failing the leg. Echo each as a warning and, when release-local.sh
+# exported OAM_RELEASE_FOLLOW_UPS, append "<leg>: <line>" there so the run
+# lists them at its end. Prints nothing and returns 0 when there are none.
+collect_follow_ups() {
+  local log="$1" leg="$2" line
+  [ -f "$log" ] || return 0
+  while IFS= read -r line; do
+    line="${line%$'\r'}"
+    echo "  [warn] $leg: $line -- not holding the release" >&2
+    if [ -n "${OAM_RELEASE_FOLLOW_UPS:-}" ]; then
+      printf '%s: %s\n' "$leg" "$line" >> "$OAM_RELEASE_FOLLOW_UPS"
+    fi
+  done < <(grep -a '^FOLLOW-UP ' "$log" || true)
+}

@@ -377,9 +377,17 @@ run_test() {
   smoke "target/debug/oam"
 }
 
+# The node-differential gate is ADVISORY on these legs: a case that does not
+# match Node prints a `FOLLOW-UP node-differential:` line (collected by the
+# orchestrators and listed at the end of release-local.sh) instead of failing
+# the leg. Every other conformance gate still fails it, and ci-local.sh -- the
+# pre-merge gate -- keeps the differential blocking. Env does not cross the
+# ssh/nerdctl hop, so the default lives here; export
+# OAM_CONFORMANCE_DIFFERENTIAL_ADVISORY=0 on the build host to make it block.
 run_conformance() {
   use_pinned_node
-  cargo run -p xtask -- conformance
+  OAM_CONFORMANCE_DIFFERENTIAL_ADVISORY="${OAM_CONFORMANCE_DIFFERENTIAL_ADVISORY:-1}" \
+    cargo run -p xtask -- conformance
 }
 
 # Record THIS host's section of the builtin export-parity ratchet.

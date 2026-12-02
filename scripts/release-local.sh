@@ -431,6 +431,15 @@ RELEASE_DIR="$(mktemp -d -t oam-release-"$TAG"-XXXXXX)"
 # uploads everything in there, so the stamp stash cannot live inside it.
 STAMP_STASH="$(mktemp -d -t oam-stamps-"$TAG"-XXXXXX)"
 
+# Follow-ups the legs recorded instead of failing on: today, node-differential
+# cases that did not match Node on a leg's host (scripts/build-remote.sh runs
+# that gate as advisory on release legs; lib/host-helpers.sh
+# collect_follow_ups appends here). Outside the temp dirs so it survives the
+# run, truncated per run, and listed by release_on_exit whatever the outcome.
+export OAM_RELEASE_FOLLOW_UPS="${OAM_RELEASE_FOLLOW_UPS:-$HOME/.local/state/oam-release/follow-ups-$TAG.txt}"
+mkdir -p "$(dirname "$OAM_RELEASE_FOLLOW_UPS")"
+: > "$OAM_RELEASE_FOLLOW_UPS"
+
 # smoke <oam-binary>: ci.yml's smoke assertion, run on every staged binary
 # this box can execute (win-arm64 native; win-x64 under the OS emulation).
 smoke() {
@@ -664,6 +673,10 @@ assert_release_unpublished() {
 RELEASE_LIVE=0
 release_on_exit() {
   release_agent_stop
+  if [ -s "${OAM_RELEASE_FOLLOW_UPS:-}" ]; then
+    warn "follow-ups recorded by this run (did not hold the release; file issues for them) -- $OAM_RELEASE_FOLLOW_UPS:"
+    sed 's/^/    /' "$OAM_RELEASE_FOLLOW_UPS" >&2 || true
+  fi
   if [ "$RELEASE_LIVE" != "1" ] && [ -n "${RELEASE_DIR:-}" ]; then
     rm -f "$RELEASE_DIR/RELEASE-MANIFEST.sig"
     # The two mktemp dirs. Empty (a run that stopped before staging), they go;
