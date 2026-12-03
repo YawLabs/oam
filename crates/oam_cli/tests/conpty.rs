@@ -80,6 +80,12 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+// The guard against a run directory that inherits somebody else's project
+// files (a `package.json` or a `node_modules` above the temp dir): see
+// temp_guard.rs. This target's run dir is under the same temp dir e2e.rs's
+// is, so it refuses on the same condition.
+mod temp_guard;
+
 use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
 use windows_sys::Win32::System::Console::{COORD, ClosePseudoConsole, CreatePseudoConsole};
 use windows_sys::Win32::System::Pipes::CreatePipe;
@@ -105,8 +111,12 @@ fn write_temp(name: &str, content: &str) -> PathBuf {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
+        let dir = std::env::temp_dir().join(format!("oam-conpty-{}-{nanos}", std::process::id()));
+        // Before anything is written: refuse if a foreign project file sits
+        // above this run directory, where oam's upward lookups would find it.
+        temp_guard::assert_clean_ancestors(&dir);
         sweep_stale_run_dirs(&std::env::temp_dir());
-        std::env::temp_dir().join(format!("oam-conpty-{}-{nanos}", std::process::id()))
+        dir
     });
     let path = dir.join(name);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();

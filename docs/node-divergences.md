@@ -5644,8 +5644,13 @@ that could never be unref'd) and `fs.promises.watch` did not exist. What is left
   the watched file goes -- the re-creation and every later write report nothing (measured on
   macOS 2026-12-02, 5/5 runs, 10 s past the re-creation) -- while oam keeps watching the path
   and reports the re-creation and later writes. A file watch's renames and removals are
-  otherwise node's (one `rename`, measured on macOS 2026-12-02; on Windows a rename's two halves
-  are two events, and node's own answer there has not been measured).
+  otherwise node's (one `rename`, measured on macOS 2026-12-02). This is macOS-only: on Windows
+  ReadDirectoryChangesW reports the watched file's rename once, naming the OLD path, and the
+  watch stays rooted there, so node and oam agree exactly -- a write to the new name is silent
+  and a write to the old name is reported (measured on win32-arm64 2026-12-02 under node
+  v26.14.0 and oam 0.23.0, 5/5 runs each, deterministic; conformance case 693 asserts those
+  three rows, and prints a fixed placeholder on macOS where the two runtimes answer
+  differently).
 - **macOS uses FSEvents for a file watch too.** libuv watches a single file with kqueue.
   Both name the file; FSEvents' latency and coalescing apply.
 - **Deleting a watched directory on Windows.** node v22.22.2 reports `rename` with the

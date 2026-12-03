@@ -13,6 +13,12 @@ use std::sync::Once;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+// The guard against a run directory that inherits somebody else's project
+// files (a `package.json` or a `node_modules` above the temp dir): see
+// temp_guard.rs. These targets run oam against scripts in the temp dir, so
+// the same upward lookups apply.
+use crate::temp_guard;
+
 /// The oam binary these tests run: `OAM_WIRE_TEST_BIN` when it is set --
 /// which runs a suite against another oam build, how each test was shown to
 /// fail on the release before its fix -- otherwise the one cargo built for
@@ -63,6 +69,9 @@ impl RunDir {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let temp = std::env::temp_dir();
         SWEEP.call_once(|| sweep_stale_run_dirs(&temp));
+        // Before anything is written: refuse if a foreign project file sits
+        // above this run directory, where oam's upward lookups would find it.
+        temp_guard::assert_clean_ancestors(&temp);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()

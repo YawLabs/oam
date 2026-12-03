@@ -23,6 +23,11 @@
 
 #![cfg(windows)]
 
+// The guard against a run directory that inherits somebody else's project
+// files (a `package.json` or a `node_modules` above the temp dir): see
+// temp_guard.rs.
+mod temp_guard;
+
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -100,6 +105,9 @@ fn unique_dir() -> PathBuf {
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("oam-child-job-{}-{nanos}", std::process::id()));
+    // Refuse if a foreign project file sits above this run directory, where
+    // oam's upward lookups would find it: see temp_guard.rs.
+    temp_guard::assert_clean_ancestors(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }

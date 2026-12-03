@@ -95,6 +95,14 @@ type H2Sender = http2::SendRequest<ReqBody>;
 /// sweep is done, and a gate a deployment can silently disable is a gate
 /// that rots.
 ///
+/// Raising the Windows timer resolution instead (`timeBeginPeriod`, or a
+/// scoped high-resolution waitable timer) was considered and declined
+/// (#507); the measurements are in `docs/design/windows-timer-resolution.md`:
+/// no other per-operation timer wait is left on a hot path, node pays the
+/// same tick so raising oam's would diverge from it, and a high-resolution
+/// timer still cannot deliver a sub-millisecond wait (measured p50 1.3-1.4 ms
+/// for a 1 ms request), so it could not shrink this window either.
+///
 /// h1 only: an [`H2Entry`] carries no park time (no `parked_at`), so an h2
 /// reuse is unchanged -- gating one would add a field, not a flag. The cost
 /// falls only on a connection parked within the window. With the yielding

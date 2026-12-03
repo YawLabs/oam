@@ -607,7 +607,10 @@ mod tests {
                 assert_eq!(e.kind, WatchEventType::Rename);
                 let name = String::from_utf8(e.filename.expect("a name")).unwrap();
                 assert_eq!(name, namespaced(&root), "the namespaced watched path");
-                assert!(name.starts_with(r"\\?\"), "node names it namespaced: {name}");
+                assert!(
+                    name.starts_with(r"\\?\"),
+                    "node names it namespaced: {name}"
+                );
             }
             Ok(Note::Failed(e)) => panic!("expected a rename event, got a failure ({e})"),
             Err(e) => panic!("expected a rename event, got nothing ({e})"),
@@ -634,7 +637,9 @@ mod tests {
         );
         match rx.try_recv() {
             Ok(Note::Failed(_)) => {}
-            Ok(Note::Event(..)) => panic!("a file watch's gone directory is a failure, not an event"),
+            Ok(Note::Event(..)) => {
+                panic!("a file watch's gone directory is a failure, not an event")
+            }
             Err(e) => panic!("expected a Failed note, got nothing ({e})"),
         }
     }
