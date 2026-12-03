@@ -1,4 +1,9 @@
 # Feature sets scripts/check-vendor.sh --build compiles this crate with, one
-# per line, each warning-free. The patch touches only the Windows backend,
-# which every feature set compiles on Windows; oam uses the default set.
+# per line, each warning-free. The patch touches two backends: the Windows one
+# (src/windows.rs), which compiles on every host, and the macOS one
+# (src/fsevent.rs, item 4), which is behind `#[cfg(target_os = "macos")]` and
+# so is compiled by this probe only on a macOS host -- on the release box it
+# is the mac leg's `cargo test --workspace` that compiles it. The feature set
+# below is oam's own (notify's default), so the fsevent code is at least
+# enabled wherever the probe does run.
 "macos_fsevent"

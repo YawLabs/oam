@@ -187,6 +187,17 @@ fn event_type(kind: &EventKind) -> Option<WatchEventType> {
     }
 }
 
+/// True for a kind that unmakes or moves a name: a remove, or either half of a
+/// rename. libuv reports these as `rename` on every watch, a file watch
+/// included (measured on macOS 27.2.1 with libuv 1.53.0: removing the watched
+/// file, and renaming it, are each one `rename`).
+fn unmakes_a_name(kind: &EventKind) -> bool {
+    matches!(
+        kind,
+        EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(_))
+    )
+}
+
 fn translate(namer: &Namer, event: &notify::Event) -> Vec<WatchEvent> {
     if event.need_rescan() {
         // The OS dropped events. libuv's Windows backend reports an overflow
@@ -196,9 +207,30 @@ fn translate(namer: &Namer, event: &notify::Event) -> Vec<WatchEvent> {
             filename: None,
         }];
     }
-    let Some(kind) = event_type(&event.kind) else {
+    let Some(mut kind) = event_type(&event.kind) else {
         return Vec::new();
     };
+    // A watch on a FILE: macOS reports the watched file's own create as
+    // `change`, not `rename`. libuv's FSEvents backend clears the rename-class
+    // flags for a record whose path is the watched path itself ("Created and
+    // Removed seem to be always set, but don't make sense",
+    // src/unix/fsevents.c -- the same code in 1.52.1 and 1.53.0), and macOS
+    // sets the created flag on every record of a file, so a create, an append,
+    // a rewrite, a chmod and a touch each report one `change`.
+    //
+    // macOS ONLY. libuv's Windows backend does no such clearing:
+    // FILE_ACTION_ADDED is UV_RENAME (src/win/fs-event.c), so a watched file
+    // created on Windows is `rename`. Measured on win32-arm64 2026-12-02: node
+    // v26.14.0 reports `rename, rename, change` for a watched file deleted and
+    // recreated; with this rule platform-blind, oam reported
+    // `rename, change, change` (3 runs, deterministic).
+    if cfg!(target_os = "macos")
+        && !namer.is_dir
+        && kind == WatchEventType::Rename
+        && !unmakes_a_name(&event.kind)
+    {
+        kind = WatchEventType::Change;
+    }
     event
         .paths
         .iter()
@@ -217,8 +249,8 @@ fn translate(namer: &Namer, event: &notify::Event) -> Vec<WatchEvent> {
 /// deleted or moved (libuv: `uv__basename_r(w->path)`).
 struct Namer {
     root: PathBuf,
-    /// A directory watch (not a file's).
-    #[cfg_attr(not(windows), allow(dead_code))]
+    /// A directory watch (not a file's). A file watch's own records are
+    /// `change` however the OS flags them (see [`translate`]).
     is_dir: bool,
     /// Other spellings `notify` may report the root under: FSEvents reports
     /// real paths (`/private/var/...` for `/var/...`).
@@ -374,6 +406,70 @@ mod tests {
         );
     }
 
+    /// A file watch's `create` is a `change` on macOS and a `rename` on
+    /// Windows -- libuv clears the rename-class flags for the watched path
+    /// only in its FSEvents backend (measured on macOS 27.2.1, node v26.13.1
+    /// and libuv 1.53.0: one `change` for an append, a rewrite, a chmod and a
+    /// touch of the watched file), where Windows maps `FILE_ACTION_ADDED` to
+    /// `UV_RENAME` (measured on win32-arm64, node v26.14.0). A remove or a
+    /// rename of the watched file is `rename` on both.
+    #[test]
+    fn a_file_watch_reports_a_create_as_macos_does_and_a_removal_as_rename() {
+        let file = std::env::temp_dir().join("oam-fsw-file.txt");
+        let namer = Namer::new(&file, false);
+        let named = "oam-fsw-file.txt".to_string();
+        // libuv's Windows backend does no rename-flag clearing for a file
+        // watch, so a create there keeps the name-changing rule.
+        let create = if cfg!(target_os = "macos") {
+            WatchEventType::Change
+        } else {
+            WatchEventType::Rename
+        };
+        let creates = vec![(create, named.clone())];
+        // Everything that is not a create is a `change` on both platforms.
+        for kind in [
+            EventKind::Modify(ModifyKind::Metadata(MetadataKind::Any)),
+            EventKind::Modify(ModifyKind::Any),
+        ] {
+            assert_eq!(
+                names(&namer, kind, &[&file]),
+                vec![(WatchEventType::Change, named.clone())],
+                "{kind:?}"
+            );
+        }
+        // The create kinds: `CreateKind::File` is what notify's Windows
+        // backend emits for FILE_ACTION_ADDED, `CreateKind::Any` what it
+        // builds for a bare event.
+        for kind in [
+            EventKind::Create(CreateKind::File),
+            EventKind::Create(CreateKind::Any),
+        ] {
+            assert_eq!(names(&namer, kind, &[&file]), creates, "{kind:?}");
+        }
+        for kind in [
+            EventKind::Remove(RemoveKind::File),
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any)),
+        ] {
+            assert_eq!(
+                names(&namer, kind, &[&file]),
+                vec![(WatchEventType::Rename, named.clone())],
+                "{kind:?}"
+            );
+        }
+        // A directory watch keeps libuv's name-changing rule on every
+        // platform: a create/remove/rename is `rename`.
+        let dir = std::env::temp_dir().join("oam-fsw-dir");
+        let dir_namer = Namer::new(&dir, true);
+        assert_eq!(
+            names(
+                &dir_namer,
+                EventKind::Create(CreateKind::File),
+                &[&dir.join("a.txt")]
+            ),
+            vec![(WatchEventType::Rename, "a.txt".to_string())]
+        );
+    }
+
     /// A file watched through a symlink (`link.txt` -> `target.txt`) is named
     /// by the watched spelling when the backend reports the real path, as
     /// libuv names it by `w->path`.
@@ -424,5 +520,154 @@ mod tests {
             "Error in watcher: Error {..}".into(),
         ));
         assert_eq!(e.to_string(), "i/o error");
+    }
+
+    /// Every `notify::ErrorKind` maps to the io::Error node would report for
+    /// it: an io error passes through, a missing path is ENOENT, the watch
+    /// limit is ENOSPC (what inotify_add_watch(2) fails with, so the same code
+    /// on every platform), a generic one is the plain EIO (node never shows
+    /// notify's own Debug dump), and the two the caller cannot have asked for
+    /// are EINVAL.
+    #[test]
+    fn backend_errors_map_to_the_io_error_node_would_report() {
+        use std::io::ErrorKind;
+        let io = notify_io(notify::ErrorKind::Io(std::io::Error::from(
+            ErrorKind::PermissionDenied,
+        )));
+        assert_eq!(io.kind(), ErrorKind::PermissionDenied, "passes through");
+
+        assert_eq!(
+            notify_io(notify::ErrorKind::PathNotFound).kind(),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            notify_io(notify::ErrorKind::WatchNotFound).kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            notify_io(notify::ErrorKind::InvalidConfig(notify::Config::default())).kind(),
+            ErrorKind::InvalidInput
+        );
+        // The limit: ENOSPC on unix, its Windows spelling otherwise -- one
+        // code, `limit_error`, shared by both paths into it.
+        assert_eq!(
+            notify_io(notify::ErrorKind::MaxFilesWatch).raw_os_error(),
+            limit_error().raw_os_error()
+        );
+        #[cfg(unix)]
+        assert_eq!(
+            notify_io(notify::ErrorKind::MaxFilesWatch).raw_os_error(),
+            Some(libc::ENOSPC)
+        );
+    }
+
+    /// `forward`'s `Err` arm: a backend error the caller did not ask about is
+    /// a `Failed` note carrying the mapped io error -- the path that reaches
+    /// JS as an 'error' event. The watched directory exists here, which is
+    /// what keeps the Windows deleted-directory branch (below) out of it.
+    #[test]
+    fn a_backend_error_becomes_a_failed_note() {
+        let root = std::env::temp_dir().join("oam-fsw-forward-err");
+        std::fs::create_dir_all(&root).unwrap();
+        let namer = Namer::new(&root, true);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        forward(
+            &namer,
+            &tx,
+            Err(notify::Error::new(notify::ErrorKind::WatchNotFound)),
+        );
+        match rx.try_recv() {
+            Ok(Note::Failed(e)) => assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput),
+            Ok(Note::Event(..)) => panic!("expected a Failed note, got an event"),
+            Err(e) => panic!("expected a Failed note, got nothing ({e})"),
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Windows: a backend error for a watched DIRECTORY that is gone is node's
+    /// `rename` naming the directory by its full `\\?\` path, not a failure --
+    /// the v0.23.0 mac-leg flake's sibling on Windows, and the branch that
+    /// decides between the two shapes.
+    #[cfg(windows)]
+    #[test]
+    fn a_deleted_watched_directory_is_an_event_not_a_failure() {
+        let root = std::env::temp_dir().join("oam-fsw-forward-gone");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let namer = Namer::new(&root, true);
+        std::fs::remove_dir_all(&root).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        forward(
+            &namer,
+            &tx,
+            Err(notify::Error::new(notify::ErrorKind::WatchNotFound)),
+        );
+        match rx.try_recv() {
+            Ok(Note::Event(e, _)) => {
+                assert_eq!(e.kind, WatchEventType::Rename);
+                let name = String::from_utf8(e.filename.expect("a name")).unwrap();
+                assert_eq!(name, namespaced(&root), "the namespaced watched path");
+                assert!(name.starts_with(r"\\?\"), "node names it namespaced: {name}");
+            }
+            Ok(Note::Failed(e)) => panic!("expected a rename event, got a failure ({e})"),
+            Err(e) => panic!("expected a rename event, got nothing ({e})"),
+        }
+    }
+
+    /// The same error for a watched FILE is NOT the deleted-directory case:
+    /// node reports `EPERM` 'error' for a file whose directory goes, so the
+    /// branch must not fire on a file watch.
+    #[test]
+    fn a_gone_directory_under_a_file_watch_is_a_failure_not_an_event() {
+        let root = std::env::temp_dir().join("oam-fsw-forward-file");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("w.txt");
+        std::fs::write(&file, b"x").unwrap();
+        let namer = Namer::new(&file, false);
+        std::fs::remove_dir_all(&root).unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        forward(
+            &namer,
+            &tx,
+            Err(notify::Error::new(notify::ErrorKind::WatchNotFound)),
+        );
+        match rx.try_recv() {
+            Ok(Note::Failed(_)) => {}
+            Ok(Note::Event(..)) => panic!("a file watch's gone directory is a failure, not an event"),
+            Err(e) => panic!("expected a Failed note, got nothing ({e})"),
+        }
+    }
+
+    /// `forward`'s `Ok` arm: a notify event is translated and queued as an
+    /// event note, and one libuv never reports (an access) queues nothing.
+    #[test]
+    fn a_notify_event_becomes_an_event_note_and_an_access_note_does_not() {
+        let root = std::env::temp_dir().join("oam-fsw-forward");
+        let namer = Namer::new(&root, true);
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        forward(
+            &namer,
+            &tx,
+            Ok(notify::Event::new(EventKind::Create(CreateKind::File))
+                .add_path(root.join("a.txt"))),
+        );
+        match rx.try_recv() {
+            Ok(Note::Event(e, _)) => {
+                assert_eq!(e.kind, WatchEventType::Rename);
+                assert_eq!(e.filename.as_deref(), Some(b"a.txt".as_slice()));
+            }
+            Ok(Note::Failed(e)) => panic!("expected an Event note, got a failure ({e})"),
+            Err(e) => panic!("expected an Event note, got nothing ({e})"),
+        }
+        forward(
+            &namer,
+            &tx,
+            Ok(notify::Event::new(EventKind::Access(AccessKind::Any)).add_path(root.join("a.txt"))),
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "an access is not an event libuv reports"
+        );
     }
 }

@@ -327,34 +327,37 @@ mod tests {
             .unwrap();
         std::fs::write(dir.join("new.txt"), b"x").unwrap();
         // macOS FSEvents reports the watched directory's OWN creation (made
-        // just above) to its watcher, as `rename` + the directory's name --
-        // node delivers it too (conformance case 421, measured 2026-10-21).
-        // Skip exactly that event, and there only; anything else must name
-        // the file. On inotify or ReadDirectoryChangesW an event naming the
-        // watched directory itself would be a backend defect, and fails the
-        // assertion below. How MANY such events FSEvents delivers before the
-        // file's has not been measured on macOS (this was written on a box
-        // without one), so every one of them is skipped rather than the
-        // first alone: holding it to one would be asserting a count nobody
-        // took. The deadline still bounds the loop.
+        // just above) to its watcher, as a `rename` (or a `change`) naming the
+        // directory -- node delivers that event too (conformance case 421,
+        // measured 2026-10-21), so it is skipped, and only it: on inotify or
+        // ReadDirectoryChangesW an event naming the watched directory itself
+        // would be a backend defect and fails the assertion below. How many
+        // such events FSEvents delivers before the file's has not been
+        // measured, so every one of them is skipped rather than the first
+        // alone; the deadline still bounds the loop.
         //
-        // Either event TYPE is skipped, not `rename` alone: the v0.23.0 mac
-        // release leg (2026-12-01) failed on `change` + the directory's name.
-        // FSEvents coalesces flags into one record (ItemCreated together with
-        // ItemInodeMetaMod or ItemModified for the directory), and notify's
-        // `translate_flags` (vendor/notify-8.2.0/src/fsevent.rs) splits such a
-        // record into one event per flag -- a Create (`rename`) and a
-        // Modify (`change`) -- where libuv reports one event per record.
-        // Which flags arrive depends on timing, hence the flake.
+        // Each event is now ONE event per FSEvents record (vendored notify
+        // patch 4, measured against node on macOS 2026-12-02): the directory's
+        // own creation used to arrive as a `rename` and then a `change`, the
+        // second of which is what the v0.23.0 mac release leg died on
+        // (2026-12-01). The skip stays because the directory's own creation is
+        // still one event, carrying either type; a second look-alike would be
+        // a fresh backend defect and is not skipped.
         let own_name = dir.file_name().unwrap().as_encoded_bytes().to_vec();
         let is_own_creation = |bytes: &[u8]| bytes.len() > 1 && bytes[1..] == own_name[..];
+        let mut own_creation_skipped = false;
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let outcome =
                 rt.block_on(async { tokio::time::timeout_at(deadline, next(&registry, id)).await });
             match outcome {
                 Ok(OpOutcome::Bytes(bytes))
-                    if cfg!(target_os = "macos") && is_own_creation(&bytes) => {}
+                    if cfg!(target_os = "macos")
+                        && !own_creation_skipped
+                        && is_own_creation(&bytes) =>
+                {
+                    own_creation_skipped = true;
+                }
                 Ok(OpOutcome::Bytes(bytes)) => {
                     let needle = b"new.txt";
                     assert!(

@@ -131,6 +131,59 @@ fn translate_flags(flags: StreamFlags, precise: bool) -> Vec<Event> {
         return evs;
     }
 
+    // OAM PATCH 4 (macOS): one FSEvents record is one event, libuv's rule.
+    //
+    // uv__fsevents_event_cb (libuv, src/unix/fsevents.c) turns each record into
+    // exactly one callback: UV_RENAME when a rename-class flag is set (created,
+    // removed, renamed -- its kFSEventsRenamed), UV_CHANGE otherwise (its
+    // kFSEventsModified, or a record with no flags at all). Emitting one event
+    // per set flag instead splits a single record into two where node reports
+    // one -- measured on macOS 27.2.1 (arm64), 25 runs per cell, node v26.13.1
+    // against FSEvents' own flags:
+    //
+    //   touch a new file in a watched dir   [Created|Modified|XattrMod|IsFile]
+    //       node: one `rename`   notify: `rename` (Create) then `change`
+    //   append to an existing file          [Created|Modified|XattrMod|IsFile]
+    //       node: one `rename`   notify: `rename` then `change`
+    //   rewrite an existing file  [Created|InodeMetaMod|Modified|XattrMod|IsFile]
+    //       node: one `rename`   notify: `rename` then `change`
+    //   the watched directory's own creation (create, inode-meta, modify)
+    //       node: one `rename`   notify: `rename` and `change`
+    //
+    // The detail below is what FSEvents says about the record; libuv discards
+    // it, so oam's fs.watch discards it too -- holding any of it to its own
+    // event would be a divergence of its own. A record naming no item (a mount,
+    // a root change, an own-process flag alone) still takes the code below.
+    // See vendor/notify-8.2.0/OAM-PATCH.md.
+    //
+    // One of four shapes, because oam's fs.watch needs the same distinction
+    // libuv's flags carry. A remove and a rename are a `rename` for every
+    // watch; a create is a `rename` for a directory watch but a `change` for a
+    // file watch (libuv clears the rename-class flags for the watched path
+    // itself, and macOS sets a create flag on every record of a file); a bare
+    // modify is a `change` for both.
+    const ITEM_FLAGS: StreamFlags = StreamFlags::ITEM_CREATED
+        .union(StreamFlags::ITEM_REMOVED)
+        .union(StreamFlags::INODE_META_MOD)
+        .union(StreamFlags::ITEM_RENAMED)
+        .union(StreamFlags::ITEM_MODIFIED)
+        .union(StreamFlags::FINDER_INFO_MOD)
+        .union(StreamFlags::ITEM_CHANGE_OWNER)
+        .union(StreamFlags::ITEM_XATTR_MOD);
+    if flags.intersects(ITEM_FLAGS) {
+        let kind = if flags.intersects(StreamFlags::ITEM_REMOVED) {
+            EventKind::Remove(RemoveKind::Any)
+        } else if flags.intersects(StreamFlags::ITEM_RENAMED) {
+            EventKind::Modify(ModifyKind::Name(RenameMode::Any))
+        } else if flags.intersects(StreamFlags::ITEM_CREATED) {
+            EventKind::Create(CreateKind::Any)
+        } else {
+            EventKind::Modify(ModifyKind::Any)
+        };
+        evs.push(Event::new(kind));
+        return evs;
+    }
+
     // This is most likely a rename or a removal. We assume rename but may want
     // to figure out if it was a removal some way later (TODO). To denote the
     // special nature of the event, we add an info string.

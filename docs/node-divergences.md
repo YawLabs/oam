@@ -5625,11 +5625,27 @@ remaining events still arrive. `fs.promises.watch` is node's async generator wit
 polled the path's mtime every 100 ms (no `rename`, nothing from inside a directory, a watcher
 that could never be unref'd) and `fs.promises.watch` did not exist. What is left:
 
-- **Event granularity follows the backend, not libuv.** Where libuv folds one OS record into
-  one event, oam reports what `notify` reports: an FSEvents record flagged created and
-  modified arrives as `rename` then `change` (libuv: one `rename`). inotify and
-  ReadDirectoryChangesW map one to one. Nothing portable could rely on the count; node's own
-  counts differ by platform.
+- **One OS record is one event, as libuv's.** inotify and ReadDirectoryChangesW already map one
+  record to one event. An FSEvents record carries a set of flags, and libuv's
+  `uv__fsevents_event_cb` turns the whole record into one event -- `rename` when a
+  create/remove/rename flag is set, `change` otherwise. notify 8.2.0 instead emitted one event
+  per flag, so an ordinary write's record (`ItemCreated | ItemModified`) reached a listener as
+  `rename` then `change` where node reports one `rename`; the vendored notify is patched to
+  libuv's rule (`vendor/notify-8.2.0/src/fsevent.rs`, item 4 of its `OAM-PATCH.md`; issue #517),
+  measured against node on macOS 2026-12-02. A file watch's own records take libuv's second rule
+  too -- a create is a `change` there (libuv clears the rename-class flags for the watched path
+  itself) -- so a write to a watched file is one `change` in both. Nothing portable could rely on
+  an event count before that, and node's own counts still differ by platform.
+- **A watched file is not followed to its new name, and survives its removal.** node follows a
+  watched file: renaming `a.txt` while watching it reports `rename` naming the new name, and the
+  watcher then reports writes to that new name. oam's watcher is rooted at the path it was
+  given, so it reports `rename` naming `a.txt` and sees nothing after the rename. A file watch
+  also outlives a removal in oam and not in node: node's FSEvents (and inotify) watch ends when
+  the watched file goes -- the re-creation and every later write report nothing (measured on
+  macOS 2026-12-02, 5/5 runs, 10 s past the re-creation) -- while oam keeps watching the path
+  and reports the re-creation and later writes. A file watch's renames and removals are
+  otherwise node's (one `rename`, measured on macOS 2026-12-02; on Windows a rename's two halves
+  are two events, and node's own answer there has not been measured).
 - **macOS uses FSEvents for a file watch too.** libuv watches a single file with kqueue.
   Both name the file; FSEvents' latency and coalescing apply.
 - **Deleting a watched directory on Windows.** node v22.22.2 reports `rename` with the
