@@ -82,7 +82,7 @@ pub fn foreign_ancestor_entry(dir: &Path) -> Option<PathBuf> {
     while let Some(ancestor) = current {
         for name in FOREIGN_ENTRIES {
             let candidate = ancestor.join(name);
-            if candidate.metadata().is_ok() {
+            if candidate.symlink_metadata().is_ok() {
                 return Some(candidate);
             }
         }

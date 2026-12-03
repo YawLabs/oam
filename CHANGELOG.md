@@ -41,6 +41,14 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
 
 **Release and CI scripts**
 
+- **The e2e suite's foreign-ancestor guard walks with `lstat`, as its own documentation
+  promised.** `temp_guard::foreign_ancestor_entry` is documented to use `symlink_metadata` so
+  that a foreign entry reached through a link is still foreign state -- "the resolver would
+  follow it, and a `stat`-based walk would miss exactly the case this guard exists for" -- but
+  it called `Path::metadata`, which follows the link. A `node_modules` that is a dangling
+  symlink therefore read as absent and the walk skipped it, and the guard's own
+  `a_dangling_foreign_symlink_is_still_foreign` failed the mac leg of the v0.23.1 gate. The
+  walk now uses `symlink_metadata` for all five names; the test was already right. (#508)
 - **A release no longer leaves oamjs.org on the previous version.** v0.23.0 shipped with the
   downloads page still on v0.22.0: the site step runs after the release is public and skipped
   the site because the security post had been reworded, and nothing said so until the final
