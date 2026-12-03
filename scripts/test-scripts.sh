@@ -74,7 +74,7 @@ OPERATOR_KNOBS="OAM_SIGN_REQUIRED OAM_RELEASE_SIGNING_KEY
   OAM_SKIP_MAC_SIGN OAM_SKIP_MAC_X64 OAM_SKIP_MAC OAM_SIGNING_DIR
   OAM_MAC_HOST OAM_MAC_USER OAM_MAC_KEY
   OAM_WIN_SIGN_METADATA OAM_WIN_SIGN_PUBLISHER OAM_SKIP_WIN_SIGN OAM_WIN_SIGN_TIMEOUT
-  OAM_SKIP_WIN_X64 OAM_SKIP_LINUX OAM_SKIP_LOCAL_GATE
+  OAM_SKIP_WIN_X64 OAM_SKIP_LINUX OAM_SKIP_LOCAL_GATE OAM_SKIP_SITE_CHECK
   OAM_DRY_RUN OAM_NO_AUTO_BUMP OAM_NO_AUTO_ATTRIBUTION
   OAM_INSECURE_SKIP_SIGNATURE OAM_SKIP_PATH_SHADOW
   OAM_KEEP_VM OAM_LINUX_FAST OAM_LINUX_GLIBC_MAX OAM_LIMA_INSTANCE
@@ -9942,13 +9942,21 @@ if [ -n "$NP_PY" ]; then
   printf '#!/bin/sh\necho v9.8.7\n' > "$NP_WSTAGE/node"
   chmod +x "$NP_WSTAGE/node"
   : > "$NP_WSTAGE/node.exe"
-  ( cd "$SUITE_TMP/np-wstage" && "$NP_PY" -c 'import os, stat, sys, zipfile
+  # stderr to a log, not the terminal: a scoop/conda python prints site-packages
+  # noise (a .pth naming an editable install whose source was uninstalled) on
+  # every start, and it used to land in the gate's output as a bare line no case
+  # had said. Shown only when the writer fails, so a real error is not hidden.
+  if ( cd "$SUITE_TMP/np-wstage" && "$NP_PY" -c 'import os, stat, sys, zipfile
 z = zipfile.ZipFile(sys.argv[1], "w")
 for n in ("node", "node.exe"):
     i = zipfile.ZipInfo("node-v9.8.7-win-x64/" + n)
     i.external_attr = (stat.S_IFREG | 0o755) << 16
     z.writestr(i, open("node-v9.8.7-win-x64/" + n, "rb").read())
-z.close()' "node-v9.8.7-win-x64.zip" ) && mv "$SUITE_TMP/np-wstage/node-v9.8.7-win-x64.zip" "$NP_DIST/v9.8.7/"
+z.close()' "node-v9.8.7-win-x64.zip" ) 2>"$SUITE_TMP/np-zip.err"; then
+    mv "$SUITE_TMP/np-wstage/node-v9.8.7-win-x64.zip" "$NP_DIST/v9.8.7/"
+  else
+    cat "$SUITE_TMP/np-zip.err" >&2
+  fi
   printf '%s  node-v9.8.7-win-x64.zip\n' "$(node_sha256 "$NP_DIST/v9.8.7/node-v9.8.7-win-x64.zip")" >> "$NP_DIST/v9.8.7/SHASUMS256.txt"
   NP_OUT="$(OAM_NODE_DIST_URL="$NP_URL" OAM_NODE_CACHE="$NP_CACHE" node_pin_provision 9.8.7 win-x64 2>&1)"; NP_RC=$?
   if [ "$NP_RC" = "0" ] && [ "$NP_OUT" = "$NP_CACHE/node-v9.8.7-win-x64" ] \
