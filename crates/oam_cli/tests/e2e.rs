@@ -3,6 +3,11 @@
 use std::path::PathBuf;
 use std::process::Output;
 
+// The guard against a run directory that inherits somebody else's project
+// files (a `package.json` or a `node_modules` above the temp dir): see
+// temp_guard.rs. Included, not a test target of its own.
+mod temp_guard;
+
 fn write_temp(name: &str, content: &str) -> PathBuf {
     use std::sync::OnceLock;
     // PID alone can be recycled across runs and leave stale files behind;
@@ -13,6 +18,10 @@ fn write_temp(name: &str, content: &str) -> PathBuf {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
+        let dir = std::env::temp_dir().join(format!("oam-e2e-{}-{nanos}", std::process::id()));
+        // Before anything is written: refuse if a foreign project file sits
+        // above this run directory, where oam's upward lookups would find it.
+        temp_guard::assert_clean_ancestors(&dir);
         sweep_stale_run_dirs(&std::env::temp_dir());
         // socket_dir's directories live in /tmp on unix, which is not the
         // temp dir on macOS (/var/folders/...): sweep it too.
@@ -20,7 +29,7 @@ fn write_temp(name: &str, content: &str) -> PathBuf {
         if cfg!(unix) && tmp != std::env::temp_dir() {
             sweep_stale_run_dirs(tmp);
         }
-        std::env::temp_dir().join(format!("oam-e2e-{}-{nanos}", std::process::id()))
+        dir
     });
     let path = dir.join(name);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -39,6 +48,9 @@ fn scratch_dir(tag: &str) -> PathBuf {
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("oam-e2e-{tag}-{}-{nanos}", std::process::id()));
+    // A project root of this test's own is still under the temp dir, so the
+    // same foreign-ancestor rule applies: see temp_guard.rs.
+    temp_guard::assert_clean_ancestors(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }
@@ -185,6 +197,73 @@ fn stale_run_dir_sweep_removes_only_old_oam_e2e_directories() {
         "another prefix must be left alone, old or not"
     );
     assert!(file.is_file(), "a file must be left alone, old or not");
+}
+
+/// A throwaway directory tree of a test's own, `oam-e2e-<tag>-<pid>-<nanos>`
+/// in the temp dir, with `entries` written into its top level. The
+/// `oam-e2e-` prefix puts it under [`sweep_stale_run_dirs`], so a fixture a
+/// failed test never removed is collected by a later run; the test removes
+/// its own at the end.
+fn foreign_ancestor_fixture(tag: &str, entries: &[&str]) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!("oam-e2e-{tag}-{}-{nanos}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    for entry in entries {
+        let path = root.join(entry);
+        // `node_modules` is a directory; the rest are files.
+        if *entry == "node_modules" {
+            std::fs::create_dir_all(&path).unwrap();
+        } else {
+            std::fs::write(&path, "{}").unwrap();
+        }
+    }
+    root
+}
+
+// The real thing: this very test binary, run with its temp dir pointed at a
+// tree holding a stray `package-lock.json` (the 2026-11-29 case), must ABORT
+// before the test it was asked for runs, and say which file it found. The
+// child is this executable, so it carries the guard the suite really uses --
+// not a copy of the message. The walk, the nearest-entry order and the
+// opt-out's warning are pinned by temp_guard.rs's own tests.
+#[test]
+fn foreign_ancestor_guard_aborts_the_suite_before_any_test_runs() {
+    let root = foreign_ancestor_fixture("guard-abort", &["package-lock.json"]);
+    let exe = std::env::current_exe().expect("the test binary's own path");
+    let out = std::process::Command::new(&exe)
+        // One named test, so the child does the least it can: it reaches
+        // write_temp, and the guard stops it there.
+        .args(["--exact", "runs_javascript", "--nocapture"])
+        .env("TMPDIR", &root)
+        .env("TMP", &root)
+        .env("TEMP", &root)
+        .env_remove(temp_guard::ALLOW_ENV)
+        .output()
+        .expect("the test binary runs");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    assert!(
+        !out.status.success(),
+        "a dirty temp root must abort the suite\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("REFUSING to run the e2e suite"),
+        "the abort must say what it is refusing\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stderr.contains(&root.join("package-lock.json").display().to_string()),
+        "the abort must name the file it found\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        !stdout.contains("hello 42"),
+        "the named test must not have run: {stdout}"
+    );
+
+    std::fs::remove_dir_all(&root).unwrap();
 }
 
 /// How long any single `oam` the suite launches may take before the test that

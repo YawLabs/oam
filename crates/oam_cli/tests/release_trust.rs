@@ -15,6 +15,11 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+// The guard against a run directory that inherits somebody else's project
+// files (a `package.json` or a `node_modules` above the temp dir): see
+// temp_guard.rs.
+mod temp_guard;
+
 const FIX: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/self_update");
 const OLD: &[u8] = b"the installed oam, which must survive any failure\n";
 
@@ -75,6 +80,9 @@ impl Scene {
             "oam-self-update-bin-{name}-{}-{nanos}",
             std::process::id()
         ));
+        // Refuse if a foreign project file sits above this run directory,
+        // where oam's upward lookups would find it: see temp_guard.rs.
+        temp_guard::assert_clean_ancestors(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(exe_name()), OLD).unwrap();
         Scene { dir }
