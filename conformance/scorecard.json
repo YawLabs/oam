@@ -1,7 +1,7 @@
 {
   "schema": "oam-conformance/1",
-  "commit": "5caffca5+wip",
-  "oamVersion": "oam 0.22.0",
+  "commit": "527961c0",
+  "oamVersion": "oam 0.23.1",
   "nodeVersion": "v26.13.1",
   "host": "windows-aarch64",
   "suites": {
@@ -94,8 +94,8 @@
       "source": "web-platform-tests url/resources (vendored snapshot; see conformance/vendor/wpt/url/README.md)"
     },
     "nodeDifferential": {
-      "pass": 451,
-      "total": 452,
+      "pass": 454,
+      "total": 455,
       "cases": [
         {
           "case": "01-buffer.mjs",
@@ -1784,6 +1784,18 @@
         },
         {
           "case": "690-deferred-tick-batch-vs-immediate.mjs",
+          "status": "pass"
+        },
+        {
+          "case": "691-fs-watch-fsevents-record-count.mjs",
+          "status": "pass"
+        },
+        {
+          "case": "692-fs-watch-file-event-types.mjs",
+          "status": "pass"
+        },
+        {
+          "case": "693-fs-watch-file-rename-follow.mjs",
           "status": "pass"
         },
         {
