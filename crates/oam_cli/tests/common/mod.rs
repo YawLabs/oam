@@ -84,6 +84,9 @@ pub fn unique_dir(prefix: &str, tag: &str) -> PathBuf {
         .unwrap()
         .as_nanos();
     let dir = std::env::temp_dir().join(format!("{prefix}-{tag}-{}-{nanos}", std::process::id()));
+    // Refuse if a foreign project file sits above this run directory, where
+    // oam's upward lookups would find it: see temp_guard.rs.
+    crate::temp_guard::assert_clean_ancestors(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
 }

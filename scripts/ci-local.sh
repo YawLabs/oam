@@ -119,6 +119,15 @@
 #                            a case that flakes under load does not end a
 #                            release; a real failure fails both runs). Both
 #                            runs' output is kept under target/ci-local/.
+#   OAM_E2E_ALLOW_FOREIGN_ANCESTORS=1
+#                            run the e2e targets even when a foreign project
+#                            file (`package.json`, `package-lock.json`,
+#                            `node_modules`, `tsconfig.json`, `jsconfig.json`)
+#                            sits above their temp run directory, where oam's
+#                            upward lookups would find it. Default: the targets
+#                            REFUSE, naming the file (see
+#                            crates/oam_cli/tests/temp_guard.rs). For a host
+#                            whose temp dir genuinely sits inside a project.
 #   OAM_CI_FRESH=1           run every step: clear the step ledger first. By
 #                            default a step that already passed on EXACTLY this
 #                            tree -- HEAD, the working tree with its untracked

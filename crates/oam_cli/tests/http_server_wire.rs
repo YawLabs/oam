@@ -18,6 +18,11 @@ use std::time::Duration;
 
 mod wire_bin;
 
+// The guard against a run directory that inherits somebody else's project
+// files (a `package.json` or a `node_modules` above the temp dir): see
+// temp_guard.rs. wire_bin's RunDir calls into it.
+mod temp_guard;
+
 use wire_bin::RunDir;
 
 // The sweep removes a run directory (`wire_bin::RUN_DIR_PREFIX`, or a name

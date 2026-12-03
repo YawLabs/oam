@@ -19,6 +19,17 @@ changes that oam's `fs.watch` needs to behave as node's does
   inside the existing `handle_event` completion routine, and item 4 only reads
   the record's flags (the `unsafe` FSEvents callback around it is upstream's).
   After an edit here, `scripts/check-vendor.sh --regen` rewrites the diff.
+- **No gate runs this crate's own tests.** `translate_flags` (item 4) is a pure
+  function over `StreamFlags` and is unit-testable without a live FSEvents
+  stream, but nothing could run such a test: this directory is outside the
+  workspace, so `cargo test --workspace` never reaches it, and
+  `check-vendor.sh --build` runs `cargo check`, not `cargo test`. Running the
+  crate's tests needs its dev-dependencies (`insta`, `nix`, `tempfile`) and its
+  optional `flume`, which the workspace lockfile does not carry -- offline
+  resolution fails on `flume`'s yanked `spin 0.9.8` (measured 2026-12-02). So
+  item 4 is guarded only by conformance cases 691/692/693, which run on the
+  macOS leg. A unit test here would need `check-vendor.sh` to gain a test mode
+  with a lockfile of its own; until then it would be dead code.
 
 ## The diff
 

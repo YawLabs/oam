@@ -14,6 +14,11 @@ use std::time::{Duration, Instant};
 
 mod wire_bin;
 
+// The guard against a run directory that inherits somebody else's project
+// files (a `package.json` or a `node_modules` above the temp dir): see
+// temp_guard.rs. wire_bin's RunDir calls into it.
+mod temp_guard;
+
 use wire_bin::RunDir;
 
 /// How long one measured run may take before it is killed and the test fails

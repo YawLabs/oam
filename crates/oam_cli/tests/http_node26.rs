@@ -5,6 +5,12 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+// The guard against a run directory that inherits somebody else's project
+// files (a `package.json` or a `node_modules` above the temp dir): see
+// temp_guard.rs. This target runs oam against scripts in the temp dir, so
+// the same upward lookups apply.
+mod temp_guard;
+
 fn write_temp(name: &str, content: &str) -> PathBuf {
     use std::sync::OnceLock;
     static RUN_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -13,7 +19,12 @@ fn write_temp(name: &str, content: &str) -> PathBuf {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        std::env::temp_dir().join(format!("oam-http-node26-{}-{nanos}", std::process::id()))
+        let dir =
+            std::env::temp_dir().join(format!("oam-http-node26-{}-{nanos}", std::process::id()));
+        // Before anything is written: refuse if a foreign project file sits
+        // above this run directory, where oam's upward lookups would find it.
+        temp_guard::assert_clean_ancestors(&dir);
+        dir
     });
     let path = dir.join(name);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();

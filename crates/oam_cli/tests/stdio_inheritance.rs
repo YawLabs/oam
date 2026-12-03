@@ -37,6 +37,11 @@
 // stdio_inheritance_fds.rs.
 mod common;
 
+// The guard against a run directory that inherits somebody else's project
+// files (a `package.json` or a `node_modules` above the temp dir): see
+// temp_guard.rs. common::unique_dir calls into it.
+mod temp_guard;
+
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::Stdio;

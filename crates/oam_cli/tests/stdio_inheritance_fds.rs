@@ -61,6 +61,11 @@
 // `stdio: 'inherit'` regression are shared with stdio_inheritance.rs.
 mod common;
 
+// The guard against a run directory that inherits somebody else's project
+// files (a `package.json` or a `node_modules` above the temp dir): see
+// temp_guard.rs. common::unique_dir calls into it.
+mod temp_guard;
+
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::Ordering;
