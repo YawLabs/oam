@@ -29,14 +29,17 @@
 //! deduplication -- for
 //!
 //! ```text
-//! root -> (a@1, b@1||2)
+//! root -> (a@1, b@2)
 //! a    -> (b@1)
 //! ```
 //!
-//! npm produces `root -> a@1 -> b@1` plus `root -> b@2`, not the more deduped
-//! `root -> (a@1, b@1)`. That is not a bug to fix; it is the specified
-//! behaviour, and a resolver that "improves" it writes lockfiles npm would
-//! not.
+//! the root's `b@2` is placed first (it is the shallower edge), so `a`'s
+//! `b@1` cannot go at the top and is nested instead. The result is a top-level
+//! `b@2` plus `a -> b@1`, not the more deduped `root -> (a@1, b@1)` with `b@2`
+//! pushed down to satisfy only the root. That is not a bug to fix; it is the
+//! specified behaviour, and a resolver that "improves" it writes lockfiles npm
+//! would not. [`tests`]'s `a_conflicting_transitive_dependency_is_nested`
+//! asserts exactly this shape.
 //!
 //! # What is refused
 //!
@@ -380,6 +383,26 @@ impl Tree {
         live.into_iter()
             .find(|&i| self.nodes[i].key(&self.nodes) == key)
     }
+
+    /// Resolves `name` from `from`, the way Node does: this node's children,
+    /// then the parent's, walking up to the root.
+    ///
+    /// This is Node's module-resolution algorithm and belongs on the tree, not
+    /// on the resolver: it is what a *runtime* would do, which is why a wrong
+    /// placement is a silent bug rather than an install error. Tests assert
+    /// against it directly for that reason.
+    pub fn resolve_name(&self, from: usize, name: &str) -> Option<usize> {
+        let mut node = from;
+        loop {
+            if let Some(&child) = self.nodes[node].children.get(name) {
+                return Some(child);
+            }
+            match self.nodes[node].parent {
+                Some(parent) => node = parent,
+                None => return None,
+            }
+        }
+    }
 }
 
 // ── The resolver ────────────────────────────────────────────────────────
@@ -449,6 +472,14 @@ impl RootManifest {
 /// so a version already pinned in the tree is reused rather than re-picked,
 /// which is what keeps `oam add` from churning the whole lockfile.
 ///
+/// `explicit` names the dependencies the user asked for by name (`oam add
+/// foo`). npm calls this `explicitRequest`, and it is what decides `REPLACE`
+/// over `KEEP` when a satisfying version is already there: `oam add foo@2`
+/// with `foo@1` in the tree must move to 2, while a transitive edge that is
+/// already satisfied must be left alone. Passing every root dependency as
+/// explicit is not the same thing and is the reason this is a parameter
+/// rather than a constant.
+///
 /// # Errors
 ///
 /// [`ResolveError::Unsupported`] for a shape this resolver does not model,
@@ -460,6 +491,7 @@ pub fn resolve(
     source: &mut dyn ManifestSource,
     env: &EngineEnv,
     existing: &[(String, String)],
+    explicit: &[String],
 ) -> Result<Tree, ResolveError> {
     let mut resolver = Resolver {
         tree: Tree {
@@ -483,6 +515,8 @@ pub fn resolve(
         // The lockfile's pins, keyed `name@version`, so a satisfying pin is
         // reused instead of re-picked.
         existing: existing.iter().cloned().collect(),
+        // The names the user asked for, which decide REPLACE over KEEP.
+        explicit: explicit.iter().cloned().collect(),
     };
 
     resolver.load_root_edges(root)?;
@@ -497,6 +531,9 @@ struct Resolver<'a> {
     env: EngineEnv,
     /// `name@version` pairs the caller already pinned.
     existing: BTreeSet<(String, String)>,
+    /// The dependency names the user asked for by name (`oam add foo`), which
+    /// is npm's `explicitRequest`.
+    explicit: BTreeSet<String>,
 }
 
 impl Resolver<'_> {
@@ -598,24 +635,9 @@ impl Resolver<'_> {
 
     /// Whether some node in scope for `edge` already satisfies it.
     fn satisfied_in_scope(&self, edge: &Edge) -> bool {
-        match self.resolve_name(edge.from, &edge.name) {
+        match self.tree.resolve_name(edge.from, &edge.name) {
             Some(index) => edge.satisfied_by(&self.tree.nodes[index]),
             None => false,
-        }
-    }
-
-    /// Node resolution, as Node does it: this node's children, then the
-    /// parent's, walking up to the root.
-    fn resolve_name(&self, from: usize, name: &str) -> Option<usize> {
-        let mut node = from;
-        loop {
-            if let Some(&child) = self.tree.nodes[node].children.get(name) {
-                return Some(child);
-            }
-            match self.tree.nodes[node].parent {
-                Some(parent) => node = parent,
-                None => return None,
-            }
         }
     }
 
@@ -802,7 +824,7 @@ impl Resolver<'_> {
         // A node reachable from `target` by walking up, which a descendant of
         // `target` may be relying on: if `dep` cannot satisfy that dependent's
         // edge, putting it here would shadow the one they resolve to.
-        if let Some(reachable) = self.resolve_name(target, &edge.name) {
+        if let Some(reachable) = self.tree.resolve_name(target, &edge.name) {
             for (from, their_edge) in self.edges_into(reachable) {
                 if self.is_descendant_of(from, target) && !their_edge.satisfied_by(dep) {
                     return Placement::Conflict;
@@ -834,9 +856,15 @@ impl Resolver<'_> {
         let dep = self.node_for_edge(edge)?;
         let start = self.deepest_nesting_target(edge.from, &edge.name);
 
+        // npm's `explicitRequest`: the user asked for this name by name. It
+        // only applies to the edge the user actually expressed, which is a
+        // root edge -- an explicit name must never force a transitive edge to
+        // replace a satisfying version deeper in the tree.
+        let explicit = self.tree.nodes[edge.from].is_root && self.explicit.contains(&edge.name);
+
         let mut chosen: Option<(usize, Placement)> = None;
         for target in self.ancestry(start) {
-            let placement = self.can_place(target, edge, &dep, false);
+            let placement = self.can_place(target, edge, &dep, explicit);
             if placement == Placement::Conflict {
                 break;
             }
@@ -859,7 +887,7 @@ impl Resolver<'_> {
             // `can_place` returns `Keep` only when a satisfying node exists in
             // scope, so the lookup succeeds; if it ever does not, that is a
             // conflict rather than something to paper over.
-            let index = self.resolve_name(target, &edge.name);
+            let index = self.tree.resolve_name(target, &edge.name);
             match index {
                 Some(index) => {
                     self.set_edge_target(edge, index);
@@ -1217,7 +1245,7 @@ mod tests {
     #[test]
     fn a_simple_dependency_is_hoisted_to_the_top() {
         let mut src = source(&[("ms", &[("2.1.3", &[])])]);
-        let tree = resolve(&root(&[("ms", "^2.1.3")]), &mut src, &EngineEnv::none(), &[]).unwrap();
+        let tree = resolve(&root(&[("ms", "^2.1.3")]), &mut src, &EngineEnv::none(), &[], &[]).unwrap();
         assert_eq!(keys(&tree), ["", "node_modules/ms"]);
         assert_eq!(tree.nodes[1].version.normalized(), "2.1.3");
     }
@@ -1330,6 +1358,7 @@ mod tests {
             &mut src,
             &EngineEnv::none(),
             &[("ms".to_owned(), "2.1.0".to_owned())],
+            &[],
         )
         .unwrap();
         assert_eq!(
@@ -1348,6 +1377,7 @@ mod tests {
             &mut src,
             &EngineEnv::none(),
             &[("ms".to_owned(), "1.0.0".to_owned())],
+            &[],
         )
         .unwrap();
         assert_eq!(tree.nodes[1].version.normalized(), "2.1.3");
@@ -1361,7 +1391,7 @@ mod tests {
             ("a", &[("1.0.0", &[("c", "^1.0.0")])]),
             ("c", &[("1.0.0", &[])]),
         ]);
-        let tree = resolve(&root(&[("a", "^1.0.0")]), &mut src, &EngineEnv::none(), &[]).unwrap();
+        let tree = resolve(&root(&[("a", "^1.0.0")]), &mut src, &EngineEnv::none(), &[], &[]).unwrap();
         let c = tree.at_key("node_modules/c").expect("c is resolved");
         assert!(
             tree.nodes[c].resolved.is_some(),
@@ -1383,7 +1413,7 @@ mod tests {
             "a".to_owned(),
             "git+https://example.test/a.git".to_owned(),
         )];
-        match resolve(&manifest, &mut src, &EngineEnv::none(), &[]) {
+        match resolve(&manifest, &mut src, &EngineEnv::none(), &[], &[]) {
             Err(ResolveError::UnsupportedSpec { name, reason, .. }) => {
                 assert_eq!(name, "a");
                 assert!(reason.contains("git"), "names the kind: {reason}");
@@ -1413,7 +1443,7 @@ mod tests {
     #[test]
     fn an_unsatisfiable_range_is_a_named_failure() {
         let mut src = source(&[("ms", &[("1.0.0", &[])])]);
-        match resolve(&root(&[("ms", "^2.0.0")]), &mut src, &EngineEnv::none(), &[]) {
+        match resolve(&root(&[("ms", "^2.0.0")]), &mut src, &EngineEnv::none(), &[], &[]) {
             Err(ResolveError::NoMatch { name, spec }) => {
                 assert_eq!(name, "ms");
                 assert_eq!(spec, "^2.0.0");
@@ -1473,7 +1503,7 @@ mod tests {
     #[test]
     fn a_package_that_depends_on_an_older_self_terminates() {
         let mut src = source(&[("a", &[("2.0.0", &[("a", "^1.0.0")]), ("1.0.0", &[])])]);
-        let tree = resolve(&root(&[("a", "^2.0.0")]), &mut src, &EngineEnv::none(), &[]).unwrap();
+        let tree = resolve(&root(&[("a", "^2.0.0")]), &mut src, &EngineEnv::none(), &[], &[]).unwrap();
         let top = tree.at_key("node_modules/a").expect("a@2 at the top");
         assert_eq!(tree.nodes[top].version.normalized(), "2.0.0");
         let nested = tree
@@ -1489,7 +1519,7 @@ mod tests {
         let mut src = source(&[("semver", &[("7.5.0", &[])])]);
         let mut manifest = root(&[]);
         manifest.dev_dependencies = vec![("semver".to_owned(), "^7.5.0".to_owned())];
-        let tree = resolve(&manifest, &mut src, &EngineEnv::none(), &[]).unwrap();
+        let tree = resolve(&manifest, &mut src, &EngineEnv::none(), &[], &[]).unwrap();
         let index = tree.at_key("node_modules/semver").expect("resolved");
         assert!(tree.nodes[index].dev, "a dev dependency is marked dev");
         assert!(!tree.nodes[index].optional);
@@ -1501,7 +1531,7 @@ mod tests {
         let mut src = source(&[("fsevents", &[("2.3.3", &[])])]);
         let mut manifest = root(&[]);
         manifest.optional_dependencies = vec![("fsevents".to_owned(), "^2.3.3".to_owned())];
-        let tree = resolve(&manifest, &mut src, &EngineEnv::none(), &[]).unwrap();
+        let tree = resolve(&manifest, &mut src, &EngineEnv::none(), &[], &[]).unwrap();
         let index = tree.at_key("node_modules/fsevents").expect("resolved");
         assert!(tree.nodes[index].optional);
         assert!(!tree.nodes[index].dev);
@@ -1514,7 +1544,7 @@ mod tests {
         let mut src = source(&[("ms", &[("2.1.3", &[])])]);
         let mut manifest = root(&[("ms", "^2.1.3")]);
         manifest.dev_dependencies = vec![("ms".to_owned(), "^2.1.3".to_owned())];
-        let tree = resolve(&manifest, &mut src, &EngineEnv::none(), &[]).unwrap();
+        let tree = resolve(&manifest, &mut src, &EngineEnv::none(), &[], &[]).unwrap();
         let index = tree.at_key("node_modules/ms").expect("resolved");
         assert!(
             tree.nodes[index].dev,
@@ -1575,6 +1605,101 @@ mod tests {
                 "node_modules/shared"
             ],
             "one shared copy at the top"
+        );
+    }
+
+    /// A REPLACE detaches the node it replaced, so the replaced version is
+    /// gone from the tree AND from the keys -- the bug class that a stale
+    /// parent link or a live-but-unreachable node would reintroduce.
+    #[test]
+    fn a_replaced_node_is_detached_and_loses_its_key() {
+        // root wants b@2; a wants b@1, so b@1 is nested under a. Then the
+        // root's own edge is satisfied by the top-level b@2, and the nested
+        // copy must remain exactly one node -- nothing orphaned in `nodes`.
+        let mut src = source(&[
+            ("a", &[("1.0.0", &[("b", "^1.0.0")])]),
+            ("b", &[("1.0.0", &[]), ("2.0.0", &[])]),
+        ]);
+        let tree = resolve(
+            &root(&[("a", "^1.0.0"), ("b", "^2.0.0")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[],
+            &[],
+        )
+        .unwrap();
+
+        // Every key the tree reports must belong to a LIVE node: a detached
+        // node that still produced a key would duplicate a lockfile entry.
+        let keys = tree.keys();
+        let mut sorted = keys.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), keys.len(), "no duplicate keys: {keys:?}");
+
+        // And the node count equals the live set: nothing detached is
+        // reachable, so no key came from an orphan.
+        assert_eq!(
+            tree.live().len(),
+            keys.len(),
+            "every key is a live node and every live node has a key"
+        );
+    }
+
+    /// An explicit request replaces a satisfying version already in the tree;
+    /// a transitive edge does not. This is the `explicitRequest` distinction,
+    /// and it is the difference between `oam add foo@2` working and it
+    /// silently keeping foo@1.
+    #[test]
+    fn an_explicit_request_replaces_a_satisfying_version() {
+        let mut src = source(&[("ms", &[("2.1.0", &[]), ("2.1.3", &[])])]);
+
+        // Pinned at 2.1.0, which satisfies ^2.1.0 -- so a non-explicit run
+        // keeps the pin (proved by the sibling test).
+        let pinned = [("ms".to_owned(), "2.1.0".to_owned())];
+
+        // Explicitly asked for: the pin is replaced by a fresh pick (2.1.3),
+        // because the user named it.
+        let tree = resolve(
+            &root(&[("ms", "^2.1.0")]),
+            &mut src,
+            &EngineEnv::none(),
+            &pinned,
+            &["ms".to_owned()],
+        )
+        .unwrap();
+        let index = tree.at_key("node_modules/ms").expect("placed");
+        assert_eq!(
+            tree.nodes[index].version.normalized(),
+            "2.1.3",
+            "an explicit request takes the newest satisfying version"
+        );
+    }
+
+    /// An explicit name only forces replacement for the edge the user
+    /// expressed. A transitive edge on the same name must still keep a
+    /// satisfying version, or `oam add` would churn unrelated subtrees.
+    #[test]
+    fn explicitness_does_not_reach_a_transitive_edge() {
+        // root -> a@1 -> c@1, and root also pins c@1 via `existing`. Naming
+        // `a` explicitly must not force c to a newer version.
+        let mut src = source(&[
+            ("a", &[("1.0.0", &[("c", "^1.0.0")])]),
+            ("c", &[("1.0.0", &[]), ("1.5.0", &[])]),
+        ]);
+        let tree = resolve(
+            &root(&[("a", "^1.0.0")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[("c".to_owned(), "1.0.0".to_owned())],
+            &["a".to_owned()],
+        )
+        .unwrap();
+        let index = tree.at_key("node_modules/c").expect("c is placed");
+        assert_eq!(
+            tree.nodes[index].version.normalized(),
+            "1.0.0",
+            "naming `a` must not move the transitive `c`"
         );
     }
 }

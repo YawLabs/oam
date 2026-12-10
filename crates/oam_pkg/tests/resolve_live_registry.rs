@@ -141,7 +141,7 @@ fn the_read_path_produces_a_lockfile_that_round_trips() {
         }
     });
     let root = RootManifest::from_manifest(&manifest).expect("a resolvable root");
-    let tree = resolve(&root, &mut source, &EngineEnv::none(), &[]).expect("resolve");
+    let tree = resolve(&root, &mut source, &EngineEnv::none(), &[], &[]).expect("resolve");
 
     // One shared left-pad at the top, not two nested copies.
     let keys = tree.keys();
@@ -249,7 +249,7 @@ fn a_second_run_reuses_the_pinned_version() {
         dependencies: vec![("left-pad".to_owned(), "^1.2.0".to_owned())],
         ..Default::default()
     };
-    let first = resolve(&root, &mut source, &EngineEnv::none(), &[]).expect("first resolve");
+    let first = resolve(&root, &mut source, &EngineEnv::none(), &[], &[]).expect("first resolve");
     let index = first.at_key("node_modules/left-pad").expect("placed");
     assert_eq!(first.nodes[index].version.normalized(), "1.3.0");
 
@@ -262,6 +262,7 @@ fn a_second_run_reuses_the_pinned_version() {
         &mut source,
         &EngineEnv::none(),
         &[("left-pad".to_owned(), "1.2.0".to_owned())],
+        &[],
     )
     .expect("second resolve");
     let index = second.at_key("node_modules/left-pad").expect("placed");
@@ -284,7 +285,7 @@ fn a_missing_package_fails_by_name_through_the_client() {
         dependencies: vec![("definitely-not-published".to_owned(), "^1.0.0".to_owned())],
         ..Default::default()
     };
-    match resolve(&root, &mut source, &EngineEnv::none(), &[]) {
+    match resolve(&root, &mut source, &EngineEnv::none(), &[], &[]) {
         Err(ResolveError::Source { name, .. }) => {
             assert_eq!(name, "definitely-not-published");
         }
@@ -304,7 +305,7 @@ fn an_unsatisfiable_range_is_reported_as_a_match_failure() {
         dependencies: vec![("left-pad".to_owned(), "^9.0.0".to_owned())],
         ..Default::default()
     };
-    match resolve(&root, &mut source, &EngineEnv::none(), &[]) {
+    match resolve(&root, &mut source, &EngineEnv::none(), &[], &[]) {
         Err(ResolveError::NoMatch { name, spec }) => {
             assert_eq!(name, "left-pad");
             assert_eq!(spec, "^9.0.0");
@@ -328,7 +329,7 @@ fn a_file_dependency_is_refused_without_fetching() {
         dependencies: vec![("local".to_owned(), "file:local".to_owned())],
         ..Default::default()
     };
-    match resolve(&root, &mut source, &EngineEnv::none(), &[]) {
+    match resolve(&root, &mut source, &EngineEnv::none(), &[], &[]) {
         Err(ResolveError::UnsupportedSpec { name, reason, .. }) => {
             assert_eq!(name, "local");
             assert!(reason.contains("file"), "names the kind: {reason}");
@@ -340,4 +341,56 @@ fn a_file_dependency_is_refused_without_fetching() {
         0,
         "a refused shape must not cost a request"
     );
+
+/// An explicit request through the real client replaces a satisfying pin: the
+/// `oam add foo@2` case, end to end.
+#[test]
+fn an_explicit_request_replaces_a_pin_through_the_client() {
+    let (_fake, registry, rt) = start();
+    let mut source = RegistrySource::new(&registry, &rt);
+
+    let root = RootManifest {
+        name: Some("fixture-add".to_owned()),
+        version: Some("1.0.0".to_owned()),
+        dependencies: vec![("left-pad".to_owned(), "^1.2.0".to_owned())],
+        ..Default::default()
+    };
+
+    // Pinned at 1.2.0 and not explicit: the pin is kept.
+    let kept = resolve(
+        &root,
+        &mut source,
+        &EngineEnv::none(),
+        &[("left-pad".to_owned(), "1.2.0".to_owned())],
+        &[],
+    )
+    .expect("resolve");
+    let index = kept.at_key("node_modules/left-pad").expect("placed");
+    assert_eq!(kept.nodes[index].version.normalized(), "1.2.0");
+
+    // The same pin, but the user named the package: replaced by the pick.
+    let mut source = RegistrySource::new(&registry, &rt);
+    let replaced = resolve(
+        &root,
+        &mut source,
+        &EngineEnv::none(),
+        &[("left-pad".to_owned(), "1.2.0".to_owned())],
+        &["left-pad".to_owned()],
+    )
+    .expect("resolve");
+    let index = replaced.at_key("node_modules/left-pad").expect("placed");
+    assert_eq!(
+        replaced.nodes[index].version.normalized(),
+        "1.3.0",
+        "an explicit request takes the newest satisfying version"
+    );
+
+    // And the replaced tree has no stale duplicate key.
+    let keys = replaced.keys();
+    let mut sorted = keys.clone();
+    sorted.sort();
+    sorted.dedup();
+    assert_eq!(sorted.len(), keys.len(), "no duplicate keys: {keys:?}");
+    assert_eq!(replaced.live().len(), keys.len());
 }
+
