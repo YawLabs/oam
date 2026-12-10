@@ -44,8 +44,6 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::pick::DEFAULT_TAG;
-
 /// The public registry, npm's own default.
 pub const DEFAULT_REGISTRY: &str = "https://registry.npmjs.org";
 
@@ -273,7 +271,15 @@ impl Registry {
                         true,
                     )
                 })?;
-                let decoded = decode_body(name, &bytes, encoding.as_deref())?;
+                // `decode_body` reports a plain `RegistryClientError`, but this
+                // closure's error type is `(RegistryClientError, bool)`: the
+                // bool is the transient flag the retry loop reads. A body that
+                // did not decode is marked transient like the read failure just
+                // above -- usually a truncated or mis-encoded response from a
+                // proxy, which a second request can clear, and at worst it
+                // costs the configured retries before the real error surfaces.
+                let decoded = decode_body(name, &bytes, encoding.as_deref())
+                    .map_err(|e| (e, true))?;
                 Ok(decoded)
             });
             match outcome {

@@ -136,7 +136,10 @@ pub fn lockfile_is_current(manifest: &Manifest, lock: &LockDoc) -> Result<(), St
         for (name, spec) in wanted {
             match root.dep(kind, &name) {
                 Some(recorded) => {
-                    let recorded = recorded.as_str().unwrap_or_default();
+                    // `EntryRef::dep` already hands back a `&str` (the manifest
+                    // side above reads a whole `Node`, which is why that arm
+                    // needs `as_str`); a value that is not a string at all
+                    // reads as `None` there and lands in the `None` arm.
                     if recorded != spec {
                         return Err(Stale::SpecDiffers {
                             kind,
