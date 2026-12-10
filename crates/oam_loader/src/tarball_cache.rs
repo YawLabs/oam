@@ -121,27 +121,38 @@ fn file_name_for(integrity: &str) -> Option<String> {
 /// Uppercase hex digits, for [`file_name_for`]'s percent-encoding.
 const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
-/// Reads a cached tarball for `integrity`, re-verifying it against `verify`
-/// before returning it.
+/// The cache directory the INSTALL path should use for this process, or `None`
+/// when the cache is not available to it -- switched off
+/// (`OAM_TARBALL_CACHE=0|off|false|no`), or no safe directory could be
+/// established. This is what a caller resolves ONCE per install and passes to
+/// [`get_in`] / [`put_in`].
+///
+/// The switch and the location are one question for a caller ("is there a
+/// cache to consult?") but two answers here, and the directory is an ARGUMENT
+/// to the two helpers rather than something they resolve themselves. That is
+/// what makes the read/write path testable: this crate forbids `unsafe`, so a
+/// test cannot set the environment variable that [`dir`] resolves, and a test
+/// that consulted the developer's own cache would be neither isolated nor
+/// reproducible.
+pub fn active_dir() -> Option<PathBuf> {
+    if !enabled() {
+        return None;
+    }
+    dir()
+}
+
+/// Reads a cached tarball for `integrity` from `dir`, re-verifying it against
+/// `verify` before returning it.
 ///
 /// `verify` is the caller's integrity check (in the installer,
 /// `install::verify_integrity`), so this module stores bytes and nothing more.
 ///
-/// A miss -- no cache directory, no entry, an unreadable entry, or one whose
-/// bytes no longer hash to their name -- returns `None` and, when the entry
-/// EXISTED but failed, removes it so the next run does not read it again.
-/// Every filesystem failure is a silent miss: the fallback (download) is
-/// always correct, which is the rule the transpile cache states too.
-pub fn get(integrity: &str, verify: impl Fn(&[u8], &str) -> Result<(), String>) -> Option<Vec<u8>> {    if !enabled() {
-        return None;
-    }
-    get_in(&dir()?, integrity, verify)
-}
-
-/// [`get`] against an explicit directory, so the logic is testable without
-/// the environment (`dir()` resolves once per process from env vars, and this
-/// crate cannot `set_var`). Every real caller goes through [`get`].
-fn get_in(
+/// A miss -- no entry, an unreadable entry, or one whose bytes no longer hash
+/// to their name -- returns `None` and, when the entry EXISTED but failed,
+/// removes it so the next run does not read it again. Every filesystem failure
+/// is a silent miss: the fallback (download) is always correct, which is the
+/// rule the transpile cache states too.
+pub(crate) fn get_in(
     dir: &Path,
     integrity: &str,
     verify: impl Fn(&[u8], &str) -> Result<(), String>,
@@ -163,29 +174,17 @@ fn get_in(
     }
 }
 
-/// Stores `data` under `integrity` for a later [`get`].
+/// Stores `data` under `integrity` in `dir`, for a later [`get_in`].
 ///
-/// Best-effort by design: any failure (no cache dir, an unwritable one, a
-/// `verify` that rejects the bytes) leaves no entry and returns without an
-/// error, because the caller has already extracted the package successfully
-/// and a cache miss only costs a future download.
+/// Best-effort by design: any failure (an unwritable directory, a `verify`
+/// that rejects the bytes) leaves no entry and returns without an error,
+/// because the caller has already extracted the package successfully and a
+/// cache miss only costs a future download.
 ///
 /// The bytes are verified BEFORE they are stored, so a registry that served
 /// something other than the integrity it promised never lands in the cache
 /// under a name it does not match.
-pub fn put(integrity: &str, data: &[u8], verify: impl Fn(&[u8], &str) -> Result<(), String>) {
-    if !enabled() {
-        return;
-    }
-    let Some(dir) = dir() else {
-        return;
-    };
-    put_in(&dir, integrity, data, verify);
-}
-
-/// [`put`] against an explicit directory. See [`get_in`] for why this seam
-/// exists.
-fn put_in(
+pub(crate) fn put_in(
     dir: &Path,
     integrity: &str,
     data: &[u8],
@@ -276,8 +275,16 @@ fn sweep_orphans(dir: &Path) {
 /// Number of cached tarballs and their total bytes, for `oam cache info`.
 /// `None` when there is no cache directory.
 pub fn stats() -> Option<(usize, u64)> {
-    let dir = dir()?;
-    let entries = std::fs::read_dir(&dir).ok()?;
+    stats_in(&dir()?)
+}
+
+/// [`stats`] against an explicit directory, so the counting is testable
+/// without the environment (`dir()` resolves once per process from env vars,
+/// and this crate cannot `set_var`). `None` when the directory cannot be read
+/// -- which is how "no tarball cache here yet" reaches the caller. Every real
+/// caller goes through [`stats`].
+fn stats_in(dir: &Path) -> Option<(usize, u64)> {
+    let entries = std::fs::read_dir(dir).ok()?;
     let mut count = 0usize;
     let mut bytes = 0u64;
     for entry in entries.flatten() {
@@ -306,9 +313,17 @@ pub fn clean() -> std::io::Result<Option<PathBuf>> {
     let Some(dir) = dir() else {
         return Ok(None);
     };
-    match std::fs::remove_dir_all(&dir) {
-        Ok(()) => Ok(Some(dir)),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Some(dir)),
+    Ok(Some(clean_in(&dir)?))
+}
+
+/// [`clean`] against an explicit directory, so the removal is testable
+/// without the environment. The directory is returned either way: `oam cache
+/// clean` reports what it removed, and a directory that was never there is
+/// still what the command covered.
+fn clean_in(dir: &Path) -> std::io::Result<PathBuf> {
+    match std::fs::remove_dir_all(dir) {
+        Ok(()) => Ok(dir.to_path_buf()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(dir.to_path_buf()),
         Err(e) => Err(e),
     }
 }
@@ -474,6 +489,68 @@ mod tests {
         }
         assert!(!disabled_by(None));
         assert!(!disabled_by(Some("1")));
+    }
+
+    /// `stats_in` counts the cache ENTRIES and their bytes, and nothing else:
+    /// a temp sibling an interrupted store left behind is not an entry, and a
+    /// directory that is not there is `None` rather than a zero count (what
+    /// `oam cache info` prints nothing for).
+    ///
+    /// Counted through `stats_in` because `stats` resolves its directory from
+    /// the environment once per process, which a test in this crate cannot
+    /// set -- and a count taken from the host's real cache would be neither
+    /// deterministic nor attributable to the entries this test stored.
+    #[test]
+    fn stats_counts_entries_and_bytes() {
+        let dir = test_dir("stats");
+        let first = b"the first cached tarball";
+        let second = b"and the second one";
+        put_in(&dir, &sha512_integrity(first), first, verify);
+        put_in(&dir, &sha512_integrity(second), second, verify);
+        // An orphan a killed store would leave: same directory, not an entry.
+        std::fs::write(dir.join("integrity.tmp-4242-0"), b"half written").unwrap();
+
+        assert_eq!(
+            stats_in(&dir),
+            Some((2, (first.len() + second.len()) as u64)),
+            "two entries, and the temp sibling is not one of them"
+        );
+
+        // A cache directory that was never created reports nothing, not a
+        // count of zero: the caller distinguishes "no cache here" from
+        // "an empty cache" with `None`.
+        let missing = dir.join("never-created");
+        assert_eq!(stats_in(&missing), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `clean_in` removes the whole directory and reports it -- and a
+    /// directory that was never there is a SUCCESS, not an error.
+    ///
+    /// `oam cache clean` is safe to run at any time precisely because the
+    /// cache is a pure accelerator, so "there was nothing to remove" must not
+    /// be a failure the CLI turns into a non-zero exit, and it must still
+    /// report the path it covered.
+    #[test]
+    fn clean_removes_the_directory() {
+        let dir = test_dir("clean");
+        let data = b"a cached tarball";
+        put_in(&dir, &sha512_integrity(data), data, verify);
+        assert!(dir.is_dir(), "the store created the directory");
+
+        assert_eq!(
+            clean_in(&dir).expect("removing it succeeds"),
+            dir,
+            "the caller is told which directory it cleaned"
+        );
+        assert!(!dir.exists(), "and it is gone");
+
+        // Running it again, on a directory that no longer exists.
+        assert_eq!(
+            clean_in(&dir).expect("a missing directory is not a failure"),
+            dir
+        );
     }
 
     /// A fresh temp dir per test, removed by the caller.

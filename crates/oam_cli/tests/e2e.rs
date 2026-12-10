@@ -52333,3 +52333,243 @@ immediate ran"#;
     );
     assert!(out.status.success(), "exit: {:?}", out.status);
 }
+
+// ── `.npmrc` and the tarball cache end to end ──
+
+/// A project directory in the run temp dir holding `package.json` and a
+/// `.npmrc`, for a test that drives `oam add` with no `--registry`: the
+/// `.npmrc` is then the only thing naming a registry.
+fn npmrc_project(tag: &str, npmrc: &str, package_json: &str) -> PathBuf {
+    let manifest = write_temp(&format!("{tag}/package.json"), package_json);
+    write_temp(&format!("{tag}/.npmrc"), npmrc);
+    manifest.parent().unwrap().to_path_buf()
+}
+
+/// The one-version registry this file's npmrc tests serve.
+fn npmrc_universe() -> oam_test_registry::Universe {
+    use oam_test_registry::{PackageVersion, Universe};
+    let mut universe = Universe::new();
+    universe
+        .publish(
+            "left-pad",
+            PackageVersion::new("1.0.0").file("index.js", "1"),
+        )
+        .unwrap();
+    universe
+}
+
+/// `registry=<url>` plus a `//<host>/:_authToken=` line, where `<host>` is the
+/// authority of `url` -- host and port, no scheme -- as npm writes it.
+fn npmrc_with_token(url: &str, token: &str) -> String {
+    let host = url.strip_prefix("http://").unwrap_or(url);
+    format!("registry={url}\n//{host}/:_authToken={token}\n")
+}
+
+/// `oam add <args>` run in `project_dir` under the suite's environment and
+/// deadline, so a test can pass no `--registry` and let the `.npmrc` decide.
+fn run_oam_add(project_dir: &std::path::Path, args: &[&str]) -> Output {
+    let mut cmd = oam_command(args);
+    cmd.current_dir(project_dir);
+    bounded_output(&mut cmd)
+}
+
+/// `.npmrc` is the ONLY thing naming the registry and the credential here:
+/// with no `--registry`, `oam add left-pad` must read the project `.npmrc`,
+/// build the registry from its `registry=` line, and attach the token keyed
+/// to that exact host. This is the first end-to-end exercise of
+/// `Npmrc::layered` + `build_registry`, and only an e2e over the real binary
+/// proves the pair actually reaches the wire: a unit test sees the parsed
+/// config and the registry struct, never the `Authorization` header a real
+/// server recorded.
+#[test]
+fn npmrc_supplies_the_registry_and_the_token() {
+    use oam_test_registry::{Behaviors, Registry as FakeRegistry, Route};
+    let fake = FakeRegistry::start_with(
+        npmrc_universe(),
+        Behaviors::new().require_token(Route::Packuments, "s3cret"),
+    )
+    .expect("start the fake registry");
+
+    let project_dir = npmrc_project(
+        "npmrc-token",
+        &npmrc_with_token(&fake.url(), "s3cret"),
+        r#"{"name":"npmrc-token","version":"1.0.0"}"#,
+    );
+
+    let out = run_oam_add(&project_dir, &["add", "left-pad"]);
+    assert!(
+        out.status.success(),
+        "an .npmrc-registered add must succeed; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // The read path really used the fake: the package is in the tree, and
+    // the tree came from this registry (no real network was available).
+    assert!(
+        project_dir.join("node_modules/left-pad/package.json").is_file(),
+        "the resolved package must be reified under node_modules"
+    );
+
+    let requests = fake.requests_matching(&Route::Packuments);
+    assert_eq!(requests.len(), 1, "one packument request for left-pad");
+    assert_eq!(
+        requests[0].kind,
+        oam_test_registry::RequestKind::Packument {
+            name: "left-pad".to_owned()
+        },
+        "the registry base came from the .npmrc's registry= line"
+    );
+    assert_eq!(
+        requests[0].bearer_token().as_deref(),
+        Some("s3cret"),
+        "the .npmrc token keyed to this host must reach the wire"
+    );
+}
+
+/// The security property `Npmrc::credential_for` exists for: a token keyed to
+/// one host is NEVER sent to another, even when the project's registry is
+/// that other host. Here the registry requires a token, so the mismatch shows
+/// up twice -- the run fails with a 401 and the recorded request carries no
+/// `Authorization` header at all. A unit test could assert the parsed config
+/// returns no credential for a foreign URL, but not that the real request
+/// went out bare.
+#[test]
+fn npmrc_token_scoped_to_another_host_is_not_sent() {
+    use oam_test_registry::{Behaviors, Registry as FakeRegistry, Route};
+    let fake = FakeRegistry::start_with(
+        npmrc_universe(),
+        Behaviors::new().require_token(Route::Packuments, "s3cret"),
+    )
+    .expect("start the fake registry");
+
+    let project_dir = npmrc_project(
+        "npmrc-foreign-token",
+        &format!(
+            "registry={}\n//other.invalid/:_authToken=tok\n",
+            fake.url()
+        ),
+        r#"{"name":"npmrc-foreign-token","version":"1.0.0"}"#,
+    );
+
+    let out = run_oam_add(&project_dir, &["add", "left-pad"]);
+    assert!(
+        !out.status.success(),
+        "a registry that requires a token must fail a tokenless request: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !project_dir.join("package-lock.json").exists(),
+        "a failed fetch must not leave a lockfile behind"
+    );
+
+    let requests = fake.requests_matching(&Route::Packuments);
+    assert!(!requests.is_empty(), "the fetch must have been attempted");
+    for request in &requests {
+        assert!(
+            !request.has_authorization(),
+            "a token keyed to another host must not be sent here: {:?}",
+            request.authorization()
+        );
+    }
+}
+
+/// A `.npmrc` key oam does not implement is reported, not silently dropped:
+/// `proxy=http://127.0.0.1:1` alongside a good `registry=` line makes
+/// `oam install --frozen-lockfile` warn with OAM-PKG0023. The warning is
+/// rendered by `build_registry` BEFORE the registry is consulted, and this
+/// project has no dependencies, so nothing is fetched -- hence the loopback
+/// port that is closed and the resulting lockfile that needs no change.
+#[test]
+fn npmrc_unsupported_key_warns() {
+    let dir = npmrc_project(
+        "npmrc-unsupported",
+        "proxy=http://127.0.0.1:1\nregistry=http://127.0.0.1:9\n",
+        r#"{"name":"npmrc-unsupported","version":"1.0.0"}"#,
+    );
+    let lock_text = r#"{
+  "name": "npmrc-unsupported",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": { "": { "name": "npmrc-unsupported", "version": "1.0.0" } }
+}"#;
+    write_temp("npmrc-unsupported/package-lock.json", lock_text);
+
+    let mut cmd = oam_command(&["install", "--frozen-lockfile"]);
+    cmd.current_dir(&dir);
+    let out = bounded_output(&mut cmd);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "an unsupported key is a warning, not a failure: {stderr}"
+    );
+    assert!(
+        stderr.contains("OAM-PKG0023"),
+        "an unsupported .npmrc key must be named by code: {stderr}"
+    );
+    assert!(
+        stderr.contains("proxy"),
+        "the warning must name the key it did not honour: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package-lock.json")).unwrap(),
+        lock_text,
+        "no dependency means no reason to touch the lockfile"
+    );
+}
+
+/// `oam --json cache info` reports the tarball cache beside the bytecode one,
+/// with a path, an entry count and a byte total. NOTE: this asserts the
+/// REPORTING path only -- the entry is seeded by hand under the cache dir the
+/// test chose, because a full seed would need an install of a downloaded
+/// tarball (a fake registry, a real fetch and a real extraction) and what is
+/// under test here is `oam_loader::tarball_cache::stats` reached through the
+/// cache root the CLI resolved from `OAM_CACHE_DIR`, not the install path.
+/// An in-crate unit test cannot make that reach: `tarball_cache::dir()` reads
+/// the process environment once, and `oam_loader` forbids `unsafe`, so
+/// nothing in-process can set `OAM_CACHE_DIR` for it.
+#[test]
+fn cache_info_reports_the_tarball_cache() {
+    let dir = scratch_dir("cache-tarballs");
+    let cache = dir.join("oam-cache");
+    std::fs::create_dir_all(cache.join("tarballs")).unwrap();
+    let entry = cache.join("tarballs/sha512-fixture%2Bentry");
+    std::fs::write(&entry, b"seeded tarball bytes").unwrap();
+
+    let mut cmd = oam_command(&["--json", "cache", "info"]);
+    cmd.current_dir(&dir).env("OAM_CACHE_DIR", &cache);
+    let out = bounded_output(&mut cmd);
+    assert!(
+        out.status.success(),
+        "--json cache info must succeed; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|e| panic!("--json cache info must be one JSON object ({e}): {stdout}"));
+    let tarballs = parsed
+        .get("tarballs")
+        .unwrap_or_else(|| panic!("cache info must report tarballs: {stdout}"));
+    assert_eq!(
+        tarballs.get("entries").and_then(|v| v.as_u64()),
+        Some(1),
+        "the hand-seeded file must be counted: {stdout}"
+    );
+    // Compared canonically: the CLI reports the path it resolved, which is the
+    // same directory however each side spells separators or a short name.
+    assert_eq!(
+        tarballs
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(std::path::Path::new),
+        Some(cache.join("tarballs").as_path()),
+        "the report must name the cache dir the CLI resolved: {stdout}"
+    );
+    assert_eq!(
+        tarballs.get("bytes").and_then(|v| v.as_u64()),
+        Some(20),
+        "the reported byte total is the seeded file's size: {stdout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

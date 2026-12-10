@@ -171,7 +171,14 @@ fn describe_platform_list(list: Option<&serde_json::Value>) -> String {
     }
 }
 
-/// Whether a lockfile entry's `os`, `cpu` and `libc` lists admit this build.
+/// Whether a lockfile entry's `os`, `cpu` and `libc` lists admit THIS build:
+/// the real `process.platform`, `process.arch` and C library.
+fn entry_matches_platform(entry: &LockfileEntry) -> bool {
+    entry_matches_platform_for(entry, node_platform(), node_arch(), node_libc())
+}
+
+/// [`entry_matches_platform`] against a host described explicitly rather than
+/// read from this process, so every arm of the rule is reachable from a test.
 ///
 /// The `libc` arm is npm's exact rule, including the case that reads
 /// backwards but is deliberate: a package that DECLARES `libc` does not match
@@ -179,10 +186,21 @@ fn describe_platform_list(list: Option<&serde_json::Value>) -> String {
 /// `if (target.libc && !libc) libcOk = false`). That is what keeps a
 /// musl-built binary out of a host that might be glibc; being unable to tell
 /// is treated as "does not match", not "matches".
-fn entry_matches_platform(entry: &LockfileEntry) -> bool {
-    platform_list_allows(entry.os.as_ref(), node_platform())
-        && platform_list_allows(entry.cpu.as_ref(), node_arch())
-        && match node_libc() {
+///
+/// The parameters exist because the `libc: None` arm is unreachable on a
+/// Linux host that can read `/usr/bin/ldd` (glibc and musl CI both take the
+/// `Some` arm), so a test of the real function can only ever observe the
+/// branch its own host selects -- which would leave the rule that refuses a
+/// declared-libc package on an unknown host unproven.
+fn entry_matches_platform_for(
+    entry: &LockfileEntry,
+    platform: &str,
+    arch: &str,
+    libc: Option<&str>,
+) -> bool {
+    platform_list_allows(entry.os.as_ref(), platform)
+        && platform_list_allows(entry.cpu.as_ref(), arch)
+        && match libc {
             Some(libc) => platform_list_allows(entry.libc.as_ref(), libc),
             None => entry.libc.is_none(),
         }
@@ -947,45 +965,87 @@ fn fetch_and_extract(
     replace: bool,
     notes: &mut Vec<String>,
 ) -> Result<(), String> {
+    let data = tarball_bytes(rt, client, url, integrity)?;
+    extract_tarball_with(&data, dest, replace, notes)
+}
+
+/// The tarball bytes for one lockfile entry, from the cache when it holds
+/// them and from `url` otherwise -- fetching and extracting are separable so
+/// each half can be driven on its own.
+///
+/// The cache is resolved ONCE here (`tarball_cache::active_dir`), because it
+/// is a property of the process: whether it is switched off, and where it
+/// lives. The directory it yields is then passed explicitly to the read and
+/// the store, which is what lets a test drive those two against a directory it
+/// chose -- this crate forbids `unsafe` (`#![forbid(unsafe_code)]` in lib.rs,
+/// so an in-process `set_var` is out of reach) and the real `install()` would
+/// otherwise read the developer's own cache.
+///
+/// Preconditions, both the caller's: `url` is an http(s) URL (install checks
+/// that before getting here), and the returned bytes are what the integrity
+/// names when one was given -- a cache hit is re-verified in
+/// [`crate::tarball_cache::get_in`] and a download is verified here before it
+/// is returned, stored, or handed on to be extracted.
+fn tarball_bytes(
+    rt: &tokio::runtime::Runtime,
+    client: &reqwest::Client,
+    url: &str,
+    integrity: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    tarball_bytes_with(
+        crate::tarball_cache::active_dir().as_deref(),
+        rt,
+        client,
+        url,
+        integrity,
+    )
+}
+
+/// [`tarball_bytes`] against an explicit cache directory (`None` = no cache).
+fn tarball_bytes_with(
+    cache: Option<&Path>,
+    rt: &tokio::runtime::Runtime,
+    client: &reqwest::Client,
+    url: &str,
+    integrity: Option<&str>,
+) -> Result<Vec<u8>, String> {
     // Cache first, keyed by the integrity -- which IS the tarball's content
     // address, so a hit is provably the bytes the lockfile names (the read
     // re-hashes against the name; see tarball_cache). Only an entry WITH an
     // integrity can be cached: without one there is nothing to key it by, and
-    // an unkeyed cache would serve whatever happened to be there.
-    let data = match integrity {
-        Some(sri) => {
-            match crate::tarball_cache::get(sri, verify_integrity) {
-                Some(hit) => hit,
-                None => {
-                    // Retry up to 3 times: registry CDNs see transient 5xx and
-                    // TLS resets on CI runners; npm itself defaults to 5. One
-                    // retry (the original) gave up too easily for flaky-network
-                    // environments without adding meaningful resilience over
-                    // zero retries. A 4xx other than 408/429 is final and is
-                    // not retried (see `status_is_transient`).
-                    let data = download_with_retry(rt, client, url, 3)?;
-                    // Store only after the bytes verified, so a registry that
-                    // served something else never lands in the cache under a
-                    // name it does not match.
-                    crate::tarball_cache::put(sri, &data, verify_integrity);
-                    data
-                }
+    // an unkeyed cache would serve whatever happened to be there -- which is
+    // also why an entry with no integrity never reads the cache at all.
+    let data = match (integrity, cache) {
+        (Some(sri), Some(dir)) => match crate::tarball_cache::get_in(dir, sri, verify_integrity) {
+            Some(hit) => hit,
+            None => {
+                // Retry up to 3 times: registry CDNs see transient 5xx and
+                // TLS resets on CI runners; npm itself defaults to 5. One
+                // retry (the original) gave up too easily for flaky-network
+                // environments without adding meaningful resilience over
+                // zero retries. A 4xx other than 408/429 is final and is
+                // not retried (see `status_is_transient`).
+                let data = download_with_retry(rt, client, url, 3)?;
+                // Store only after the bytes verified, so a registry that
+                // served something else never lands in the cache under a
+                // name it does not match.
+                crate::tarball_cache::put_in(dir, sri, &data, verify_integrity);
+                data
             }
-        }
-        None => download_with_retry(rt, client, url, 3)?,
+        },
+        _ => download_with_retry(rt, client, url, 3)?,
     };
 
     // An entry without an integrity hash is extracted unverified; the caller
     // reports that as a warning. With one, verify here even on a cache hit --
-    // `tarball_cache::get` already did, but THIS is where a package's bytes are
-    // declared trustworthy, and one more hash of a hit is cheap next to the
-    // extraction that follows. It also keeps the no-cache and cache paths
+    // `tarball_cache::get_in` already did, but THIS is where a package's bytes
+    // are declared trustworthy, and one more hash of a hit is cheap next to
+    // the extraction that follows. It also keeps the no-cache and cache paths
     // identical in the check they make.
     if let Some(sri) = integrity {
         verify_integrity(&data, sri)?;
     }
-
-    extract_tarball_with(&data, dest, replace, notes)
+    Ok(data)
 }
 
 fn download_with_retry(
@@ -3092,6 +3152,14 @@ mod tests {
         gz.finish().unwrap()
     }
 
+    /// The `sha512-<base64>` SRI string naming `data`, as a registry publishes
+    /// one: what a lockfile's `integrity` must hold for these bytes.
+    fn sri_of(data: &[u8]) -> String {
+        use sha2::{Digest, Sha512};
+        let engine = &base64::engine::general_purpose::STANDARD;
+        format!("sha512-{}", base64::Engine::encode(engine, Sha512::digest(data)))
+    }
+
     // A lockfile key is only ever a package path inside the project.
     #[test]
     fn lockfile_key_package_accepts_only_package_paths() {
@@ -3222,6 +3290,184 @@ mod tests {
         assert!(!platform_list_allows(Some(&json!(["!musl"])), "musl"));
         assert!(platform_list_allows(Some(&json!(["musl", "!glibc"])), "musl"));
         assert!(!platform_list_allows(Some(&json!(["musl", "!glibc"])), "glibc"));
+    }
+
+    /// The `libc` arm against a host named by the test, so every branch of it
+    /// is exercised on every machine.
+    ///
+    /// The case that matters is unreachable from `entry_matches_platform`
+    /// alone: on any Linux leg whose libc `node_libc` can determine (glibc AND
+    /// musl CI included) the `None` arm never runs, so the rule that refuses a
+    /// declared-libc package on a host that cannot say what it is would go
+    /// unproven -- and it is the arm a lockfile actually reaches for
+    /// `libc`-declaring platform packages.
+    #[test]
+    fn libc_declared_against_an_unknown_host_is_a_non_match() {
+        use serde_json::json;
+
+        let declaring = |libc: serde_json::Value| LockfileEntry {
+            libc: Some(libc),
+            ..LockfileEntry::default()
+        };
+
+        // Unknown host (`libc = None`, npm's `undefined`): a declared list is
+        // a non-match because the comparison cannot be made, and an entry that
+        // declares nothing is admitted whatever the field would have said.
+        assert!(
+            !entry_matches_platform_for(&declaring(json!(["glibc"])), "linux", "x64", None),
+            "a declared libc does not match a host whose libc is unknown"
+        );
+        assert!(
+            entry_matches_platform_for(&LockfileEntry::default(), "linux", "x64", None),
+            "an entry that declares no libc is admitted on an unknown host"
+        );
+
+        // A known host: the declared list decides.
+        assert!(
+            !entry_matches_platform_for(&declaring(json!(["!musl"])), "linux", "x64", Some("musl")),
+            "`!musl` refuses the musl host it excludes"
+        );
+        assert!(
+            !entry_matches_platform_for(&declaring(json!(["glibc"])), "linux", "x64", Some("musl")),
+            "a glibc-only package does not match a musl host"
+        );
+        assert!(
+            entry_matches_platform_for(&declaring(json!(["glibc"])), "linux", "x64", Some("glibc")),
+            "and it does match the glibc host it names"
+        );
+
+        // The parameters really are consulted, rather than the host being read
+        // behind them: an entry for another platform is refused by the same
+        // call that admitted it above.
+        let other_platform = LockfileEntry {
+            os: Some(json!(["darwin"])),
+            ..LockfileEntry::default()
+        };
+        assert!(!entry_matches_platform_for(
+            &other_platform,
+            "linux",
+            "x64",
+            Some("glibc")
+        ));
+        assert!(entry_matches_platform_for(
+            &other_platform,
+            "darwin",
+            "x64",
+            Some("glibc")
+        ));
+        let other_cpu = LockfileEntry {
+            cpu: Some(json!(["arm64"])),
+            ..LockfileEntry::default()
+        };
+        assert!(!entry_matches_platform_for(
+            &other_cpu,
+            "linux",
+            "x64",
+            Some("glibc")
+        ));
+        assert!(entry_matches_platform_for(
+            &other_cpu,
+            "linux",
+            "arm64",
+            Some("glibc")
+        ));
+
+        // End to end and host-independent: the real function consults the
+        // host, so this only pins what it does with it -- the anonymous entry
+        // is admitted everywhere, and the check agrees with the same rule
+        // evaluated against the host of this run.
+        let none = LockfileEntry::default();
+        assert!(entry_matches_platform(&none));
+        assert_eq!(
+            entry_matches_platform(&declaring(json!(["glibc"]))),
+            match node_libc() {
+                Some(libc) => libc == "glibc",
+                None => false,
+            }
+        );
+    }
+
+    /// The cache is consulted before the network: a tarball already stored
+    /// under its integrity is installed with NO server to fetch it from.
+    ///
+    /// This is the seam `install()` uses: `fetch_and_extract` is
+    /// `tarball_bytes` (which resolves the cache directory once, from the
+    /// process environment) then `extract_tarball_with`, and
+    /// `tarball_bytes_with` is that same lookup and store with the directory
+    /// passed in. Driving the explicit-directory form is what makes the claim
+    /// testable in-process: the real `install()` cannot be pointed at a
+    /// directory of a test's choosing, because `OAM_CACHE_DIR` is read once
+    /// per process and this crate forbids `unsafe`, so a test cannot set it.
+    /// The wiring underneath -- a lockfile going through `install()`, the
+    /// cache directory coming from the environment, the server's fetch count
+    /// -- is covered by tests/install_live_registry.rs, which re-execs the
+    /// test binary for exactly that reason.
+    ///
+    /// The dead URL is the point: a port with no listener refuses the
+    /// connection, so an attempted fetch fails loudly instead of quietly
+    /// succeeding against a live server that would hide the cache.
+    #[test]
+    fn a_cached_tarball_is_installed_without_fetching_it() {
+        let tmp = fresh_dir("cache-hit");
+        let cache = tmp.join("cache").join("tarballs");
+        std::fs::create_dir_all(&cache).unwrap();
+        // The bytes the registry would serve, and the integrity naming them.
+        let data = tarball_of(&[
+            (
+                "package/package.json",
+                r#"{"name":"cached","version":"1.0.0"}"#,
+            ),
+            ("package/index.js", "exports.cached = true;\n"),
+        ]);
+        let integrity = sri_of(&data);
+        crate::tarball_cache::put_in(&cache, &integrity, &data, verify_integrity);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = http_client_builder().no_proxy().build().unwrap();
+
+        // A port with no listener: nothing is bound, so a refusal would be
+        // the connection's, not a 404 from a server that answered.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let dead = format!("http://127.0.0.1:{port}/cached/-/cached-1.0.0.tgz");
+
+        // Without a cache directory this URL cannot install. That is the
+        // control: it shows the hit below is the cache and not a server that
+        // answered on a URL that turned out to work.
+        assert!(
+            tarball_bytes_with(None, &rt, &client, &dead, Some(&integrity)).is_err(),
+            "the dead URL must be unusable, or the next assertion proves nothing"
+        );
+
+        // With the entry in the cache, the same URL is never contacted.
+        let got = tarball_bytes_with(Some(&cache), &rt, &client, &dead, Some(&integrity))
+            .expect("a cached tarball needs no server");
+        assert_eq!(got, data, "the cache served the stored bytes");
+        let dest = tmp.join("node_modules").join("cached");
+        extract_tarball_with(&got, &dest, false, &mut Vec::new()).unwrap();
+        assert!(dest.join("index.js").is_file());
+
+        // An integrity the cache does not hold is a MISS even though the
+        // bytes for that package are right there: the key is the integrity
+        // string the lockfile records, never the tarball's contents.
+        let other = format!("sha512-{}", "A".repeat(86));
+        assert!(
+            tarball_bytes_with(Some(&cache), &rt, &client, &dead, Some(&other)).is_err(),
+            "another integrity falls through to the fetch"
+        );
+        // And an entry with NO integrity never reads the cache at all: there
+        // is nothing to key the lookup by, so the bytes the cache holds for
+        // this package must not be served.
+        assert!(
+            tarball_bytes_with(Some(&cache), &rt, &client, &dead, None).is_err(),
+            "a lockfile without an integrity cannot be served from the cache"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// The diagnostic names what the entry requires and what this build is, so
@@ -4018,6 +4264,94 @@ mod tests {
         );
         // No marker: a later warm install re-attempts it.
         assert!(!stamp.exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// An optional package's failed script stops neither the install nor the
+    /// packages after it.
+    ///
+    /// The single-package case is already pinned above
+    /// (`a_failed_optional_script_is_a_warning_not_an_error`); what that test
+    /// cannot show is the CONSEQUENCE, because with one package there is
+    /// nothing left to continue to. Here a required package is queued behind
+    /// the failing optional one, so the pass continuing is observable: the
+    /// required package's script still runs and still gets its run-once
+    /// stamp, and the only diagnostic is the optional package's Warning. Read
+    /// off the diagnostics alone this would be ambiguous -- an Error and a
+    /// Warning look equally "reported" -- which is why the assertion is on
+    /// what ran, not just on what was said.
+    #[test]
+    fn an_optional_entrys_failed_script_does_not_fail_the_install() {
+        let tmp = fresh_dir("optional-script-continues");
+        let nm = tmp.join("node_modules");
+        let scripts_ran_dir = nm.join(".oam").join("scripts-ran");
+        let optional_dir = nm.join("fsevents");
+        let required_dir = nm.join("after");
+        std::fs::create_dir_all(&optional_dir).unwrap();
+        std::fs::create_dir_all(&required_dir).unwrap();
+
+        let optional_stamp = script_marker_path(&scripts_ran_dir, "node_modules/fsevents");
+        let required_stamp = script_marker_path(&scripts_ran_dir, "node_modules/after");
+        let pending = vec![
+            PendingScripts {
+                pkg_dir: optional_dir,
+                pkg_name: "fsevents".to_string(),
+                // `exit 1` works under both `sh -c` and `cmd /C`.
+                scripts: vec![("postinstall", "exit 1".to_string())],
+                marker_path: optional_stamp.clone(),
+                is_optional: true,
+            },
+            PendingScripts {
+                pkg_dir: required_dir.clone(),
+                pkg_name: "after".to_string(),
+                scripts: vec![("postinstall", "echo ran > ran.txt".to_string())],
+                marker_path: required_stamp.clone(),
+                is_optional: false,
+            },
+        ];
+        let mut errors = Vec::new();
+        run_lifecycle_scripts(&pending, &nm, &mut errors);
+
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].code, "OAM-PKG0009");
+        assert_eq!(
+            errors[0].severity,
+            Severity::Warning,
+            "the optional package's failure must not make the install fail"
+        );
+        assert!(
+            errors[0].message.contains("fsevents") && errors[0].message.contains("optional"),
+            "and the diagnostic names the package and why it is not fatal: {}",
+            errors[0].message
+        );
+        // The install continued: the next package's script ran and stamped.
+        assert!(
+            required_dir.join("ran.txt").is_file(),
+            "a failure in an optional package must not skip the packages after it"
+        );
+        assert!(required_stamp.is_file(), "and its run-once stamp is written");
+        assert!(
+            !optional_stamp.exists(),
+            "the optional package gets no stamp, so a warm install re-attempts it"
+        );
+
+        // A required package's failure is the contrast that makes the above
+        // mean something: the same failure shape, an Error severity.
+        let mut errors = Vec::new();
+        run_lifecycle_scripts(
+            &[PendingScripts {
+                pkg_dir: nm.join("required"),
+                pkg_name: "required".to_string(),
+                scripts: vec![("postinstall", "exit 1".to_string())],
+                marker_path: script_marker_path(&scripts_ran_dir, "node_modules/required"),
+                is_optional: false,
+            }],
+            &nm,
+            &mut errors,
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].severity, Severity::Error);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

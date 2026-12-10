@@ -2033,4 +2033,86 @@ mod tests {
             keys(&tree)
         );
     }
+
+    /// An optional peer that RESOLVES but has nowhere legal to go is given up
+    /// on at the second exit from `place` -- not the `NoMatch` one (which
+    /// `an_unsatisfiable_optional_peer_is_left_out` covers), but the
+    /// `chosen.is_none()` one where every target returned `Conflict`. That is
+    /// the fixpoint's termination guard: `next_problem_edge` keeps selecting
+    /// the edge until it is recorded in `given_up`, so a missed record here
+    /// HANGS rather than failing, which no other test in this module would
+    /// catch (a hang is not an assertion failure).
+    ///
+    /// The graph: `a` optional-peers on `ms@^2`, and `b` REQUIRED-peers on
+    /// `ms@^1`. Only `ms@1` exists. Whichever lands at the top, the other's
+    /// edge cannot be satisfied there, so the optional one has nothing it can
+    /// replace and no empty slot -- `can_place_current` falls through to its
+    /// final `Conflict`.
+    #[test]
+    fn an_unplaceable_optional_peer_terminates_the_fixpoint() {
+        let mut src = peer_source(&[
+            ("a", &[("1.0.0", &[], &[("ms", "^2.0.0", true)])]),
+            ("b", &[("1.0.0", &[], &[("ms", "^1.0.0", false)])]),
+            ("ms", &[("1.0.0", &[], &[])]),
+        ]);
+        // This must RETURN. A missing `given_up` record spins `build()` here.
+        let tree = resolve(
+            &root(&[("a", "^1.0.0"), ("b", "^1.0.0")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[],
+            &[],
+        )
+        .expect("the fixpoint terminates: the optional peer is left out");
+        // The optional peer did not land: ^2 cannot be satisfied by ms@1.
+        assert!(
+            tree.at_key("node_modules/ms").is_some(),
+            "the required peer's ms@1 is placed: {:?}",
+            keys(&tree)
+        );
+        let ms = tree.at_key("node_modules/ms").expect("ms");
+        assert_eq!(
+            tree.nodes[ms].version.normalized(),
+            "1.0.0",
+            "the version the required peer needs, not the optional one"
+        );
+        // And the package that optional-peers on it is still installed: an
+        // unsatisfiable optional peer must not take its dependent with it.
+        assert!(
+            tree.at_key("node_modules/a").is_some(),
+            "the optional-peer's dependent is still placed: {:?}",
+            keys(&tree)
+        );
+        assert!(
+            tree.at_key("node_modules/b").is_some(),
+            "and so is the required one's: {:?}",
+            keys(&tree)
+        );
+    }
+
+    /// The mirror: a REQUIRED peer with nowhere to go is a `NoMatch` naming the
+    /// peer, not a silent omission. Same graph, `optional: true` flipped off --
+    /// which is the whole point, because it proves the required/optional
+    /// asymmetry is real rather than asserted in a comment.
+    #[test]
+    fn an_unplaceable_required_peer_is_refused() {
+        let mut src = peer_source(&[
+            ("a", &[("1.0.0", &[], &[("ms", "^2.0.0", false)])]),
+            ("b", &[("1.0.0", &[], &[("ms", "^1.0.0", false)])]),
+            ("ms", &[("1.0.0", &[], &[])]),
+        ]);
+        match resolve(
+            &root(&[("a", "^1.0.0"), ("b", "^1.0.0")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[],
+            &[],
+        ) {
+            Err(ResolveError::NoMatch { name, spec }) => {
+                assert_eq!(name, "ms", "the refusal names the peer");
+                assert_eq!(spec, "^2.0.0", "and the range that could not be met");
+            }
+            other => panic!("a required peer with nowhere to go must be refused, got {other:?}"),
+        }
+    }
 }

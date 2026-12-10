@@ -638,4 +638,57 @@ mod tests {
         );
         assert!(PACKUMENT_ACCEPT.starts_with(ABBREVIATED_TYPE));
     }
+
+    /// `with_credential` attaches a credential ONLY when it is scoped to this
+    /// registry's own base, and DROPS it otherwise.
+    ///
+    /// The DROP branch is the security-relevant one, and the live test does
+    /// not reach it: `crates/oam_pkg/tests/registry_live.rs` proves a matching
+    /// token is sent, but nothing proves a NON-matching one is withheld. The
+    /// remaining risk is a caller wiring the wrong pair -- `Registry::new` on a
+    /// public URL with `npmrc.credential_for` of a private host -- and this
+    /// method is the last check before a token reaches the wire.
+    #[test]
+    fn with_credential_only_keeps_a_credential_scoped_to_the_base() {
+        let client = || {
+            reqwest::ClientBuilder::new()
+                .no_proxy()
+                .build()
+                .expect("a client")
+        };
+
+        // A token scoped to the registry's own host: attached.
+        let npmrc = crate::npmrc::Npmrc::parse(
+            "//private.example.test/:_authToken=private-token\n",
+            &|_| None,
+        )
+        .expect("parse");
+        let private = "https://private.example.test";
+        let credential = npmrc.credential_for(private);
+        assert!(credential.is_some(), "the token is scoped to this base");
+        let registry = Registry::new(Some(private), client())
+            .expect("a registry")
+            .with_credential(credential);
+        assert!(
+            registry.has_credential(),
+            "a credential for this base must be kept"
+        );
+
+        // The SAME credential handed to a registry on another host: dropped,
+        // so nothing can send the private token to a public registry.
+        let public = "https://registry.npmjs.org";
+        let registry = Registry::new(Some(public), client())
+            .expect("a registry")
+            .with_credential(npmrc.credential_for(private));
+        assert!(
+            !registry.has_credential(),
+            "a credential scoped to another host must NOT attach to {public}"
+        );
+
+        // And `None` is the ordinary no-credential path, not a panic.
+        let registry = Registry::new(Some(public), client())
+            .expect("a registry")
+            .with_credential(None);
+        assert!(!registry.has_credential());
+    }
 }
