@@ -922,6 +922,10 @@ const KNOWN_CODES: &[(&str, &str)] = &[
         "`oam update --version` (or `--version=<tag>`) was given. `oam update` updates the project's dependencies inside the ranges package.json declares and never edits package.json or moves the binary; the flag that updates the oam binary belongs to `oam self-update`, which `oam update` used to alias. Re-run it as `oam self-update --version <tag>`. Nothing was changed.",
     ),
     (
+        "OAM-PKG0023",
+        "Warning: the project's `.npmrc` sets a key oam does not honour -- a proxy, a client certificate, `strict-ssl`, or a username/password pair. The request goes out without it, so a registry that requires one of those answers 401/403 rather than being reached. The honoured keys are `registry`, `@scope:registry`, `//host/:_authToken` and `//host/:_auth`.",
+    ),
+    (
         "OAM-NATIVE0001",
         "Thrown as an Error's `code` at require() time, not an ODIF diagnostic: native .node addons are disabled by default, because a Node-built addon can deadlock the OS loader inside oam. Set OAM_ENABLE_NATIVE_ADDONS=1 to opt in to oam's N-API support (alpha). Catchable, so `try { require(native) } catch { /* JS fallback */ }` keeps working.",
     ),

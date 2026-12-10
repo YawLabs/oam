@@ -48,6 +48,16 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
   lockfile writer rather than re-derived, because `peer` is a property of the whole graph. Not
   modelled yet: npm's peer-*set* co-placement and `override`/`--force` conflict resolution, so a
   graph whose peers genuinely disagree is refused rather than approximated.
+- **Private registries and `.npmrc`.** `oam add` / `oam install` / `oam update` read npm's
+  `.npmrc` (project file over user file, with `${VAR}` expansion) for `registry`,
+  `@scope:registry`, and `//host/path/:_authToken` / `:_auth`. A credential is scoped to the
+  URL prefix it names and is sent nowhere else -- neither to a different host nor from a
+  scope's registry to the default one -- the longest matching prefix wins, and a prefix stops
+  at a `/`. A registry that redirects a request elsewhere does not take the `Authorization`
+  header with it (reqwest 0.13 strips it on a host/port/scheme change; measured against its
+  source, which the design had left as an unchecked claim). Unsupported keys (`proxy`,
+  `cert`/`key`, `strict-ssl`, `username`/`_password`, ...) are reported by name in an
+  `OAM-PKG0023` warning rather than ignored silently.
 
 ### Changed
 

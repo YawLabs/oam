@@ -2796,7 +2796,7 @@ fn make_lockfile_current(
             return Some(ExitCode::FAILURE);
         }
     };
-    let registry = match oam_pkg::registry::Registry::new(registry_url, client) {
+    let registry = match build_registry(registry_url, None, &project_dir, client, json) {
         Ok(registry) => registry,
         Err(e) => {
             render(
@@ -2924,6 +2924,54 @@ fn empty_tree(root: &oam_pkg::resolve::RootManifest) -> oam_pkg::resolve::Tree {
             optional: false,
         }],
     }
+}
+
+/// Builds the registry a package command talks to: `explicit` when the user
+/// passed `--registry`, else the `.npmrc`'s registry for the package being
+/// fetched (a scope's own registry over the default), else npm's public one.
+///
+/// The `.npmrc` is read once per project (a project file over the user one),
+/// and its warning list is drained to stderr: a `proxy=` line oam is not
+/// honouring is the kind of thing a user must be told, not silently unproxied.
+///
+/// The credential is resolved for the chosen base URL specifically, so a
+/// private host's token is never attached to a request to a different host.
+fn build_registry(
+    explicit: Option<&str>,
+    package: Option<&str>,
+    project_dir: &Path,
+    client: reqwest::Client,
+    json: bool,
+) -> Result<oam_pkg::registry::Registry, oam_pkg::registry::RegistryClientError> {
+    let npmrc = oam_pkg::npmrc::Npmrc::layered(project_dir, &|key| std::env::var(key).ok())
+        .unwrap_or_default();
+    for ignored in npmrc.ignored_keys() {
+        render(
+            &Diagnostic::new(
+                "OAM-PKG0023",
+                Severity::Warning,
+                Origin::Install,
+                format!(
+                    ".npmrc sets {ignored}, which oam does not honour; the request goes out \
+                     without it"
+                ),
+            ),
+            json,
+        );
+    }
+    // `--registry` wins outright; otherwise a scope's registry, then the
+    // default from `.npmrc`. `package` is the name being fetched when the
+    // caller knows it (a scoped registry applies to that scope alone).
+    let base = explicit.or_else(|| {
+        package
+            .and_then(|name| npmrc.registry_for(name))
+            .or(npmrc.registry())
+    });
+    let registry = oam_pkg::registry::Registry::new(base, client)?;
+    // Resolve the credential against the registry's OWN base, which is the
+    // whole point: a token scoped to another host must not be sent here.
+    let credential = npmrc.credential_for(registry.base());
+    Ok(registry.with_credential(credential))
 }
 
 /// `oam install`: reify the lockfile, resolving it first when it is stale.
@@ -3375,7 +3423,16 @@ fn add_command(packages: &[String], options: AddSaveOptions<'_>, json: bool) -> 
             return ExitCode::FAILURE;
         }
     };
-    let registry = match oam_pkg::registry::Registry::new(options.registry, client) {
+    // `.npmrc` decides the base when `--registry` is absent, and a spec for a
+    // scoped package picks up that scope's registry.
+    let scoped_name = packages.first().map(String::as_str);
+    let registry = match build_registry(
+        options.registry,
+        scoped_name,
+        &project_dir,
+        client,
+        json,
+    ) {
         Ok(registry) => registry,
         Err(e) => {
             render(
@@ -3747,7 +3804,7 @@ fn update_command(
                 return ExitCode::FAILURE;
             }
         };
-        let registry = match oam_pkg::registry::Registry::new(registry_url, client) {
+        let registry = match build_registry(registry_url, None, &project_dir, client, json) {
             Ok(registry) => registry,
             Err(e) => {
                 render(

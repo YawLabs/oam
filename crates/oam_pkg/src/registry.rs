@@ -34,10 +34,15 @@
 //!
 //! # What is not here
 //!
-//! `.npmrc` (so a private registry, a proxy or a custom CA does not work
-//! yet), auth tokens, ETag revalidation, and a packument cache. Each is a
-//! named gap rather than an approximation: a request that needs any of them
-//! fails loudly at the registry rather than being sent somewhere unintended.
+//! An ETag packument cache and a packument cache. Each is a named gap rather
+//! than an approximation: a request that needs them re-fetches.
+//!
+//! `.npmrc` IS handled, in [`crate::npmrc`]: a private registry, a scoped
+//! registry, and a `//host/:_authToken` credential are read there and the
+//! credential is attached here ([`Registry::with_credential`]). Still NOT
+//! handled, and named so rather than silently ignored: `proxy`, `cert`/`key`,
+//! `cafile`, `strict-ssl=false`, and `username`/`_password` basic-auth pairs
+//! ([`crate::npmrc`] reports each by name through `ignored_keys`).
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -120,6 +125,14 @@ pub enum RegistryClientError {
 pub struct Registry {
     client: reqwest::Client,
     base: String,
+    /// The credential to send this registry's requests, if any.
+    ///
+    /// Resolved ONCE, against this registry's own base URL, when the registry
+    /// is built -- not per request. That is deliberate: the value is a
+    /// property of "which host am I talking to", and resolving it per request
+    /// would invite a future change that read the credential for a URL it was
+    /// not built for.
+    credential: Option<crate::npmrc::Credential>,
 }
 
 impl Registry {
@@ -150,7 +163,39 @@ impl Registry {
         Ok(Registry {
             client,
             base: trimmed.to_owned(),
+            credential: None,
         })
+    }
+
+    /// The same registry, sending `credential` on every request.
+    ///
+    /// The credential is validated against THIS registry's base URL at build
+    /// time: if `credential` is not scoped to a prefix of `base`, it is
+    /// dropped (and `None` returned), so a caller cannot accidentally hand a
+    /// private host's token to the public registry by wiring the wrong pair.
+    /// [`crate::npmrc::Npmrc::credential_for`] already does that check; this
+    /// repeats it because `Registry` is a public type a caller may build
+    /// directly.
+    ///
+    /// A credential whose prefix does not match this base is silently
+    /// dropped rather than refused: the same `.npmrc` legitimately holds
+    /// tokens for several hosts, and the caller resolving one of them is not
+    /// an error.
+    pub fn with_credential(
+        mut self,
+        credential: Option<&crate::npmrc::Credential>,
+    ) -> Registry {
+        self.credential = credential
+            .filter(|credential| {
+                crate::npmrc::url_matches_prefix(&self.base, credential.prefix())
+            })
+            .cloned();
+        self
+    }
+
+    /// Whether a credential is configured for this registry.
+    pub fn has_credential(&self) -> bool {
+        self.credential.is_some()
     }
 
     /// The registry's base URL, without a trailing slash.
@@ -213,7 +258,7 @@ impl Registry {
                 std::thread::sleep(Duration::from_millis(500));
             }
             let outcome = rt.block_on(async {
-                let resp = self
+                let mut request = self
                     .client
                     .get(&url)
                     .header(reqwest::header::ACCEPT, accept)
@@ -222,7 +267,16 @@ impl Registry {
                     // that an encoded tarball could never reach the installer
                     // unasked. A packument is small and worth compressing, but
                     // the decision stays visible here rather than implicit.
-                    .header(reqwest::header::ACCEPT_ENCODING, "gzip")
+                    .header(reqwest::header::ACCEPT_ENCODING, "gzip");
+                // The credential, when one is scoped to this registry's host.
+                // reqwest strips `Authorization` on a cross-host redirect
+                // (redirect.rs's `remove_sensitive_headers`, which compares
+                // scheme, host AND port), so a registry that redirects the
+                // request elsewhere does not take the token with it.
+                if let Some(credential) = &self.credential {
+                    request = request.header(reqwest::header::AUTHORIZATION, credential.header());
+                }
+                let resp = request
                     .send()
                     .await
                     .map_err(|e| {

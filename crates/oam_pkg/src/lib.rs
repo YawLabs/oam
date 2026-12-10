@@ -31,6 +31,10 @@
 //! * [`registry`] -- fetching a packument over HTTP and decoding it. The one
 //!   part of this crate that does network I/O, and it does no more than that:
 //!   it is handed a client, it fetches, it parses.
+//! * [`npmrc`] -- where the registry is and what credential to send it: an
+//!   owned subset of npm's `.npmrc` (a project file over a user file,
+//!   `${VAR}` expansion, `@scope:registry`, and tokens scoped to a URL prefix
+//!   so a private host's credential never reaches a different one).
 //! * [`pick`] -- choosing which published version a spec names, as
 //!   npm-pick-manifest does.
 //! * [`entry`] -- writing one `packages` entry from a picked manifest, as
@@ -76,6 +80,7 @@ pub mod entry;
 pub mod json;
 pub mod lockdoc;
 pub mod manifest;
+pub mod npmrc;
 pub mod pick;
 pub mod plan;
 pub mod registry;

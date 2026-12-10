@@ -305,3 +305,88 @@ fn the_abbreviated_type_is_the_prefix_of_the_accept_header() {
         "the full type is offered as a fallback"
     );
 }
+
+/// A credential scoped to the registry's host is SENT, and one scoped
+/// elsewhere is NOT -- the whole reason `.npmrc` tokens are keyed by URL
+/// prefix. Driven over the wire against a registry that requires the token,
+/// so this proves the header is really on the request, not just configured.
+#[test]
+fn a_token_scoped_to_the_host_reaches_the_wire_and_one_scoped_elsewhere_does_not() {
+    let token = "s3cret-token";
+    let fake = FakeRegistry::start_with(
+        universe(),
+        Behaviors::new().require_token(Route::Packuments, token),
+    )
+    .expect("start the registry");
+    let rt = runtime();
+    let host = fake.url().replace("http://", "");
+
+    // The right token: named for this host, so it is attached and accepted.
+    let npmrc = oam_pkg::npmrc::Npmrc::parse(
+        &format!("//{host}/:_authToken={token}\n"),
+        &|_| None,
+    )
+    .expect("parse the npmrc");
+    let credential = npmrc.credential_for(&fake.url());
+    assert!(credential.is_some(), "the token is scoped to this host");
+    let registry = Registry::new(Some(&fake.url()), client())
+        .expect("a registry")
+        .with_credential(credential);
+    assert!(registry.has_credential());
+    let packument = registry
+        .packument(&rt, "left-pad", 0)
+        .expect("the token is accepted");
+    assert_eq!(packument.get("name").and_then(|n| n.as_str()), Some("left-pad"));
+    // The fake registry records what it saw, so the header is not assumed.
+    let requests = fake.requests_matching(&Route::Packuments);
+    assert_eq!(
+        requests.last().and_then(|r| r.bearer_token()).as_deref(),
+        Some(token),
+        "the bearer token reached the server"
+    );
+
+    // A token scoped to a DIFFERENT host is not sent here: the request is
+    // then rejected, which is the failure the scoping exists to produce
+    // instead of a leak.
+    let other = oam_pkg::npmrc::Npmrc::parse(
+        "//some-other-host.example.test/:_authToken=other-token\n",
+        &|_| None,
+    )
+    .expect("parse the npmrc");
+    let registry = Registry::new(Some(&fake.url()), client())
+        .expect("a registry")
+        .with_credential(other.credential_for(&fake.url()));
+    assert!(
+        !registry.has_credential(),
+        "a token scoped to another host must not attach to this one"
+    );
+    match registry.packument(&rt, "left-pad", 0) {
+        Err(RegistryClientError::Http { .. }) => {}
+        other => panic!("a tokenless request to a guarded registry must fail, got {other:?}"),
+    }
+    let requests = fake.requests_matching(&Route::Packuments);
+    assert_eq!(
+        requests.last().and_then(|r| r.authorization()),
+        None,
+        "no Authorization header at all for a foreign-host token"
+    );
+}
+
+/// A 401 from a registry the caller has no token for is a plain HTTP failure,
+/// not a transport retry storm: the status is the registry's final word.
+#[test]
+fn a_guarded_registry_without_a_token_fails_on_status() {
+    let fake = FakeRegistry::start_with(
+        universe(),
+        Behaviors::new().require_token(Route::Packuments, "needed"),
+    )
+    .expect("start the registry");
+    let registry = Registry::new(Some(&fake.url()), client()).expect("a registry");
+    let rt = runtime();
+    match registry.packument(&rt, "left-pad", 0) {
+        Err(RegistryClientError::Http { transient, .. }) => {
+            assert!(!transient, "401 is not transient; there is nothing to retry");
+        }
+        other => panic!("expected an HTTP status failure, got {other:?}"),
+    }
+}

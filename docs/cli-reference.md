@@ -30,6 +30,38 @@ pretty-printed errors — the form agents should consume. The envelope is
 documented at <https://oamjs.org/docs/odif>, and every code it can carry at
 <https://oamjs.org/docs/errors>.
 
+### Registries and `.npmrc`
+
+`oam add` / `oam install` / `oam update` read npm's `.npmrc` to choose a
+registry and, for a private one, what credential to send. `--registry <url>`
+overrides it outright. Honoured keys:
+
+| Key | Effect |
+|---|---|
+| `registry=<url>` | The default registry (npm's public one when unset). |
+| `@scope:registry=<url>` | That scope's own registry, e.g. `@acme:registry=https://npm.internal.example.com`. |
+| `//host[:port]/path/:_authToken=<token>` | Sent as `Authorization: Bearer <token>`, but **only** to URLs under `//host/path/`. |
+| `//host[:port]/path/:_auth=<base64>` | Sent as `Authorization: Basic <base64>`, npm's older spelling. |
+
+Layering is npm's: the nearest `.npmrc` at or above the project directory
+**wins over** the user file (`$XDG_CONFIG_HOME/npm/npmrc`, else `~/.npmrc`),
+and `${VAR}` / `${VAR-default}` in either file expand against the environment.
+
+A credential is scoped to a **URL prefix**, never to the registry in general:
+a token for `npm.internal.example.com` is not sent to `registry.npmjs.org`, and
+a scope's registry does not inherit the default registry's token — the two
+leaks that "attach the registry's token" would cause. The **longest** matching
+prefix wins, and a prefix must end at a `/`, so `//host/team/` does not match
+`//host/team-other/`. A registry that redirects a request to another host does
+not take the `Authorization` header with it (reqwest strips it on a
+host/port/scheme change).
+
+Not honoured, and reported by name in an `OAM-PKG0023` warning so a request
+never goes out silently misconfigured: `proxy`, `https-proxy`, `noproxy`,
+`strict-ssl`, `always-auth`, `cafile`, `ca`, `cert`, `key`, `username`,
+`_password`, and the `fetch-retries*` knobs. A registry that needs one of them
+answers 401/403 rather than being reached.
+
 Every check -- `oam check`, and the one `oam run --check=warn` or
 `--check=block` makes -- also sees oam's own declarations for the `oam:` modules
 (`oam:mcp`, `oam:test`, `oam:ai`, `oam:permissions`) and the `oam` global.
