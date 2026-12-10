@@ -2,8 +2,8 @@
 # =============================================================================
 # The ci-local.sh step ledger: which steps already passed on EXACTLY this tree
 # =============================================================================
-# ci-local.sh is fourteen steps and about seventy minutes, and it is
-# release-local.sh's local gate. When one late step fails -- step 13's script
+# ci-local.sh is thirteen steps and about seventy minutes, and it is
+# release-local.sh's local gate. When one late step fails -- step 12's script
 # suite flaked under load on 2026-10-04, an hour in -- the operator re-runs
 # the whole file, and the twelve steps that passed run again to reach the one
 # that did not. The ledger remembers each step that passed, keyed to the tree
@@ -32,7 +32,7 @@
 # One token, sha256 over all of it. Anything else -- node's version, an OAM_*
 # knob -- is NOT in the key; steps whose outcome such a thing decides are not
 # marked when they take the self-skip path (ci-local.sh marks only a step
-# that actually RAN and passed). Step 14 runs on a toolchain of its own
+# that actually RAN and passed). Step 13 runs on a toolchain of its own
 # (nightly + miri), which ci-local.sh adds to that ONE step's key as an extra
 # input: a `rustup update nightly` changes every aliasing verdict and nothing
 # else here.
@@ -149,7 +149,7 @@ ci_ledger_cargo_env() {
 # `rustc -V` and `cargo -V` lines followed by the cargo environment lines
 # (ci_ledger_cargo_env). Every further argument is one more input, in the
 # order the caller passes them: ci-local.sh passes its flags in a fixed order,
-# and for step 14 the nightly toolchain that step alone runs on. Empty <head>
+# and for step 13 the nightly toolchain that step alone runs on. Empty <head>
 # or <tree-id> is refused: a key made from a missing part would be a key that
 # matches the wrong tree.
 ci_ledger_key_from() {

@@ -222,10 +222,3 @@ unlisted one is not installed (a note says where to read it). Any failure
 leaves the installed binary as it was. It updates oam where it currently lives, or `$OAM_INSTALL_DIR/oam`
 when that is set. `OAM_SELF_UPDATE_URL` (with `--version`) fetches the
 release's files from another base; they must still verify.
-
-## Not yet wired
-
-- The npm channel. The packages are prepared in `npm/` under the name `oamjs`
-  (a launcher plus one binary package per shipped target, selected through
-  `optionalDependencies`; no postinstall script), but nothing is published
-  yet. `npm/README.md` has the design.

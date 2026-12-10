@@ -68,7 +68,7 @@
 //   node scripts/mcp-sidecar-matrix.mjs --list
 //   node scripts/mcp-sidecar-matrix.mjs --self-test     # checks THIS harness;
 //                                                       # no network, no npm, no oam;
-//                                                       # ci-local.sh step 13 runs it
+//                                                       # ci-local.sh step 12 runs it
 //   OAM_BIN=/path/to/oam node scripts/mcp-sidecar-matrix.mjs
 //   OAM_MATRIX_BROWSER=/path/to/chrome     # browser for puppeteer + playwright
 //   OAM_MATRIX_DATABASE_URL=postgresql://  # default postgres@127.0.0.1:5432
@@ -2098,7 +2098,7 @@ function respReply(argv) {
 // matrix does, and has a node die of the interrupt the way the matrix does.
 // The last hands npm's arguments to a node spawned the way npm is, which must
 // get each quoted path whole. No network, npm or oam, and no disk beyond
-// reading this file. scripts/ci-local.sh runs all of it (step 13).
+// reading this file. scripts/ci-local.sh runs all of it (step 12).
 
 /** Compares by JSON shape -- the assertions here are all arrays of specs, and a
  *  printed expected-vs-actual is what makes a regression diagnosable. */

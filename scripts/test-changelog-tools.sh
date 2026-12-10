@@ -24,7 +24,7 @@
 #
 # Separate from test-scripts.sh, which is spawn-bound and minutes long: this
 # suite is fixture-driven, needs no build, and belongs next to the two scripts
-# it covers. It runs wherever ci-local.sh step 13 does, and in a release that
+# it covers. It runs wherever ci-local.sh step 12 does, and in a release that
 # is only the Windows box: the Linux and Mac legs run scripts/build-remote.sh,
 # which never calls it. Portable anyway, so a Linux or Mac checkout can run it
 # too: bash, POSIX awk, grep, cmp and mktemp only. No `sed -i` (BSD sed wants

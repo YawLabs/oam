@@ -4956,9 +4956,9 @@ group "ci-local.sh -- gate wiring"
 
 # A mistyped flag used to be dropped and the full gate ran. The argument loop
 # is lifted out of the script and run on its own, NOT by invoking ci-local.sh:
-# this suite is ci-local.sh's step 13, so a loop that stopped refusing would
+# this suite is ci-local.sh's step 12, so a loop that stopped refusing would
 # otherwise start a whole nested gate from inside the test (and that gate's
-# step 13 another). Run alone, a loop that lets the argument through just
+# step 12 another). Run alone, a loop that lets the argument through just
 # prints REACHED. `bash -c <text> <name> <args>` sets $0 to <name>, which is
 # what the loop's pre-push allowance reads.
 CIL_LOOP="$(awk '/^for arg in "\$@"; do$/ { on = 1 } on { print } on && /^done$/ { exit }' scripts/ci-local.sh)"
@@ -5067,7 +5067,7 @@ done
 if [ -z "$VENDOR_BAD" ]; then pass; else fail "vendored-crate gate out of sync:$VENDOR_BAD"; fi
 
 # The sidecar matrix's self-test holds the release gate's own verdicts, and it
-# ran in no gate at all until ci-local.sh step 13 called it -- so a matrix edit
+# ran in no gate at all until ci-local.sh step 12 called it -- so a matrix edit
 # that turned an oam regression into a warn passed every release. A ci-local.sh
 # that stopped calling it would put it back there with every step green.
 # Anchored to the `if`/`elif` that RUNS it: the step's failure message quotes
@@ -5297,45 +5297,11 @@ if [ "$PARSE_N" -lt 14 ]; then fail "only $PARSE_N scripts found to parse -- the
 elif [ -z "$PARSE_BAD" ]; then pass
 else fail "syntax errors in:$PARSE_BAD"; fi
 
-# --- the npm launcher channel -------------------------------------------------
-# npm/ ships the `oamjs` launcher and its five per-platform binary packages, and
-# NO gate touched the tree: `sync-packages.mjs --check` and the five node --test
-# files were declared in npm/package.json and called by nothing. A green
-# ci-local.sh therefore said nothing at all about that channel -- the same shape
-# as gc-target.sh reporting success while collecting nothing.
-
-it "the local gate runs both of npm/'s own checks"
-NPM_GATE_MISSING=""
-grep -q 'node sync-packages.mjs --check'   scripts/ci-local.sh || NPM_GATE_MISSING="$NPM_GATE_MISSING drift-check"
-grep -q 'node --test "test/\*.test.mjs"'   scripts/ci-local.sh || NPM_GATE_MISSING="$NPM_GATE_MISSING launcher-tests"
-if [ -z "$NPM_GATE_MISSING" ]; then pass; else fail "ci-local.sh no longer gates:$NPM_GATE_MISSING"; fi
-
-it "the checks the gate runs are the ones npm/package.json declares"
-# Two spellings of the same commands, in two files. If package.json's scripts
-# move and the gate keeps the old wording, the gate stops testing the thing the
-# maintainer thinks it tests -- so both have to name the same entry points.
-NPM_PKG_MISSING=""
-grep -q 'sync-packages.mjs --check' npm/package.json || NPM_PKG_MISSING="$NPM_PKG_MISSING check"
-grep -q 'node --test'               npm/package.json || NPM_PKG_MISSING="$NPM_PKG_MISSING test"
-if [ -z "$NPM_PKG_MISSING" ]; then pass; else fail "npm/package.json no longer declares:$NPM_PKG_MISSING"; fi
-
-it "the release bump REGENERATES the npm manifests, it does not merely check them"
-# The manifests are derived from [workspace.package], so the bump is exactly
-# what makes them stale. A bare --check here could only ever fail, aborting the
-# release over a regeneration the operator would then have to do by hand on top
-# of an already-rewritten Cargo.toml. Sync, prove convergence, stage, commit.
-REL_BUMP_MISSING=""
-grep -qE '^ *node npm/sync-packages\.mjs >&2'         scripts/release-local.sh || REL_BUMP_MISSING="$REL_BUMP_MISSING sync"
-grep -qE '^ *node npm/sync-packages\.mjs --check >&2' scripts/release-local.sh || REL_BUMP_MISSING="$REL_BUMP_MISSING convergence-check"
-grep -q  'git add Cargo.toml Cargo.lock npm'          scripts/release-local.sh || REL_BUMP_MISSING="$REL_BUMP_MISSING staging"
-if [ -z "$REL_BUMP_MISSING" ]; then pass; else fail "the release bump no longer:$REL_BUMP_MISSING"; fi
-
-it "the bump's footprint guard still refuses a path that is neither Cargo nor npm/"
-# Widened from an exact two-path string to a prefix rule, so the guard could
-# have been widened into uselessness. It still has to reject anything else.
+it "the bump's footprint guard refuses any path that is not Cargo.toml or Cargo.lock"
 grep -q 'bump touched unexpected paths' scripts/release-local.sh \
-  && grep -qE 'Cargo\.toml \| Cargo\.lock \| npm/\*\)' scripts/release-local.sh \
-  && pass || fail "release-local.sh no longer classifies the bump's dirty paths"
+  && grep -qE 'Cargo\.toml \| Cargo\.lock\) ;;' scripts/release-local.sh \
+  && grep -q 'git add Cargo.toml Cargo.lock ||' scripts/release-local.sh \
+  && pass || fail "release-local.sh no longer limits the bump to Cargo.toml and Cargo.lock"
 
 it "every ci-local.sh step label agrees on the step count, and none is missing"
 # A step inserted mid-file renumbers every label after it. Getting that wrong is
@@ -5368,8 +5334,8 @@ ck grep -q "full gate (steps 1-$STEP_TOTAL)" scripts/ci-local.sh
 group "ci-local.sh -- the step ledger"
 # =============================================================================
 # A re-run of the gate on the same tree skips the steps that already passed
-# (step 13 flaked an hour into a release's gate on 2026-10-04, and the way
-# back to it was all fourteen steps again). A skip is a claim -- "this step
+# (step 12 flaked an hour into a release's gate on 2026-10-04, and the way
+# back to it was all thirteen steps again). A skip is a claim -- "this step
 # passed on exactly what is on disk" -- so the cases here are the ways that
 # claim could go false while the ledger still said yes: a key that misses an
 # input, an entry from another key or toolchain, a half-written entry from a
@@ -5439,7 +5405,7 @@ if [ -z "$LG_BAD" ]; then pass; else fail "$LG_BAD"; fi
 
 # Nine keys, eight distinct: only the first two share every input. An input is
 # a separate part, not a substring of one -- the --fast / --no-tests pair is
-# the check -- and step 14's nightly line is one more input like the flags.
+# the check -- and step 13's nightly line is one more input like the flags.
 it "the same inputs give the same key; HEAD, the tree, the toolchain, each flag and a step's own input change it"
 LG_KEYS="$LG_K1
 $(ci_ledger_key_from 1111111 aaaaaaa "$LG_TC")
@@ -5523,7 +5489,7 @@ if [ -z "$LG_BAD" ]; then pass; else fail "$LG_BAD"; fi
 # The commit is made with signing OFF on the command line, like the suite's
 # other git fixtures, and under a config that demands a signature with a key
 # that does not exist (GIT_CONFIG_* env, which -c overrides): this suite is
-# ci-local.sh step 13, and a fixture commit that inherited the box's
+# ci-local.sh step 12, and a fixture commit that inherited the box's
 # commit.gpgsign=true would hang on a passphrase or fail silently with the
 # key unreachable, and the four tree-id cases below would go red over a
 # signing key. The commit's output is kept, and a repo with no commit fails
@@ -5649,7 +5615,7 @@ LG_OUT="$(lg_wire '
   step_passed 06-tests
   step_done_earlier 06-tests || echo second-said-no
   CI_KEY='"'$LG_K2'"'; step_done_earlier 06-tests && echo other-key-said-yes
-  step_done_earlier 12-npm && echo unmarked-said-yes')"
+  step_done_earlier 12-scripts && echo unmarked-said-yes')"
 if [ "$(grep -c '() {$' <<<"$LG_FNS")" != "2" ]; then fail "step_done_earlier/step_passed not found in ci-local.sh"
 elif grep -q 'said' <<<"$LG_OUT"; then fail "wrong answers:$(printf '\n%s' "$LG_OUT")"
 elif ! grep -qxF "ok 06-tests -- passed earlier on this exact tree ($LG_W), skipped; OAM_CI_FRESH=1 runs it again" <<<"$LG_OUT"; then
@@ -5680,18 +5646,18 @@ elif ! grep -qF 'warn the tree changed while 08-conformance ran -- its pass is n
 elif ! grep -qx 'ran=1 skipped=0' <<<"$LG_OUT"; then fail "counts:$(printf '\n%s' "$LG_OUT")"
 else pass; fi
 
-# Step 14 runs on the nightly toolchain, which the shared key does not
+# Step 13 runs on the nightly toolchain, which the shared key does not
 # measure, so it hands its ask and its mark the nightly's version as inputs:
 # the same inputs skip, a moved nightly does not, and an ask without the
 # inputs (the shared key) does not read as the nightly pass.
-it "a step's own inputs (step 14: the nightly) are part of its key: same inputs skip, a new nightly runs again, the shared key never matches"
+it "a step's own inputs (step 13: the nightly) are part of its key: same inputs skip, a new nightly runs again, the shared key never matches"
 rm -rf "$LG_W"
 LG_OUT="$(lg_wire '
-  step_done_earlier 14-miri "nightly=rustc 1.100.0-nightly (bff8e12ff 2026-08-26)" "miri=miri 0.1.0" || echo asked
-  step_passed 14-miri "nightly=rustc 1.100.0-nightly (bff8e12ff 2026-08-26)" "miri=miri 0.1.0"
-  step_done_earlier 14-miri "nightly=rustc 1.100.0-nightly (bff8e12ff 2026-08-26)" "miri=miri 0.1.0" || echo same-nightly-said-no
-  step_done_earlier 14-miri "nightly=rustc 1.101.0-nightly (0000000 2026-10-01)" "miri=miri 0.1.0" && echo new-nightly-said-yes
-  step_done_earlier 14-miri && echo shared-key-said-yes')"
+  step_done_earlier 13-miri "nightly=rustc 1.100.0-nightly (bff8e12ff 2026-08-26)" "miri=miri 0.1.0" || echo asked
+  step_passed 13-miri "nightly=rustc 1.100.0-nightly (bff8e12ff 2026-08-26)" "miri=miri 0.1.0"
+  step_done_earlier 13-miri "nightly=rustc 1.100.0-nightly (bff8e12ff 2026-08-26)" "miri=miri 0.1.0" || echo same-nightly-said-no
+  step_done_earlier 13-miri "nightly=rustc 1.101.0-nightly (0000000 2026-10-01)" "miri=miri 0.1.0" && echo new-nightly-said-yes
+  step_done_earlier 13-miri && echo shared-key-said-yes')"
 if grep -q 'said' <<<"$LG_OUT"; then fail "wrong answers:$(printf '\n%s' "$LG_OUT")"
 elif ! grep -qx 'ran=1 skipped=1' <<<"$LG_OUT"; then fail "counts:$(printf '\n%s' "$LG_OUT")"
 else pass; fi
@@ -5705,7 +5671,7 @@ rm -rf "$LG_W"
 it "every gating step but the build consults the ledger and records its pass; the build says why it never skips"
 LG_ASKED="$(grep -oE 'step_done_earlier [0-9][0-9]-[a-z-]+' scripts/ci-local.sh | sed 's/step_done_earlier //' | sort -u | tr '\n' ' ')"
 LG_MARKED="$(grep -oE 'step_passed [0-9][0-9]-[a-z-]+' scripts/ci-local.sh | sed 's/step_passed //' | sort -u | tr '\n' ' ')"
-LG_WANT="01-control-bytes 02-fmt 03-clippy 04-feature-off 06-tests 07-smoke 08-conformance 09-node-suite 10-attribution 11-unsafe-budget 12-npm 13-scripts 14-miri "
+LG_WANT="01-control-bytes 02-fmt 03-clippy 04-feature-off 06-tests 07-smoke 08-conformance 09-node-suite 10-attribution 11-unsafe-budget 12-scripts 13-miri "
 if [ "$LG_ASKED" != "$LG_WANT" ]; then fail "steps consulting the ledger: '$LG_ASKED' -- want '$LG_WANT'"
 elif [ "$LG_MARKED" != "$LG_WANT" ]; then fail "steps recording a pass: '$LG_MARKED' -- want '$LG_WANT'"
 elif ! grep -q 'ci_ledger_passed "\$CI_LEDGER_DIR" "\$STEP_KEY"' scripts/ci-local.sh || ! grep -q 'ci_ledger_mark "\$CI_LEDGER_DIR" "\$STEP_KEY"' scripts/ci-local.sh; then
@@ -5725,7 +5691,7 @@ else pass; fi
 it "a step's pass is recorded after its last failure exit, never before -- case-arm and trailing kos included"
 LG_BAD=""
 LG_L_VENDOR="$(lg_line 'bash scripts/check-vendor.sh --build')"
-for s in 02-fmt 03-clippy 04-feature-off 06-tests 07-smoke 08-conformance 09-node-suite 11-unsafe-budget 12-npm 14-miri; do
+for s in 02-fmt 03-clippy 04-feature-off 06-tests 07-smoke 08-conformance 09-node-suite 11-unsafe-budget 13-miri; do
   LG_ASK="$(lg_line "step_done_earlier $s")"; LG_MARK="$(lg_line "step_passed $s")"
   LG_KO="$(awk -v a="$LG_ASK" '
     NR > a && /^ *say "/ { exit }
@@ -5740,16 +5706,16 @@ for s in 02-fmt 03-clippy 04-feature-off 06-tests 07-smoke 08-conformance 09-nod
 done
 if [ -z "$LG_BAD" ]; then pass; else fail "mark not after the step's last ko:$LG_BAD"; fi
 
-# Step 14's key carries the nightly toolchain, so the toolchain is probed
+# Step 13's key carries the nightly toolchain, so the toolchain is probed
 # before the ledger is asked, and the ask and the mark name the same inputs.
-it "step 14 checks for nightly+miri before asking the ledger, and asks and marks under the nightly's version"
+it "step 13 checks for nightly+miri before asking the ledger, and asks and marks under the nightly's version"
 LG_L_RUSTUP="$(lg_line 'toolchains="$(rustup toolchain list 2>/dev/null || true)"')"
-LG_L_ASK14="$(lg_line 'step_done_earlier 14-miri')"; LG_L_MARK14="$(lg_line 'step_passed 14-miri')"
+LG_L_ASK14="$(lg_line 'step_done_earlier 13-miri')"; LG_L_MARK14="$(lg_line 'step_passed 13-miri')"
 LG_IN14='"nightly=$nightly_v" "miri=$miri_v"'
 if [ -z "$LG_L_RUSTUP" ] || [ -z "$LG_L_ASK14" ] || [ "$LG_L_RUSTUP" -ge "$LG_L_ASK14" ]; then
   fail "the nightly check (@${LG_L_RUSTUP:-?}) does not precede the ledger ask (@${LG_L_ASK14:-?})"
-elif ! grep -qF "step_done_earlier 14-miri $LG_IN14" scripts/ci-local.sh || ! grep -qF "step_passed 14-miri $LG_IN14" scripts/ci-local.sh; then
-  fail "the ask or the mark of step 14 no longer carries $LG_IN14 (ask@${LG_L_ASK14:-?} mark@${LG_L_MARK14:-?})"
+elif ! grep -qF "step_done_earlier 13-miri $LG_IN14" scripts/ci-local.sh || ! grep -qF "step_passed 13-miri $LG_IN14" scripts/ci-local.sh; then
+  fail "the ask or the mark of step 13 no longer carries $LG_IN14 (ask@${LG_L_ASK14:-?} mark@${LG_L_MARK14:-?})"
 else pass; fi
 
 # Steps 8 and 9 are the two whose xtask rewrites TRACKED receipts; the key is
@@ -5953,15 +5919,15 @@ if [ -z "$ATTR_MISSING" ]; then pass; else fail "attribution_inputs is missing:$
 it "ci-local.sh --fast dispatches step 10 through attribution_fast_decision"
 ATTR_WIRE=""
 for want in 'attribution_fast_decision "$attr_base" "$attr_changed"' 'attribution_changed_paths "$attr_base"' \
-            'run:\*)  attribution_step' 'skip:\*) say "10/14 Attribution SKIPPED' \
+            'run:\*)  attribution_step' 'skip:\*) say "10/13 Attribution SKIPPED' \
             'attribution_matches "$attr_tmp" THIRD_PARTY_LICENSES.md' '\. scripts/lib/attribution.sh'; do
   grep -q -- "$want" scripts/ci-local.sh || ATTR_WIRE="$ATTR_WIRE [$want]"
 done
 if [ -z "$ATTR_WIRE" ]; then pass; else fail "ci-local.sh no longer references:$ATTR_WIRE"; fi
 
 it "ci-local.sh --fast no longer skips step 10 unconditionally"
-if grep -q '8/14 + 9/14 + 10/14' scripts/ci-local.sh; then
-  fail "the combined '8/14 + 9/14 + 10/14 ... SKIPPED (--fast)' label is back -- attribution is being skipped with conformance again"
+if grep -q '8/13 + 9/13 + 10/13' scripts/ci-local.sh; then
+  fail "the combined '8/13 + 9/13 + 10/13 ... SKIPPED (--fast)' label is back -- attribution is being skipped with conformance again"
 else pass; fi
 
 it "release-local.sh reconciles attribution through the lib and lands it via land_on_main"
