@@ -2224,6 +2224,8 @@ dependencies = [
  "oam_engine",
  "oam_loader",
  "oam_mcp",
+ "oam_pkg",
+ "oam_test_registry",
  "oam_ts",
  "reqwest",
  "serde_json",
@@ -2367,6 +2369,7 @@ dependencies = [
  "base64",
  "flate2",
  "oam_diagnostics",
+ "oam_test_registry",
  "oxc_allocator",
  "oxc_ast",
  "oxc_ast_visit",
@@ -2402,6 +2405,32 @@ name = "oam_napi_test_addon"
 version = "0.23.1"
 dependencies = [
  "libloading",
+]
+
+[[package]]
+name = "oam_pkg"
+version = "0.23.1"
+dependencies = [
+ "flate2",
+ "oam_test_registry",
+ "reqwest",
+ "serde_json",
+ "thiserror 2.0.18",
+ "tokio",
+ "url",
+]
+
+[[package]]
+name = "oam_test_registry"
+version = "0.23.1"
+dependencies = [
+ "base64",
+ "flate2",
+ "serde_json",
+ "sha1 0.10.6",
+ "sha2 0.10.9",
+ "tar",
+ "thiserror 2.0.18",
 ]
 
 [[package]]

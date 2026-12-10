@@ -44,6 +44,7 @@ mod pathutil;
 pub mod precompile;
 mod resolver;
 pub mod sourcemap;
+pub mod tarball_cache;
 pub mod transpile_cache;
 pub mod trust;
 mod tsconfig;

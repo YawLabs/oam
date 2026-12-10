@@ -1,0 +1,32 @@
+[package]
+name = "oam_test_registry"
+description = "Test support: an in-process fake npm registry (packuments, tarballs, auth, faults, request log) served over loopback HTTP/1.1. Never linked into the oam binary."
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+# CRC-32 for the hand-framed tarball gzip stream, and the real encoder for
+# gzip-encoded packuments.
+flate2 = { workspace = true }
+sha1 = { workspace = true }
+sha2 = { workspace = true }
+base64 = { workspace = true }
+
+[dev-dependencies]
+# The suite reads the served tarballs back with the crate the installer
+# extracts with, so "a real .tgz" is checked against a real reader.
+tar = { workspace = true }
+
+[lints.clippy]
+# The crate is `#![forbid(unsafe_code)]`, so the coverage lints are moot --
+# but a stray `// Safety:` prose comment still trips this one, and did.
+unnecessary_safety_comment = "deny"
+
+[lints.cargo]
+# A dependency no target of this crate uses fails the gate on every leg; see
+# the note in crates/oam_loader/Cargo.toml for why this is per-package.
+unused_dependencies = "deny"

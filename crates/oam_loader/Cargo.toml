@@ -31,6 +31,13 @@ sha1 = { workspace = true }
 base64 = { workspace = true }
 tokio = { workspace = true }
 
+[dev-dependencies]
+# The install-path integration test (tests/install_live_registry.rs) drives
+# `install()` against a real HTTP server over loopback rather than mocking the
+# fetch: the cache-hit property is exactly what a mock cannot prove, because
+# what is under test is "the second install does not fetch".
+oam_test_registry = { path = "../oam_test_registry" }
+
 [lints.clippy]
 # The crate is `#![forbid(unsafe_code)]`, so the coverage lints are moot --
 # but a stray `// Safety:` prose comment still trips this one, and did.

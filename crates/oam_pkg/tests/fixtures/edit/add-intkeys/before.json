@@ -1,0 +1,12 @@
+{
+  "name": "fixture-add-intkeys",
+  "version": "1.0.0",
+  "dependencies": {
+    "100": "0.0.1",
+    "ms": "2.1.3"
+  },
+  "scripts": {
+    "test": "node test.js"
+  },
+  "license": "MIT"
+}

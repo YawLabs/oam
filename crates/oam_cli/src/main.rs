@@ -153,13 +153,105 @@ enum Command {
     },
     /// Install packages from the lockfile (npm ci equivalent).
     Install {
-        /// Refuse to modify the lockfile (default and only mode for MVP).
-        #[arg(long, default_value = "true")]
+        /// Require the lockfile to be present and current; refuse to resolve or
+        /// write it. This is the CI mode.
+        ///
+        /// Without it, `oam install` resolves and writes the lockfile when it is
+        /// missing or no longer matches package.json, then installs from it. A
+        /// dependency already pinned in the lockfile that still satisfies its
+        /// range keeps its version, so making a lockfile current does not churn
+        /// what it did not have to.
+        #[arg(long)]
         frozen_lockfile: bool,
         /// Pre-compile TypeScript files in installed packages to .js at install
         /// time. Cached under node_modules/.oam/precompile/ for faster first run.
         #[arg(long, default_value = "false")]
         precompile: bool,
+        /// Use this registry instead of the default, when resolving.
+        #[arg(long)]
+        registry: Option<String>,
+    },
+    /// Remove packages from package.json and the lockfile (npm uninstall).
+    ///
+    /// Drops each name from every dependency section of package.json and from
+    /// the lockfile, prunes the packages nothing depends on any more (without
+    /// re-hoisting, as npm does), and recomputes the dev / optional / peer
+    /// flags. `node_modules` is then reconciled: stale directories and the
+    /// .bin shims of removed packages go.
+    ///
+    /// Refused, with nothing changed, for a workspace or a `file:` link
+    /// dependency -- shapes this transform does not model yet.
+    Remove {
+        /// One or more npm package names.
+        #[arg(required = true)]
+        packages: Vec<String>,
+        /// Change package.json and the lockfile, but do not touch
+        /// node_modules.
+        #[arg(long)]
+        no_install: bool,
+        /// Report what would change, without changing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Add packages to package.json and the lockfile (npm install <pkg>).
+    ///
+    /// Resolves each name against the registry, writes the version range into
+    /// package.json (npm's `save-prefix`, `^` by default), rewrites the
+    /// lockfile with the resolved tree, and installs. A package already in the
+    /// tree that still satisfies its range keeps its version, so adding one
+    /// package does not churn the rest.
+    ///
+    /// Registry packages only for now: git, remote-tarball and `file:`
+    /// dependencies are refused by name, as are workspaces.
+    Add {
+        /// One or more specs: `name`, `name@1.2.3`, `name@^1.2.0`, `name@next`.
+        #[arg(required = true)]
+        packages: Vec<String>,
+        /// Save to `devDependencies`.
+        #[arg(short = 'D', long = "save-dev")]
+        save_dev: bool,
+        /// Save to `optionalDependencies`.
+        #[arg(short = 'O', long = "save-optional")]
+        save_optional: bool,
+        /// Save to `peerDependencies`.
+        #[arg(long = "save-peer")]
+        save_peer: bool,
+        /// Save the exact version, with no `^` prefix.
+        #[arg(short = 'E', long = "save-exact")]
+        save_exact: bool,
+        /// Use this registry instead of the default.
+        #[arg(long)]
+        registry: Option<String>,
+        /// Change package.json and the lockfile, but do not touch
+        /// node_modules.
+        #[arg(long)]
+        no_install: bool,
+        /// Report what would change, without changing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
+    /// Update packages to the newest version their ranges already allow
+    /// (npm update).
+    ///
+    /// Re-resolves each named package -- or every package, when none is named
+    /// -- to the best version allowed by the ranges in package.json and by the
+    /// packages that depend on it, rewrites the lockfile, and installs. A
+    /// range is never crossed: `oam update` moves `^1.2.0` from 1.2.3 to the
+    /// newest 1.x, never to 2.x, and it never edits package.json. Use
+    /// `oam add <pkg>@<range>` to widen a range, or `oam self-update` to
+    /// update the oam binary itself.
+    Update {
+        /// Package names to update; every package when none is given.
+        packages: Vec<String>,
+        /// Use this registry instead of the default.
+        #[arg(long)]
+        registry: Option<String>,
+        /// Change the lockfile, but do not touch node_modules.
+        #[arg(long)]
+        no_install: bool,
+        /// Report what would change, without changing anything.
+        #[arg(long)]
+        dry_run: bool,
     },
     /// Manage the trust list for lifecycle scripts.
     ///
@@ -208,16 +300,15 @@ enum Command {
     /// OAM_INSTALL_DIR updates `<dir>/oam` instead; OAM_SELF_UPDATE_URL (or,
     /// when unset, OAM_INSTALL_BASE) fetches the release's files from another
     /// base (with --version), and they must still carry a valid signature.
-    // `update` is a visible alias: people reach for `oam update` from every
-    // tool that updates itself that way, and without it clap refused the word
-    // with "unrecognized subcommand" (measured, exit 2). `self-` stays
-    // canonical -- the docs, installers and env vars name it, and bare
-    // `update` reads like npm's dependency refresh next to `oam install`.
-    // Kept OUT of the doc comment above: clap renders a second doc paragraph
-    // as long help, and this is rationale, not user help. `update` is folded
-    // into SUBCOMMANDS below so every dispatch path treats it as a real
-    // subcommand, not just clap.
-    #[command(visible_alias = "update")]
+    // `update` USED to be a visible alias of this command (v0.21.1 through
+    // v0.23.1). It is now `oam update`, the dependency-upgrade command, which
+    // is what npm/pnpm/bun all mean by the word and what its `oam install`
+    // neighbours read as. `self-` stays canonical and is now the ONLY
+    // spelling for updating the binary -- the docs, installers and env vars
+    // already named it. `oam update --version` used to reach this command; it
+    // is refused with a hint pointing here (`self_update_flag_redirect`),
+    // because a silent change from "update the binary" to "update the
+    // dependencies" is exactly the surprise this project refuses elsewhere.
     SelfUpdate {
         /// Install a specific tag (e.g. v0.18.0) instead of the latest. An
         /// older tag is allowed only when named here.
@@ -647,7 +738,62 @@ fn lossy_args() -> Vec<String> {
         .collect()
 }
 
+/// `oam update` used to be a visible alias of `oam self-update`, so
+/// `oam update --version v1.2.3` downloaded a release. It is now the
+/// dependency-upgrade command, which has no `--version`; rather than let clap
+/// answer "unexpected argument '--version'", intercept the spelling that
+/// means "update the binary" and name `oam self-update`.
+///
+/// Only `--version` (and `--version=<tag>`) trips this. `--dry-run` does not:
+/// both commands have one, and `oam update --dry-run` means the npm thing
+/// (report the dependency changes it would make), which is the command the
+/// user just asked for. Redirecting it would break a correct invocation.
+/// `-V` does not either: `self-update`'s `--version` is a long flag
+/// (`#[arg(long, value_name = "TAG")]`), so `-V` never reached it and there is
+/// no retired spelling to honour.
+///
+/// Returns `None` for every other command line, so this is one scan for a
+/// process that is not `oam update --version`.
+fn self_update_flag_redirect(argv: &[String]) -> Option<ExitCode> {
+    // `update` must be the first token that is not a flag (argv[0] is the
+    // executable, which is why the scan starts at 1). Every flag that may
+    // precede a subcommand here is boolean or `=`-valued (`--json`, the node
+    // runtime flags), so no flag's VALUE is mistaken for the subcommand.
+    let sub_at = argv
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, arg)| !arg.starts_with('-'))
+        .filter(|(_, arg)| arg.as_str() == "update")
+        .map(|(index, _)| index)?;
+    let rest = &argv[sub_at + 1..];
+    // Stop at `--`: everything after it is a positional, never a flag.
+    let flags_end = rest.iter().position(|arg| arg == "--").unwrap_or(rest.len());
+    let arg = rest[..flags_end]
+        .iter()
+        .find(|arg| *arg == "--version" || arg.starts_with("--version="))?;
+    let tag = match arg.strip_prefix("--version=") {
+        Some(value) => format!(" --version {value}"),
+        None => " --version <tag>".to_owned(),
+    };
+    eprintln!(
+        "error[OAM-PKG0022]: `oam update` updates the project's dependencies; it no longer \
+         updates the oam binary.\nTo update oam itself: `oam self-update{tag}`"
+    );
+    // Clap's usage-error code, which is what a bad command line exits with.
+    Some(ExitCode::from(2))
+}
+
 fn main() -> ExitCode {
+    // `oam update --version ...` used to reach `oam self-update` through the
+    // `update` visible alias, which `oam update` now replaces with the
+    // dependency-upgrade command. Intercepted BEFORE clap so the change of
+    // meaning is stated rather than answered as a clap usage error. This
+    // costs one scan per process and needs nothing initialized, so it runs
+    // first.
+    if let Some(exit) = self_update_flag_redirect(&lossy_args()) {
+        return exit;
+    }
     // What --process-timeout measures from: the start of the process.
     let process_start = std::time::Instant::now();
     // Crash reporter FIRST: a structured stderr banner + a crash file under the
@@ -1586,7 +1732,41 @@ fn dispatch(cli: Cli) -> ExitCode {
         Command::Install {
             frozen_lockfile,
             precompile,
-        } => install_command(*frozen_lockfile, *precompile, cli.json),
+            registry,
+        } => install_command(*frozen_lockfile, *precompile, registry.as_deref(), cli.json),
+        Command::Remove {
+            packages,
+            no_install,
+            dry_run,
+        } => remove_command(packages, *no_install, *dry_run, cli.json),
+        Command::Add {
+            packages,
+            save_dev,
+            save_optional,
+            save_peer,
+            save_exact,
+            registry,
+            no_install,
+            dry_run,
+        } => add_command(
+            packages,
+            AddSaveOptions {
+                save_dev: *save_dev,
+                save_optional: *save_optional,
+                save_peer: *save_peer,
+                save_exact: *save_exact,
+                registry: registry.as_deref(),
+                no_install: *no_install,
+                dry_run: *dry_run,
+            },
+            cli.json,
+        ),
+        Command::Update {
+            packages,
+            registry,
+            no_install,
+            dry_run,
+        } => update_command(packages, registry.as_deref(), *no_install, *dry_run, cli.json),
         Command::Trust { action } => {
             let code = trust_command(action);
             // A malformed trust file is a queued loader warning (the loader
@@ -2423,9 +2603,394 @@ fn drain_loader_warnings_on_hard_exit(json: bool) {
 }
 
 /// `oam install`: frozen-lockfile package install from package-lock.json v3.
-fn install_command(frozen_lockfile: bool, precompile: bool, json: bool) -> ExitCode {
+/// Brings `package-lock.json` up to date with `package.json`, or reports why it
+/// cannot be.
+///
+/// Returns `Some(exit code)` when the install must not proceed: a frozen run
+/// with a stale lockfile, a manifest or lockfile that cannot be read, a refused
+/// project shape, or a resolution failure. `None` means the lockfile now
+/// describes the project and the caller can reify from it.
+///
+/// The check itself is [`oam_pkg::plan::lockfile_is_current`] -- npm's rule,
+/// comparing the four root dependency maps. Resolving only happens when that
+/// says the lockfile is stale, so a warm `oam install` does no network work at
+/// all.
+///
+/// When it does resolve, the pins from the existing lockfile are passed in, so
+/// a version that still satisfies its range keeps its version. That is what
+/// makes an install after a one-line `package.json` edit rewrite one edge
+/// rather than the whole tree.
+fn make_lockfile_current(
+    project_dir: &Path,
+    frozen: bool,
+    registry_url: Option<&str>,
+    json: bool,
+) -> Option<ExitCode> {
+    let manifest_path = project_dir.join("package.json");
+    let lock_path = project_dir.join("package-lock.json");
+
+    // No package.json: there is nothing to be out of date with, so the
+    // lockfile is taken as-is and the reify path below handles it. A project
+    // directory holding only a lockfile is a real shape (a lockfile-only
+    // checkout, and several tests), and refusing it here would be a
+    // regression rather than a safety check. Checked by existence rather than
+    // by matching the read error, so a *corrupt* package.json still fails
+    // loudly below.
+    if !manifest_path.is_file() {
+        return None;
+    }
+    let manifest = match oam_pkg::manifest::Manifest::read(&manifest_path) {
+        Ok(manifest) => manifest,
+        Err(e) => {
+            render(
+                &Diagnostic::new(
+                    "OAM-PKG0010",
+                    Severity::Error,
+                    Origin::Install,
+                    format!("cannot read {}: {e}", manifest_path.display()),
+                ),
+                json,
+            );
+            return Some(ExitCode::FAILURE);
+        }
+    };
+
+    // A frozen run must not touch the lockfile, so a missing one is a failure
+    // rather than something to create.
+    if frozen && !lock_path.is_file() {
+        render(
+            &Diagnostic::new(
+                "OAM-PKG0019",
+                Severity::Error,
+                Origin::Install,
+                format!(
+                    "--frozen-lockfile was given but {} does not exist; run `oam install` \
+                     without it once, or commit a lockfile",
+                    lock_path.display()
+                ),
+            ),
+            json,
+        );
+        return Some(ExitCode::FAILURE);
+    }
+
+    let mut lock = if lock_path.is_file() {
+        match oam_pkg::lockdoc::LockDoc::read(&lock_path) {
+            Ok(lock) => lock,
+            Err(e) => {
+                render(
+                    &Diagnostic::new(
+                        "OAM-PKG0011",
+                        Severity::Error,
+                        Origin::Install,
+                        format!("cannot read {}: {e}", lock_path.display()),
+                    ),
+                    json,
+                );
+                return Some(ExitCode::FAILURE);
+            }
+        }
+    } else {
+        oam_pkg::lockdoc::LockDoc::new(oam_pkg::json::Style::npm_default())
+    };
+
+    // The whole decision: is the lockfile's root still what the manifest asks
+    // for? A current lockfile means no network, no resolve, no write.
+    // The whole decision: is the lockfile's root still what the manifest asks
+    // for? A current lockfile means no network, no resolve, no write -- for
+    // both frozen and non-frozen runs.
+    let stale = match oam_pkg::plan::lockfile_is_current(&manifest, &lock) {
+        Ok(()) => return None,
+        Err(stale) => stale,
+    };
+
+    if frozen {
+        render(
+            &Diagnostic::new(
+                "OAM-PKG0020",
+                Severity::Error,
+                Origin::Install,
+                format!(
+                    "--frozen-lockfile was given but the lockfile is out of date: {}. Run \
+                     `oam install` without it to update the lockfile, then commit it.",
+                    stale.message()
+                ),
+            ),
+            json,
+        );
+        return Some(ExitCode::FAILURE);
+    }
+
+    if !json {
+        eprintln!("oam install: updating the lockfile ({})", stale.message());
+    }
+
+    // Resolve from the manifest, reusing the lockfile's pins.
+    let root = match oam_pkg::plan::root_request(&manifest) {
+        Ok(root) => root,
+        Err(e) => {
+            let code = match &e {
+                oam_pkg::resolve::ResolveError::Unsupported { .. } => "OAM-PKG0012",
+                oam_pkg::resolve::ResolveError::UnsupportedSpec { .. } => "OAM-PKG0015",
+                _ => "OAM-PKG0018",
+            };
+            render(
+                &Diagnostic::new(
+                    code,
+                    Severity::Error,
+                    Origin::Install,
+                    format!("{e}. Nothing was changed."),
+                ),
+                json,
+            );
+            return Some(ExitCode::FAILURE);
+        }
+    };
+
+    // Nothing to resolve: an empty project has an empty tree, and asking the
+    // registry about nothing would be a pointless round trip.
+    if root.dependencies.is_empty()
+        && root.dev_dependencies.is_empty()
+        && root.optional_dependencies.is_empty()
+        && root.peer_dependencies.is_empty()
+    {
+        if let Err(e) = write_lockfile_from_tree(&mut lock, &manifest, &empty_tree(&root)) {
+            render(
+                &Diagnostic::new(
+                    "OAM-PKG0011",
+                    Severity::Error,
+                    Origin::Install,
+                    format!("cannot write the lockfile: {e}"),
+                ),
+                json,
+            );
+            return Some(ExitCode::FAILURE);
+        }
+        if let Err(e) = lock.write_atomic(&lock_path) {
+            render(
+                &Diagnostic::new(
+                    "OAM-PKG0011",
+                    Severity::Error,
+                    Origin::Install,
+                    format!("cannot write {}: {e}", lock_path.display()),
+                ),
+                json,
+            );
+            return Some(ExitCode::FAILURE);
+        }
+        return None;
+    }
+
+    let client = match oam_loader::install::http_client_builder().build() {
+        Ok(client) => client,
+        Err(e) => {
+            render(
+                &Diagnostic::new(
+                    "OAM-PKG0016",
+                    Severity::Error,
+                    Origin::Install,
+                    format!("could not build the HTTP client: {e}"),
+                ),
+                json,
+            );
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    let registry = match build_registry(registry_url, None, &project_dir, client, json) {
+        Ok(registry) => registry,
+        Err(e) => {
+            render(
+                &Diagnostic::new(
+                    "OAM-PKG0016",
+                    Severity::Error,
+                    Origin::Install,
+                    format!("{e}"),
+                ),
+                json,
+            );
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            render(
+                &Diagnostic::new(
+                    "OAM-PKG0016",
+                    Severity::Error,
+                    Origin::Install,
+                    format!("could not start the async runtime: {e}"),
+                ),
+                json,
+            );
+            return Some(ExitCode::FAILURE);
+        }
+    };
+
+    let pins = oam_pkg::plan::lockfile_pins(&lock);
+    let mut source = oam_pkg::registry::ClientSource::new(&registry, &runtime, 2);
+    // Nothing here is explicit: this is a reconcile, not a user naming a
+    // version, so a satisfying pin wins over a fresh pick.
+    let tree = match oam_pkg::resolve::resolve(
+        &root,
+        &mut source,
+        &oam_pkg::pick::EngineEnv::node(oam_engine::NODE_VERSION),
+        &pins,
+        &[],
+    ) {
+        Ok(tree) => tree,
+        Err(e) => {
+            let code = match &e {
+                oam_pkg::resolve::ResolveError::Unsupported { .. } => "OAM-PKG0012",
+                oam_pkg::resolve::ResolveError::UnsupportedSpec { .. } => "OAM-PKG0015",
+                oam_pkg::resolve::ResolveError::NoMatch { .. } => "OAM-PKG0017",
+                _ => "OAM-PKG0018",
+            };
+            render(
+                &Diagnostic::new(
+                    code,
+                    Severity::Error,
+                    Origin::Install,
+                    format!("{e}. Nothing was changed."),
+                ),
+                json,
+            );
+            return Some(ExitCode::FAILURE);
+        }
+    };
+
+    if let Err(e) = write_lockfile_from_tree(&mut lock, &manifest, &tree) {
+        render(
+            &Diagnostic::new(
+                "OAM-PKG0011",
+                Severity::Error,
+                Origin::Install,
+                format!("cannot rewrite the lockfile: {e}. Nothing was changed."),
+            ),
+            json,
+        );
+        return Some(ExitCode::FAILURE);
+    }
+    if let Err(e) = lock.write_atomic(&lock_path) {
+        render(
+            &Diagnostic::new(
+                "OAM-PKG0011",
+                Severity::Error,
+                Origin::Install,
+                format!("cannot write {}: {e}", lock_path.display()),
+            ),
+            json,
+        );
+        return Some(ExitCode::FAILURE);
+    }
+    if !json {
+        eprintln!(
+            "oam install: wrote {} package(s) to {}",
+            tree.live().len(),
+            lock_path.display()
+        );
+    }
+    None
+}
+
+/// A tree with only a root, for a project that asks for nothing.
+///
+/// `resolve` is not called: with no dependencies there are no edges to satisfy,
+/// and asking a registry about an empty set would be a round trip that cannot
+/// change the answer.
+fn empty_tree(root: &oam_pkg::resolve::RootManifest) -> oam_pkg::resolve::Tree {
+    use oam_pkg::resolve::{Node, Tree};
+    use std::collections::BTreeMap;
+    Tree {
+        nodes: vec![Node {
+            name: root.name.clone().unwrap_or_else(|| "root".to_owned()),
+            version: oam_pkg::semver::Version::parse_loose(
+                root.version.as_deref().unwrap_or("0.0.0"),
+            )
+            .unwrap_or_else(|_| {
+                oam_pkg::semver::Version::parse("0.0.0").expect("a valid version")
+            }),
+            manifest: serde_json::Value::Object(serde_json::Map::new()),
+            resolved: None,
+            integrity: None,
+            parent: None,
+            children: BTreeMap::new(),
+            edges_out: BTreeMap::new(),
+            is_root: true,
+            dev: false,
+            optional: false,
+        }],
+    }
+}
+
+/// Builds the registry a package command talks to: `explicit` when the user
+/// passed `--registry`, else the `.npmrc`'s registry for the package being
+/// fetched (a scope's own registry over the default), else npm's public one.
+///
+/// The `.npmrc` is read once per project (a project file over the user one),
+/// and its warning list is drained to stderr: a `proxy=` line oam is not
+/// honouring is the kind of thing a user must be told, not silently unproxied.
+///
+/// The credential is resolved for the chosen base URL specifically, so a
+/// private host's token is never attached to a request to a different host.
+fn build_registry(
+    explicit: Option<&str>,
+    package: Option<&str>,
+    project_dir: &Path,
+    client: reqwest::Client,
+    json: bool,
+) -> Result<oam_pkg::registry::Registry, oam_pkg::registry::RegistryClientError> {
+    let npmrc = oam_pkg::npmrc::Npmrc::layered(project_dir, &|key| std::env::var(key).ok())
+        .unwrap_or_default();
+    for ignored in npmrc.ignored_keys() {
+        render(
+            &Diagnostic::new(
+                "OAM-PKG0023",
+                Severity::Warning,
+                Origin::Install,
+                format!(
+                    ".npmrc sets {ignored}, which oam does not honour; the request goes out \
+                     without it"
+                ),
+            ),
+            json,
+        );
+    }
+    // `--registry` wins outright; otherwise a scope's registry, then the
+    // default from `.npmrc`. `package` is the name being fetched when the
+    // caller knows it (a scoped registry applies to that scope alone).
+    let base = explicit.or_else(|| {
+        package
+            .and_then(|name| npmrc.registry_for(name))
+            .or(npmrc.registry())
+    });
+    let registry = oam_pkg::registry::Registry::new(base, client)?;
+    // Resolve the credential against the registry's OWN base, which is the
+    // whole point: a token scoped to another host must not be sent here.
+    let credential = npmrc.credential_for(registry.base());
+    Ok(registry.with_credential(credential))
+}
+
+/// `oam install`: reify the lockfile, resolving it first when it is stale.
+fn install_command(
+    frozen_lockfile: bool,
+    precompile: bool,
+    registry: Option<&str>,
+    json: bool,
+) -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let project_dir = project_root(&cwd);
+
+    // Non-frozen: make the lockfile current first, then reify from it. Frozen:
+    // refuse unless it is already current, which is the CI contract -- a lock
+    // that does not describe package.json must fail the build, not be quietly
+    // rewritten.
+    if let Some(code) = make_lockfile_current(&project_dir, frozen_lockfile, registry, json) {
+        return code;
+    }
 
     let result = oam_loader::install::install(&project_dir, frozen_lockfile, precompile);
     // Deferred loader warnings queued during the install (a package tsconfig
@@ -2491,9 +3056,1131 @@ fn install_command(frozen_lockfile: bool, precompile: bool, json: bool) -> ExitC
     }
 }
 
-/// `oam trust`: manage the per-project and global lifecycle-script trust list.
-fn trust_command(action: &TrustAction) -> ExitCode {
+/// `oam remove`: drop packages from `package.json` and the lockfile, then
+/// reconcile `node_modules`.
+///
+/// Order matters and is deliberate. Both documents are edited in memory and
+/// written before anything touches `node_modules`, so a project whose
+/// lockfile and manifest disagree with the disk is recoverable with one
+/// `oam install`; the reverse (a pruned tree with the old lockfile) is not.
+/// A refusal from the transform happens before either write.
+fn remove_command(
+    packages: &[String],
+    no_install: bool,
+    dry_run: bool,
+    json: bool,
+) -> ExitCode {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let project_dir = project_root(&cwd);
+    let manifest_path = project_dir.join("package.json");
+    let lock_path = project_dir.join("package-lock.json");
+
+    let mut manifest = match oam_pkg::manifest::Manifest::read(&manifest_path) {
+        Ok(manifest) => manifest,
+        Err(e) => {
+            render(
+                &Diagnostic::new(
+                    "OAM-PKG0010",
+                    Severity::Error,
+                    Origin::Install,
+                    format!("cannot read {}: {e}", manifest_path.display()),
+                ),
+                json,
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut lock = match oam_pkg::lockdoc::LockDoc::read(&lock_path) {
+        Ok(lock) => lock,
+        Err(e) => {
+            render(
+                &Diagnostic::new(
+                    "OAM-PKG0011",
+                    Severity::Error,
+                    Origin::Install,
+                    format!(
+                        "cannot read {}: {e} (run `oam install` to generate one)",
+                        lock_path.display()
+                    ),
+                ),
+                json,
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Dry run: do the transform in memory and report, writing nothing.
+    if dry_run {
+        let removal = match oam_pkg::remove::remove(&mut manifest, &mut lock, packages) {
+            Ok(removal) => removal,
+            Err(e) => return remove_failure(&e, json),
+        };
+        report_removal(&removal, json, true);
+        return ExitCode::SUCCESS;
+    }
+
+    let removal = match oam_pkg::remove::remove_and_write(
+        &mut manifest,
+        &mut lock,
+        packages,
+        &manifest_path,
+        &lock_path,
+    ) {
+        Ok(removal) => removal,
+        Err(e) => return remove_failure(&e, json),
+    };
+    report_removal(&removal, json, false);
+
+    // An absent name is a no-op, not a failure: nothing changed, so there is
+    // nothing to reconcile and npm exits 0 here too.
+    if removal.removed.is_empty() {
+        return ExitCode::SUCCESS;
+    }
+
+    if no_install {
+        return ExitCode::SUCCESS;
+    }
+
+    // Reify: `oam install` prunes any package directory the lockfile no
+    // longer names, so this both removes the dropped packages and leaves the
+    // survivors alone. It is the same engine every other command uses, which
+    // is what keeps the tree and the lockfile from drifting.
+    let result = oam_loader::install::install(&project_dir, true, false);
+    report_loader_warnings(json);
+    match result {
+        Ok(outcome) => {
+            let (installed, errors) = match outcome {
+                oam_loader::install::InstallOutcome::Complete(summary) => {
+                    (summary.packages_installed, Vec::new())
+                }
+                oam_loader::install::InstallOutcome::Partial {
+                    installed,
+                    errors,
+                    ..
+                } => (installed, errors),
+            };
+            for d in &errors {
+                render(d, json);
+            }
+            if json {
+                render(
+                    &Diagnostic::new(
+                        "OAM-PKG0000",
+                        Severity::Info,
+                        Origin::Install,
+                        format!("reconciled node_modules: {installed} package(s) present"),
+                    ),
+                    true,
+                );
+            } else {
+                eprintln!("oam remove: reconciled node_modules ({installed} package(s))");
+            }
+
+            // The `.bin` shims of the packages that just went are dangling
+            // links to deleted files -- the shell finds them and then fails.
+            // `link_bins` only ever creates shims, so they are swept here,
+            // on the explicit-removal path where the lockfile is the whole
+            // truth about what should exist.
+            let swept = oam_loader::install::prune_stale_bins(&project_dir);
+            if !swept.is_empty() && !json {
+                eprintln!(
+                    "oam remove: removed {} stale .bin shim(s): {}",
+                    swept.len(),
+                    swept.join(", ")
+                );
+            }
+
+            if errors.iter().any(|d| d.severity == Severity::Error) {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(diagnostics) => {
+            for d in &diagnostics {
+                render(d, json);
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Renders a refused removal. The transform's refusals name a shape the
+/// command cannot model; they are errors, not warnings, because nothing was
+/// changed and the user has to do something else.
+fn remove_failure(e: &oam_pkg::remove::RemoveError, json: bool) -> ExitCode {
+    let message = match e {
+        oam_pkg::remove::RemoveError::Unsupported { what } => {
+            format!("{what}. Nothing was changed.")
+        }
+        other => format!("{other}. Nothing was changed."),
+    };
+    render(
+        &Diagnostic::new("OAM-PKG0012", Severity::Error, Origin::Install, message),
+        json,
+    );
+    ExitCode::FAILURE
+}
+
+/// Reports what a removal did. `dry_run` changes only the wording, so a
+/// reader is never told a file changed when it did not.
+fn report_removal(removal: &oam_pkg::remove::Removal, json: bool, dry_run: bool) {
+    let prefix = if dry_run { "would remove" } else { "removed" };
+    for name in &removal.absent {
+        // Not an error: npm reports this and exits 0.
+        render(
+            &Diagnostic::new(
+                "OAM-PKG0013",
+                Severity::Warning,
+                Origin::Install,
+                format!("{name} is not a dependency of this project; nothing to do"),
+            ),
+            json,
+        );
+    }
+    if json {
+        render(
+            &Diagnostic::new(
+                "OAM-PKG0000",
+                Severity::Info,
+                Origin::Install,
+                format!(
+                    "{prefix} {} package(s), pruned {} entr(ies) from the lockfile",
+                    removal.removed.len(),
+                    removal.pruned.len()
+                ),
+            ),
+            true,
+        );
+    } else {
+        for name in &removal.removed {
+            eprintln!("oam remove: {prefix} {name}");
+        }
+        if !removal.pruned.is_empty() {
+            eprintln!(
+                "oam remove: {} entr(ies) no longer reachable: {}",
+                removal.pruned.len(),
+                removal.pruned.join(", ")
+            );
+        }
+    }
+}
+
+/// `oam add`: resolve packages, write both documents, then install.
+///
+/// The order mirrors `oam remove` and is deliberate: the manifest and the
+/// lockfile are written before `node_modules` is touched, so an interrupted
+/// run is recoverable with one `oam install`; the reverse (a tree built from a
+/// lockfile that was never written) is not. A refusal from the resolver
+/// happens before either write.
+fn add_command(packages: &[String], options: AddSaveOptions<'_>, json: bool) -> ExitCode {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let project_dir = project_root(&cwd);
+    let manifest_path = project_dir.join("package.json");
+    let lock_path = project_dir.join("package-lock.json");
+
+    let mut manifest = match oam_pkg::manifest::Manifest::read(&manifest_path) {
+        Ok(manifest) => manifest,
+        Err(e) => {
+            render(
+                &Diagnostic::new(
+                    "OAM-PKG0010",
+                    Severity::Error,
+                    Origin::Install,
+                    format!("cannot read {}: {e}", manifest_path.display()),
+                ),
+                json,
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // The root's dependency request, as `resolve` wants it. Read through
+    // `oam_pkg`'s own parser so a shape it refuses is refused here too.
+    let root_manifest = match oam_pkg::plan::root_request(&manifest) {
+        Ok(root) => root,
+        Err(e) => {
+            render(
+                &Diagnostic::new(
+                    "OAM-PKG0012",
+                    Severity::Error,
+                    Origin::Install,
+                    format!("{e}. Nothing was changed."),
+                ),
+                json,
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // The specs the user typed, parsed once. A spec this crate cannot model is
+    // refused before any request is made.
+    let mut requested: Vec<(String, String)> = Vec::new();
+    for arg in packages {
+        match oam_pkg::spec::Spec::parse(arg, oam_pkg::spec::Platform::HOST) {
+            Ok(spec) => {
+                let Some(name) = spec.name() else {
+                    render(
+                        &Diagnostic::new(
+                            "OAM-PKG0014",
+                            Severity::Error,
+                            Origin::Install,
+                            format!("{arg:?} names no package"),
+                        ),
+                        json,
+                    );
+                    return ExitCode::FAILURE;
+                };
+                if !spec.kind().is_registry() {
+                    render(
+                        &Diagnostic::new(
+                            "OAM-PKG0015",
+                            Severity::Error,
+                            Origin::Install,
+                            format!(
+                                "{arg}: {} dependencies are not supported yet (registry \
+                                 versions, ranges and tags only). Nothing was changed.",
+                                spec.kind().name()
+                            ),
+                        ),
+                        json,
+                    );
+                    return ExitCode::FAILURE;
+                }
+                requested.push((name.to_owned(), spec.raw_spec().to_owned()));
+            }
+            Err(e) => {
+                render(
+                    &Diagnostic::new(
+                        "OAM-PKG0015",
+                        Severity::Error,
+                        Origin::Install,
+                        format!("{arg}: {e}. Nothing was changed."),
+                    ),
+                    json,
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    // The lockfile: an existing one supplies the pins that keep this from
+    // churning versions the user did not ask about. A missing one is fine --
+    // `oam add` creates it, which is the difference from `oam install`.
+    let mut lock = if lock_path.is_file() {
+        match oam_pkg::lockdoc::LockDoc::read(&lock_path) {
+            Ok(lock) => lock,
+            Err(e) => {
+                render(
+                    &Diagnostic::new(
+                        "OAM-PKG0011",
+                        Severity::Error,
+                        Origin::Install,
+                        format!("cannot read {}: {e}", lock_path.display()),
+                    ),
+                    json,
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        oam_pkg::lockdoc::LockDoc::new(oam_pkg::json::Style::npm_default())
+    };
+
+    // The pins from the lockfile, so a satisfying version is reused.
+    let pins = oam_pkg::plan::lockfile_pins(&lock);
+
+    // The root request plus what the user asked for: an `oam add foo` adds the
+    // edge even when the manifest does not list it yet.
+    let mut root = root_manifest;
+    for (name, spec) in &requested {
+        let effective = if spec == "*" || spec.is_empty() {
+            "latest".to_owned()
+        } else {
+            spec.clone()
+        };
+        root.dependencies.retain(|(n, _)| n != name);
+        root.dev_dependencies.retain(|(n, _)| n != name);
+        root.optional_dependencies.retain(|(n, _)| n != name);
+        root.peer_dependencies.retain(|(n, _)| n != name);
+        root.dependencies.push((name.clone(), effective));
+    }
+
+    // Resolve against the registry. The client is the installer's, so there is
+    // one TLS setup and one user agent for every network call oam makes.
+    let client = match oam_loader::install::http_client_builder().build() {
+        Ok(client) => client,
+        Err(e) => {
+            render(
+                &Diagnostic::new(
+                    "OAM-PKG0016",
+                    Severity::Error,
+                    Origin::Install,
+                    format!("could not build the HTTP client: {e}"),
+                ),
+                json,
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    // `.npmrc` decides the base when `--registry` is absent, and a spec for a
+    // scoped package picks up that scope's registry.
+    let scoped_name = packages.first().map(String::as_str);
+    let registry = match build_registry(
+        options.registry,
+        scoped_name,
+        &project_dir,
+        client,
+        json,
+    ) {
+        Ok(registry) => registry,
+        Err(e) => {
+            render(
+                &Diagnostic::new(
+                    "OAM-PKG0016",
+                    Severity::Error,
+                    Origin::Install,
+                    format!("{e}"),
+                ),
+                json,
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            render(
+                &Diagnostic::new(
+                    "OAM-PKG0016",
+                    Severity::Error,
+                    Origin::Install,
+                    format!("could not start the async runtime: {e}"),
+                ),
+                json,
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let explicit: Vec<String> = requested.iter().map(|(name, _)| name.clone()).collect();
+    let mut source = oam_pkg::registry::ClientSource::new(&registry, &runtime, 2);
+    let tree = match oam_pkg::resolve::resolve(
+        &root,
+        &mut source,
+        &engine_env(),
+        &pins,
+        &explicit,
+    ) {
+        Ok(tree) => tree,
+        Err(e) => {
+            let (code, message) = match &e {
+                oam_pkg::resolve::ResolveError::Unsupported { .. } => ("OAM-PKG0012", e.to_string()),
+                oam_pkg::resolve::ResolveError::UnsupportedSpec { .. } => {
+                    ("OAM-PKG0015", e.to_string())
+                }
+                oam_pkg::resolve::ResolveError::NoMatch { .. } => ("OAM-PKG0017", e.to_string()),
+                _ => ("OAM-PKG0018", e.to_string()),
+            };
+            render(
+                &Diagnostic::new(
+                    code,
+                    Severity::Error,
+                    Origin::Install,
+                    format!("{message}. Nothing was changed."),
+                ),
+                json,
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Write the manifest: the range npm would record for each requested name.
+    let prefix = if options.save_exact {
+        oam_pkg::save::SavePrefix::exact()
+    } else {
+        oam_pkg::save::SavePrefix::caret()
+    };
+    let mut saved: Vec<(String, oam_pkg::save::SaveType, String)> = Vec::new();
+    for (name, spec) in &requested {
+        let Some(index) = tree.at_key(&format!("node_modules/{name}")) else {
+            render(
+                &Diagnostic::new(
+                    "OAM-PKG0018",
+                    Severity::Error,
+                    Origin::Install,
+                    format!("{name} was resolved but not placed; this is a bug in oam"),
+                ),
+                json,
+            );
+            return ExitCode::FAILURE;
+        };
+        let version = tree.nodes[index].version.clone();
+        let range = match oam_pkg::save::save_spec(name, spec, &version, &prefix) {
+            Ok(range) => range,
+            Err(e) => {
+                render(
+                    &Diagnostic::new(
+                        "OAM-PKG0015",
+                        Severity::Error,
+                        Origin::Install,
+                        format!("{e}. Nothing was changed."),
+                    ),
+                    json,
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        let save_type = options.save_type(&manifest, name);
+        if let Err(e) = manifest.set_dep(save_type.kind(), name, &range) {
+            render(
+                &Diagnostic::new(
+                    "OAM-PKG0010",
+                    Severity::Error,
+                    Origin::Install,
+                    format!("cannot write {name} into package.json: {e}"),
+                ),
+                json,
+            );
+            return ExitCode::FAILURE;
+        }
+        saved.push((name.clone(), save_type, range));
+    }
+
+    // Rewrite the lockfile from the resolved tree: every entry the tree holds,
+    // with the root entry mirroring the manifest.
+    if let Err(e) = write_lockfile_from_tree(&mut lock, &manifest, &tree) {
+        render(
+            &Diagnostic::new(
+                "OAM-PKG0011",
+                Severity::Error,
+                Origin::Install,
+                format!("cannot rewrite the lockfile: {e}. Nothing was changed."),
+            ),
+            json,
+        );
+        return ExitCode::FAILURE;
+    }
+
+    if !json {
+        for (name, save_type, range) in &saved {
+            eprintln!("oam add: {name}@{range} -> {}", save_type.as_str());
+        }
+    } else {
+        render(
+            &Diagnostic::new(
+                "OAM-PKG0000",
+                Severity::Info,
+                Origin::Install,
+                format!("resolved {} package(s) into the tree", tree.live().len()),
+            ),
+            true,
+        );
+    }
+
+    if options.dry_run {
+        if !json {
+            eprintln!("oam add: --dry-run, nothing written");
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    // Both documents first, then the tree -- so an interrupted run is
+    // recoverable with `oam install`.
+    if let Err(e) = lock.write_atomic(&lock_path) {
+        render(
+            &Diagnostic::new(
+                "OAM-PKG0011",
+                Severity::Error,
+                Origin::Install,
+                format!("cannot write {}: {e}", lock_path.display()),
+            ),
+            json,
+        );
+        return ExitCode::FAILURE;
+    }
+    if let Err(e) = manifest.write_atomic(&manifest_path) {
+        render(
+            &Diagnostic::new(
+                "OAM-PKG0010",
+                Severity::Error,
+                Origin::Install,
+                format!("cannot write {}: {e}", manifest_path.display()),
+            ),
+            json,
+        );
+        return ExitCode::FAILURE;
+    }
+
+    if options.no_install {
+        return ExitCode::SUCCESS;
+    }
+
+    // Reify through the installer, which is the same engine every other
+    // package command uses. Frozen: the lockfile was just written, so nothing
+    // should be re-resolved.
+    let result = oam_loader::install::install(&project_dir, true, false);
+    report_loader_warnings(json);
+    match result {
+        Ok(outcome) => {
+            let (installed, errors) = match outcome {
+                oam_loader::install::InstallOutcome::Complete(summary) => {
+                    (summary.packages_installed, Vec::new())
+                }
+                oam_loader::install::InstallOutcome::Partial {
+                    installed,
+                    errors,
+                    ..
+                } => (installed, errors),
+            };
+            for d in &errors {
+                render(d, json);
+            }
+            if !json {
+                eprintln!("oam add: installed {installed} package(s)");
+            }
+            if errors.iter().any(|d| d.severity == Severity::Error) {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(diagnostics) => {
+            for d in &diagnostics {
+                render(d, json);
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// `oam update`: re-resolve to the newest version the declared ranges allow,
+/// rewrite the lockfile, and reconcile `node_modules`.
+///
+/// The distinction from `oam install` is one line of the resolver's input:
+/// install keeps every lockfile pin, so only the edges that must change do;
+/// update drops the pin for each package it was asked to move (all of them
+/// when no name is given), so those edges fall through to
+/// `npm-pick-manifest`'s choice -- the newest version satisfying the range.
+/// `package.json` is never written, so a range cannot be crossed.
+///
+/// Ordering matches `remove` and `add`: the lockfile is written before
+/// anything touches `node_modules`, so an interrupted run is recoverable with
+/// `oam install`. A refusal from the resolver happens before the write.
+fn update_command(
+    names: &[String],
+    registry_url: Option<&str>,
+    no_install: bool,
+    dry_run: bool,
+    json: bool,
+) -> ExitCode {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let project_dir = project_root(&cwd);
+    let manifest_path = project_dir.join("package.json");
+    let lock_path = project_dir.join("package-lock.json");
+
+    let manifest = match oam_pkg::manifest::Manifest::read(&manifest_path) {
+        Ok(manifest) => manifest,
+        Err(e) => {
+            render(
+                &Diagnostic::new(
+                    "OAM-PKG0010",
+                    Severity::Error,
+                    Origin::Install,
+                    format!("cannot read {}: {e}", manifest_path.display()),
+                ),
+                json,
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // An update starts from a lockfile: it is what pins the packages that are
+    // NOT being updated, and an update with no lockfile has nothing to keep.
+    // `oam install` is the command that creates one.
+    let mut lock = match oam_pkg::lockdoc::LockDoc::read(&lock_path) {
+        Ok(lock) => lock,
+        Err(e) => {
+            render(
+                &Diagnostic::new(
+                    "OAM-PKG0021",
+                    Severity::Error,
+                    Origin::Install,
+                    format!(
+                        "cannot read {}: {e}. Run `oam install` first to create one, then \
+                         `oam update`.",
+                        lock_path.display()
+                    ),
+                ),
+                json,
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // The names the user asked for that no dependency map lists. Reported, not
+    // fatal: npm does the same, and a name that is only transitive cannot be
+    // moved by name here (moving it means re-resolving its dependents' edges,
+    // which the resolver does only through an explicit root request).
+    let absent = oam_pkg::update::absent(&manifest, names);
+    if !absent.is_empty() {
+        for name in &absent {
+            render(
+                &Diagnostic::new(
+                    "OAM-PKG0013",
+                    Severity::Warning,
+                    Origin::Install,
+                    format!("{name} is not a dependency of this project; it was not updated"),
+                ),
+                json,
+            );
+        }
+        // Every requested name was absent, so no pin would be dropped and no
+        // edge could move: the resolve below would fetch packuments to
+        // reproduce exactly the tree the lockfile already describes. Report
+        // and stop instead -- and leave the files untouched, which is what
+        // makes the byte-identical assertion in the test hold. `all`, not a
+        // length compare: `absent` is de-duplicated, and `names` may not be.
+        // (With no names at all this cannot fire -- an empty request means
+        // "update everything".)
+        if !names.is_empty() && names.iter().all(|name| absent.contains(name)) {
+            if !json {
+                eprintln!("oam update: nothing to update");
+            }
+            return ExitCode::SUCCESS;
+        }
+    }
+
+    // The root request: the ranges as declared. `resolve` can never exceed one.
+    let root = match oam_pkg::plan::root_request(&manifest) {
+        Ok(root) => root,
+        Err(e) => {
+            let code = match &e {
+                oam_pkg::resolve::ResolveError::Unsupported { .. } => "OAM-PKG0012",
+                oam_pkg::resolve::ResolveError::UnsupportedSpec { .. } => "OAM-PKG0015",
+                _ => "OAM-PKG0018",
+            };
+            render(
+                &Diagnostic::new(
+                    code,
+                    Severity::Error,
+                    Origin::Install,
+                    format!("{e}. Nothing was changed."),
+                ),
+                json,
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Nothing to resolve with no dependencies: an empty project has an empty
+    // tree, and asking the registry about nothing would be a pointless round
+    // trip. The report below is then necessarily empty, so the run writes
+    // nothing -- which is `oam update`'s promise when no version moved.
+    let empty = root.dependencies.is_empty()
+        && root.dev_dependencies.is_empty()
+        && root.optional_dependencies.is_empty()
+        && root.peer_dependencies.is_empty();
+
+    let before = lock.clone();
+    let tree = if empty {
+        empty_tree(&root)
+    } else {
+        let client = match oam_loader::install::http_client_builder().build() {
+            Ok(client) => client,
+            Err(e) => {
+                render(
+                    &Diagnostic::new(
+                        "OAM-PKG0016",
+                        Severity::Error,
+                        Origin::Install,
+                        format!("could not build the HTTP client: {e}"),
+                    ),
+                    json,
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        let registry = match build_registry(registry_url, None, &project_dir, client, json) {
+            Ok(registry) => registry,
+            Err(e) => {
+                render(
+                    &Diagnostic::new(
+                        "OAM-PKG0016",
+                        Severity::Error,
+                        Origin::Install,
+                        format!("{e}"),
+                    ),
+                    json,
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(e) => {
+                render(
+                    &Diagnostic::new(
+                        "OAM-PKG0016",
+                        Severity::Error,
+                        Origin::Install,
+                        format!("could not start the async runtime: {e}"),
+                    ),
+                    json,
+                );
+                return ExitCode::FAILURE;
+            }
+        };
+
+        let pins = oam_pkg::update::pins(&lock, names);
+        let mut source = oam_pkg::registry::ClientSource::new(&registry, &runtime, 2);
+        // NOTHING is explicit here: an update must not force a version, only
+        // re-pick within the ranges. (The pins it drops are what move it.)
+        match oam_pkg::resolve::resolve(&root, &mut source, &engine_env(), &pins, &[]) {
+            Ok(tree) => tree,
+            Err(e) => {
+                let (code, message) = match &e {
+                    oam_pkg::resolve::ResolveError::Unsupported { .. } => {
+                        ("OAM-PKG0012", e.to_string())
+                    }
+                    oam_pkg::resolve::ResolveError::UnsupportedSpec { .. } => {
+                        ("OAM-PKG0015", e.to_string())
+                    }
+                    oam_pkg::resolve::ResolveError::NoMatch { .. } => {
+                        ("OAM-PKG0017", e.to_string())
+                    }
+                    _ => ("OAM-PKG0018", e.to_string()),
+                };
+                render(
+                    &Diagnostic::new(
+                        code,
+                        Severity::Error,
+                        Origin::Install,
+                        format!("{message}. Nothing was changed."),
+                    ),
+                    json,
+                );
+                return ExitCode::FAILURE;
+            }
+        }
+    };
+
+    let report = oam_pkg::update::report(&before, &tree, &manifest, names);
+    report_update(&report, json, dry_run);
+
+    // Nothing moved and nothing is new: leave the file byte-identical, which
+    // is the one thing `oam update` promises a range that is already at its
+    // newest. The write would reorder or re-emit entries for no reason.
+    if report.is_empty() {
+        if !json && !dry_run {
+            eprintln!("oam update: everything already satisfies its range");
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    if let Err(e) = write_lockfile_from_tree(&mut lock, &manifest, &tree) {
+        render(
+            &Diagnostic::new(
+                "OAM-PKG0011",
+                Severity::Error,
+                Origin::Install,
+                format!("cannot rewrite the lockfile: {e}. Nothing was changed."),
+            ),
+            json,
+        );
+        return ExitCode::FAILURE;
+    }
+
+    if dry_run {
+        return ExitCode::SUCCESS;
+    }
+
+    if let Err(e) = lock.write_atomic(&lock_path) {
+        render(
+            &Diagnostic::new(
+                "OAM-PKG0011",
+                Severity::Error,
+                Origin::Install,
+                format!("cannot write {}: {e}", lock_path.display()),
+            ),
+            json,
+        );
+        return ExitCode::FAILURE;
+    }
+
+    if no_install {
+        return ExitCode::SUCCESS;
+    }
+
+    // The trust list is keyed by package NAME alone, so a trusted package that
+    // just moved to a new version will run ITS new install scripts on the
+    // reify below without anyone having seen the version change. Naming those
+    // packages here is the whole of the mitigation: the design deliberately
+    // keeps trust by name (pinning it to a version or an integrity would mean
+    // re-trusting on every update), so the honest thing is to say what is
+    // about to run.
+    warn_trusted_changes(&project_dir, &report, json);
+
+    // Reify through the installer every other package command uses, frozen:
+    // the lockfile was just written, so nothing should re-resolve.
+    let result = oam_loader::install::install(&project_dir, true, false);
+    report_loader_warnings(json);
+    match result {
+        Ok(outcome) => {
+            let (installed, errors) = match outcome {
+                oam_loader::install::InstallOutcome::Complete(summary) => {
+                    (summary.packages_installed, Vec::new())
+                }
+                oam_loader::install::InstallOutcome::Partial {
+                    installed,
+                    errors,
+                    ..
+                } => (installed, errors),
+            };
+            for d in &errors {
+                render(d, json);
+            }
+            if !json {
+                eprintln!("oam update: reinstalled {installed} package(s)");
+            }
+            if errors.iter().any(|d| d.severity == Severity::Error) {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(diagnostics) => {
+            for d in &diagnostics {
+                render(d, json);
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Reports what an update would change (dry run) or did.
+///
+/// What moved is named by version. The trust consequence of a move is a
+/// separate line ([`warn_trusted_changes`]), because it is only observable
+/// against the trust list.
+fn report_update(report: &oam_pkg::update::Update, json: bool, dry_run: bool) {
+    let verb = if dry_run { "would update" } else { "updated" };
+    if json {
+        if !report.is_empty() {
+            render(
+                &Diagnostic::new(
+                    "OAM-PKG0000",
+                    Severity::Info,
+                    Origin::Install,
+                    format!(
+                        "{verb} {} package(s): {}",
+                        report.changes.len(),
+                        report
+                            .changes
+                            .iter()
+                            .map(oam_pkg::update::Changed::describe)
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                ),
+                true,
+            );
+        }
+        return;
+    }
+    if report.is_empty() {
+        return;
+    }
+    for change in &report.changes {
+        eprintln!("oam update: {verb} {}", change.describe());
+    }
+}
+
+/// Names every package that both moved and is trusted, because the reify
+/// after an update will RUN its new version's lifecycle scripts.
+///
+/// Informational, never fatal: trusting a package is an explicit act, and
+/// blocking the update on it would make the trust list a version pin, which
+/// the design rejected (see the note in `docs/cli-reference.md`). A warning
+/// is what lets a reader decide before the scripts run, which is all the
+/// signature the by-name trust model can honestly offer.
+fn warn_trusted_changes(
+    project_dir: &Path,
+    report: &oam_pkg::update::Update,
+    json: bool,
+) {
     use oam_loader::trust::TrustConfig;
+    let trusted = TrustConfig::load(project_dir);
+    for change in &report.changes {
+        if !trusted.is_trusted(&change.name) {
+            continue;
+        }
+        render(
+            &Diagnostic::new(
+                "OAM-PKG0007",
+                Severity::Warning,
+                Origin::Install,
+                format!(
+                    "{} is trusted and just moved versions, so its new install scripts will \
+                     run. Review them with `oam trust remove {}` first if you did not expect \
+                     the change.",
+                    change.describe(),
+                    change.name
+                ),
+            ),
+            json,
+        );
+    }
+}
+
+/// The options `oam add` was given, bundled so the command takes one argument.
+struct AddSaveOptions<'a> {
+    save_dev: bool,
+    save_optional: bool,
+    save_peer: bool,
+    save_exact: bool,
+    registry: Option<&'a str>,
+    no_install: bool,
+    dry_run: bool,
+}
+
+impl AddSaveOptions<'_> {
+    /// Which map a name goes into: the flag if one was given, else wherever
+    /// the name already is, else `dependencies`.
+    fn save_type(&self, manifest: &oam_pkg::manifest::Manifest, name: &str) -> oam_pkg::save::SaveType {
+        use oam_pkg::save::SaveType;
+        // A flag wins; two flags is a usage error npm also refuses, so the
+        // first one wins here rather than guessing.
+        if self.save_dev {
+            SaveType::Dev
+        } else if self.save_optional {
+            SaveType::Optional
+        } else if self.save_peer {
+            SaveType::Peer
+        } else {
+            SaveType::infer(manifest, name)
+        }
+    }
+}
+
+/// Rewrites `lock` from a resolved tree, in place.
+///
+/// The root entry mirrors the manifest's four maps (which is what npm writes
+/// for the project itself), and every placed node becomes one entry written by
+/// [`oam_pkg::entry::entry`], so the field set is the one the corpus pins.
+///
+/// # The flags are computed, not read off the tree
+///
+/// `entry` writes the `dev`/`optional`/`devOptional`/`peer`/`extraneous`
+/// fields into each entry it is handed, and it is handed
+/// [`EntryFlags::default`] here on purpose: the real values are computed
+/// afterwards by [`oam_pkg::remove::entry_dep_flags`], npm's reachability pass
+/// over the WHOLE graph. That is not indirection for its own sake -- `peer`
+/// and `extraneous` are properties of which edges reach a node, so they cannot
+/// be read off one node in isolation. The tree records `dev`/`optional` as
+/// booleans, which happened to be right for the two simplest cases and wrong
+/// for the rest: `peer` was hardcoded false, so every peer-only node oam wrote
+/// lost its flag, and `devOptional` was `dev && optional` rather than npm's
+/// "dev or optional, but neither alone".
+fn write_lockfile_from_tree(
+    lock: &mut oam_pkg::lockdoc::LockDoc,
+    manifest: &oam_pkg::manifest::Manifest,
+    tree: &oam_pkg::resolve::Tree,
+) -> Result<(), oam_pkg::lockdoc::LockError> {
+    use oam_pkg::entry::{entry, EntryFlags, EntryInput};
+    use serde_json::Value;
+
+    // Drop every entry the tree no longer holds, so a version that was
+    // replaced does not leave a stale key behind.
+    let keep: std::collections::BTreeSet<String> = tree.keys().into_iter().collect();
+    let stale: Vec<String> = lock
+        .keys()
+        .filter(|key| !keep.contains(*key))
+        .map(str::to_owned)
+        .collect();
+    for key in stale {
+        lock.remove(&key);
+    }
+
+    // The root: the project's own manifest fields plus its dependencies.
+    let root_manifest = manifest.to_value();
+    let root_entry = entry(&EntryInput {
+        key: "",
+        manifest: &root_manifest,
+        name: manifest.name(),
+        integrity: None,
+        resolved: None,
+        in_bundle: false,
+        is_top: true,
+        flags: EntryFlags::default(),
+    });
+    lock.set_value("", &Value::Object(root_entry))?;
+
+    for key in tree.keys() {
+        if key.is_empty() {
+            continue;
+        }
+        let Some(index) = tree.at_key(&key) else {
+            continue;
+        };
+        let node = &tree.nodes[index];
+        let written = entry(&EntryInput {
+            key: &key,
+            manifest: &node.manifest,
+            name: Some(&node.name),
+            integrity: node.integrity.as_deref(),
+            resolved: node.resolved.as_deref(),
+            in_bundle: false,
+            is_top: false,
+            // Every flag is filled in by the reachability pass below.
+            flags: EntryFlags::default(),
+        });
+        lock.set_value(&key, &Value::Object(written))?;
+    }
+
+    // Now that every entry exists, compute the flags over the finished graph.
+    // A lockfile this function just wrote cannot hold a shape the pass
+    // refuses (its keys are all `node_modules` paths and it has a root entry),
+    // so a refusal here is a bug rather than something a user did.
+    let flags = oam_pkg::remove::entry_dep_flags(lock).map_err(|e| {
+        oam_pkg::lockdoc::LockError::Unsupported {
+            what: format!("the lockfile oam just wrote is not one oam can read back: {e}"),
+        }
+    })?;
+    // `entry_dep_flags` returns one per key in `lock.keys()` order, so the two
+    // walk together; the keys are collected first because `get_mut` borrows the
+    // lock mutably while the iterator would still hold it.
+    let keys: Vec<String> = lock.keys().map(str::to_owned).collect();
+    for (key, flags) in keys.iter().zip(&flags) {
+        if key.is_empty() {
+            continue;
+        }
+        let Some(mut entry) = lock.get_mut(key) else {
+            continue;
+        };
+        entry.set_flag(oam_pkg::lockdoc::Flag::Extraneous, flags.extraneous)?;
+        entry.set_flag(oam_pkg::lockdoc::Flag::Dev, flags.dev)?;
+        entry.set_flag(oam_pkg::lockdoc::Flag::Optional, flags.optional)?;
+        entry.set_flag(oam_pkg::lockdoc::Flag::DevOptional, flags.dev_optional)?;
+        entry.set_flag(oam_pkg::lockdoc::Flag::Peer, flags.peer)?;
+    }
+    Ok(())
+}
+
+/// The engine environment the resolver checks `engines` against: the node
+/// version oam claims, from the build.
+fn engine_env() -> oam_pkg::pick::EngineEnv {
+    oam_pkg::pick::EngineEnv::node(oam_engine::NODE_VERSION)
+}
+
+/// `oam trust`: manage the per-project and global lifecycle-script trust list.
+fn trust_command(action: &TrustAction) -> ExitCode {    use oam_loader::trust::TrustConfig;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let project_dir = project_root(&cwd);
 
@@ -3819,14 +5506,18 @@ const SUBCOMMANDS: &[&str] = &[
     "mcp",
     "serve",
     "install",
+    "remove",
+    "add",
     "trust",
     "compile",
     "cache",
     "self-update",
-    // clap's visible alias of self-update, folded in so `oam update` is a
-    // real subcommand to every consumer of this list (bare-script dispatch,
-    // space_form_hint), not just to clap. The drift test walks clap's
-    // aliases too, so an alias added without listing it here fails.
+    // `update` is a real subcommand of its own (the dependency-upgrade
+    // command), not clap's alias of `self-update`: a cwd FILE named `update`
+    // must lose the bare-script dispatch to it, and `oam --allow-env update`
+    // must dispatch instead of firing the space-form hint. v0.21.1 through
+    // v0.23.1 spelled it as `self-update`'s visible alias; `oam self-update`
+    // is now the only spelling for updating the binary.
     "update",
     "help",
     // The hidden daemon-server subcommand is still a subcommand: a stray cwd
@@ -5158,19 +6849,41 @@ fn cache_command(action: &CacheAction, json: bool) -> ExitCode {
     match action {
         CacheAction::Info => {
             let stats = oam_engine::code_cache_stats();
+            // The tarball cache (`<cache dir>/tarballs`) is the other
+            // install-time cache: the downloaded package tarballs, keyed by
+            // integrity. Reported beside the bytecode one so `oam cache info`
+            // answers "how much is oam keeping on disk" in one place.
+            let tarballs = oam_loader::tarball_cache::stats();
             if json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "path": stats.path.to_string_lossy(),
-                        "entries": stats.entries,
-                        "bytes": stats.bytes,
-                    })
-                );
+                let mut out = serde_json::json!({
+                    "path": stats.path.to_string_lossy(),
+                    "entries": stats.entries,
+                    "bytes": stats.bytes,
+                });
+                if let Some((entries, bytes)) = tarballs {
+                    out["tarballs"] = serde_json::json!({
+                        "path": oam_loader::tarball_cache::dir()
+                            .map(|d| d.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        "entries": entries,
+                        "bytes": bytes,
+                    });
+                }
+                println!("{out}");
             } else {
                 println!("path:    {}", stats.path.display());
                 println!("entries: {}", stats.entries);
                 println!("bytes:   {}", stats.bytes);
+                if let Some((entries, bytes)) = tarballs {
+                    println!(
+                        "tarballs: {} entries, {} bytes ({})",
+                        entries,
+                        bytes,
+                        oam_loader::tarball_cache::dir()
+                            .map(|d| d.display().to_string())
+                            .unwrap_or_default()
+                    );
+                }
             }
             ExitCode::SUCCESS
         }
@@ -5192,15 +6905,32 @@ fn cache_command(action: &CacheAction, json: bool) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            // And the tarball cache, for the same reason: a cached tarball is
+            // a pure accelerator, so removing it only costs a future download
+            // (the integrity re-check on read makes that safe at any time).
+            let tarballs = match oam_loader::tarball_cache::clean() {
+                Ok(removed) => removed,
+                Err(e) => {
+                    let dir = oam_loader::tarball_cache::dir().unwrap_or_default();
+                    eprintln!("oam cache: could not remove {}: {e}", dir.display());
+                    return ExitCode::FAILURE;
+                }
+            };
             if json {
                 let mut removed = serde_json::json!({ "removed": path.to_string_lossy() });
                 if let Some(dir) = &transpile {
                     removed["removed_transpile"] = serde_json::json!(dir.to_string_lossy());
                 }
+                if let Some(dir) = &tarballs {
+                    removed["removed_tarballs"] = serde_json::json!(dir.to_string_lossy());
+                }
                 println!("{removed}");
             } else {
                 eprintln!("oam cache: removed {}", path.display());
                 if let Some(dir) = &transpile {
+                    eprintln!("oam cache: removed {}", dir.display());
+                }
+                if let Some(dir) = &tarballs {
                     eprintln!("oam cache: removed {}", dir.display());
                 }
             }
@@ -5753,11 +7483,13 @@ mod tests {
                  bare-script dispatch and space_form_hint would mis-handle it"
             );
         }
-        // Aliases fold into the same list, or `oam update` is second-class to
-        // every consumer of SUBCOMMANDS: a cwd file named `update` would win
-        // the bare-script dispatch over the subcommand, and `oam --allow-env
-        // update` would fire the space-form hint instead of dispatching.
-        // Walk EVERY alias, so the next alias cannot skip the fold.
+        // An alias folds into the same list, or it is second-class to every
+        // consumer of SUBCOMMANDS: a cwd file named for it would win the
+        // bare-script dispatch over the subcommand, and `oam --allow-env
+        // <alias>` would fire the space-form hint instead of dispatching.
+        // Walk EVERY alias, so the next alias cannot skip the fold. (`update`
+        // is no longer among them -- it is a subcommand of its own -- but the
+        // walk stays, because the next alias will not announce itself.)
         for sub in cmd.get_subcommands() {
             for alias in sub.get_all_aliases() {
                 assert!(

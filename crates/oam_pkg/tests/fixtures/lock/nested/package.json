@@ -1,0 +1,12 @@
+{
+  "name": "fixture-nested",
+  "version": "1.0.0",
+  "dependencies": {
+    "JSONStream": "1.3.5",
+    "debug": "2.6.9",
+    "debug-log": "*",
+    "debuglog": "*",
+    "ms": "2.1.3",
+    "through": "1.1.2"
+  }
+}

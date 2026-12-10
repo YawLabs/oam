@@ -38021,16 +38021,18 @@ fn worker_threads_message_port_close_event() {
 
 #[test]
 fn install_missing_lockfile_fails() {
-    // Run `oam install` in a project (a package.json) with no
-    // package-lock.json. The package.json is what makes the dir the project:
-    // without one, the walk for a lockfile-only checkout goes on up, and a
-    // stray package-lock.json in the temp dir (another project's) was
-    // installed instead of this test failing.
+    // `--frozen-lockfile` in a project with no lockfile must fail rather than
+    // create one. (A plain `oam install` here RESOLVES and writes the
+    // lockfile -- that is the non-frozen contract, covered by
+    // `a_non_frozen_install_resolves_a_missing_lockfile`.) The package.json is
+    // what makes the dir the project: without one, the walk for a
+    // lockfile-only checkout goes on up, and a stray package-lock.json in the
+    // temp dir (another project's) was installed instead of this test failing.
     let tmp = write_temp("install-nolock/package.json", r#"{"name":"nolock"}"#);
     let dir = tmp.parent().unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
         .suite_env()
-        .args(["install"])
+        .args(["install", "--frozen-lockfile"])
         .current_dir(dir)
         .env("OAM_CACHE_DIR", dir.join("oam-cache"))
         .output_within_deadline();
@@ -38042,8 +38044,12 @@ fn install_missing_lockfile_fails() {
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("OAM-PKG0001"),
-        "expected OAM-PKG0001 diagnostic; stderr: {stderr}"
+        stderr.contains("OAM-PKG0019"),
+        "expected OAM-PKG0019 diagnostic; stderr: {stderr}"
+    );
+    assert!(
+        !dir.join("package-lock.json").exists(),
+        "a frozen install must not create a lockfile"
     );
 }
 
@@ -38053,6 +38059,11 @@ fn install_stops_at_the_project_and_never_installs_an_ancestor_lockfile() {
     // does hold one. `npm ci` fails in the project; oam used to climb past
     // it, install the outer lockfile and write node_modules OUTSIDE the
     // project.
+    //
+    // Frozen, because the point of the test is that a project with no lockfile
+    // of its own must not adopt an ancestor's. A non-frozen run would instead
+    // resolve the inner project's own (empty) dependency set and write an
+    // inner lockfile, which is also correct but does not test the climb.
     let outer = write_temp(
         "install-ancestor/package-lock.json",
         r#"{"name":"outer","lockfileVersion":3,"requires":true,"packages":{"":{"name":"outer"}}}"#,
@@ -38062,14 +38073,14 @@ fn install_stops_at_the_project_and_never_installs_an_ancestor_lockfile() {
     let inner = inner.parent().unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
         .suite_env()
-        .args(["install"])
+        .args(["install", "--frozen-lockfile"])
         .current_dir(inner)
         .env("OAM_CACHE_DIR", outer.join("oam-cache"))
         .output_within_deadline();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        !out.status.success() && stderr.contains("OAM-PKG0001"),
-        "a project with no lockfile must fail with OAM-PKG0001, not install its parent's; \
+        !out.status.success() && stderr.contains("OAM-PKG0019"),
+        "a project with no lockfile must fail with OAM-PKG0019, not install its parent's; \
          stdout: {} stderr: {stderr}",
         String::from_utf8_lossy(&out.stdout),
     );
@@ -38077,11 +38088,624 @@ fn install_stops_at_the_project_and_never_installs_an_ancestor_lockfile() {
         !outer.join("node_modules").exists() && !inner.join("node_modules").exists(),
         "no node_modules may be written for a project that has no lockfile"
     );
+    assert!(
+        !inner.join("package-lock.json").exists(),
+        "a frozen run must not create an inner lockfile"
+    );
 }
 
 #[test]
+fn frozen_install_without_a_lockfile_is_refused() {
+    // The CI contract: `--frozen-lockfile` must not create a lockfile.
+    let manifest = write_temp(
+        "install-frozen-nolock/package.json",
+        r#"{"name":"install-frozen-nolock","version":"1.0.0","dependencies":{"ms":"^2.1.3"}}"#,
+    );
+    let dir = manifest.parent().unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["install", "--frozen-lockfile"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "a frozen install must fail: {stderr}");
+    assert!(
+        stderr.contains("OAM-PKG0019"),
+        "the refusal names the code; stderr: {stderr}"
+    );
+    assert!(
+        !dir.join("package-lock.json").exists(),
+        "a frozen install must not create a lockfile"
+    );
+}
+
+#[test]
+fn frozen_install_with_a_stale_lockfile_is_refused_and_writes_nothing() {
+    // The manifest asks for ^2.2.0, the lockfile records ^2.1.3: out of date.
+    let manifest = write_temp(
+        "install-frozen-stale/package.json",
+        r#"{"name":"install-frozen-stale","version":"1.0.0","dependencies":{"ms":"^2.2.0"}}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    let lock_text = r#"{
+  "name": "install-frozen-stale",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "install-frozen-stale", "version": "1.0.0", "dependencies": { "ms": "^2.1.3" } },
+    "node_modules/ms": { "version": "2.1.3" }
+  }
+}"#;
+    write_temp("install-frozen-stale/package-lock.json", lock_text);
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["install", "--frozen-lockfile"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "a stale frozen install must fail: {stderr}");
+    assert!(
+        stderr.contains("OAM-PKG0020"),
+        "the refusal names the code; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("ms"),
+        "the refusal names the differing dependency; stderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package-lock.json")).unwrap(),
+        lock_text,
+        "a frozen refusal must leave the lockfile byte-identical"
+    );
+}
+
+#[test]
+fn a_non_frozen_install_of_a_current_lockfile_needs_no_network() {
+    // The lockfile's root records exactly what the manifest asks for, so
+    // `oam install` reifies without resolving -- which is why this passes with
+    // a registry URL nothing listens on.
+    let manifest = write_temp(
+        "install-current/package.json",
+        r#"{"name":"install-current","version":"1.0.0"}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    let lock_text = r#"{
+  "name": "install-current",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "install-current", "version": "1.0.0" }
+  }
+}"#;
+    write_temp("install-current/package-lock.json", lock_text);
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["install", "--registry", "http://127.0.0.1:9"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // An empty project installs zero packages; the point is that it did not
+    // try to reach the dead registry.
+    assert!(
+        out.status.success(),
+        "a current lockfile must install without resolving: {stderr}"
+    );
+    assert!(
+        !stderr.contains("updating the lockfile"),
+        "a current lockfile must not be rewritten: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package-lock.json")).unwrap(),
+        lock_text,
+        "a current lockfile must be left byte-identical"
+    );
+}
+
+#[test]
+fn a_non_frozen_install_resolves_a_missing_lockfile() {
+    // No lockfile, and the registry is unreachable: the failure must be the
+    // fetch, not a silent "nothing to do", and no lockfile may be written.
+    let manifest = write_temp(
+        "install-missing/package.json",
+        r#"{"name":"install-missing","version":"1.0.0","dependencies":{"ms":"^2.1.3"}}"#,
+    );
+    let dir = manifest.parent().unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["install", "--registry", "http://127.0.0.1:9"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "an unreachable registry must fail: {stderr}");
+    assert!(
+        stderr.contains("updating the lockfile"),
+        "the run should have decided to resolve; stderr: {stderr}"
+    );
+    assert!(
+        !dir.join("package-lock.json").exists(),
+        "a failed resolve must not leave a partial lockfile"
+    );
+}
+
+#[test]
+fn add_refuses_a_non_registry_spec_and_changes_nothing() {
+    // No network is needed: a git spec is refused before any request.
+    let manifest = write_temp(
+        "add-git/package.json",
+        r#"{"name":"add-git","version":"1.0.0"}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    let manifest_before = std::fs::read_to_string(dir.join("package.json")).unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["add", "foo@git+https://example.test/foo.git"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "a git spec must be refused: {stderr}");
+    assert!(
+        stderr.contains("OAM-PKG0015") && stderr.contains("git"),
+        "the refusal names the kind; stderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package.json")).unwrap(),
+        manifest_before,
+        "a refusal must leave package.json byte-identical"
+    );
+    assert!(
+        !dir.join("package-lock.json").exists(),
+        "a refusal must not create a lockfile"
+    );
+}
+
+#[test]
+fn add_refuses_a_file_dependency_by_name() {
+    let manifest = write_temp(
+        "add-file/package.json",
+        r#"{"name":"add-file","version":"1.0.0"}"#,
+    );
+    let dir = manifest.parent().unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["add", "local@file:../local"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "a file spec must be refused: {stderr}");
+    assert!(
+        stderr.contains("OAM-PKG0015"),
+        "the refusal names the code; stderr: {stderr}"
+    );
+    assert!(!dir.join("package-lock.json").exists());
+}
+
+#[test]
+fn add_refuses_a_relative_registry_url() {
+    // A relative registry would silently resolve against nothing, so it is
+    // refused before any request is made.
+    let manifest = write_temp(
+        "add-registry/package.json",
+        r#"{"name":"add-registry","version":"1.0.0"}"#,
+    );
+    let dir = manifest.parent().unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["add", "ms", "--registry", "not-a-url"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "a relative registry must be refused: {stderr}"
+    );
+    assert!(
+        stderr.contains("OAM-PKG0016"),
+        "the refusal names the code; stderr: {stderr}"
+    );
+}
+
+#[test]
+fn add_refuses_a_workspace_project() {
+    let manifest = write_temp(
+        "add-ws/package.json",
+        r#"{"name":"add-ws","version":"1.0.0","workspaces":["packages/*"]}"#,
+    );
+    let dir = manifest.parent().unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["add", "ms"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "a workspace must be refused: {stderr}");
+    assert!(
+        stderr.contains("OAM-PKG0012") && stderr.contains("workspace"),
+        "the refusal names the shape; stderr: {stderr}"
+    );
+    assert!(
+        !dir.join("package-lock.json").exists(),
+        "a refused project must not gain a lockfile"
+    );
+}
+
+#[test]
+fn add_reports_an_unreachable_registry_without_writing() {
+    // A loopback port nothing listens on: the failure is a transport error,
+    // reported rather than panicking, and nothing is written.
+    let manifest = write_temp(
+        "add-offline/package.json",
+        r#"{"name":"add-offline","version":"1.0.0"}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    let manifest_before = std::fs::read_to_string(dir.join("package.json")).unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args([
+            "add",
+            "ms",
+            "--registry",
+            "http://127.0.0.1:9",
+            "--no-install",
+        ])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "an unreachable registry must fail: {stderr}"
+    );
+    assert!(
+        stderr.contains("OAM-PKG0018"),
+        "a transport failure is reported; stderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package.json")).unwrap(),
+        manifest_before,
+        "a failed fetch must leave package.json byte-identical"
+    );
+    assert!(
+        !dir.join("package-lock.json").exists(),
+        "a failed fetch must not create a lockfile"
+    );
+}
+
+#[test]
+fn remove_drops_the_package_from_the_manifest_and_the_lockfile() {
+    // `oam remove --no-install` edits the two documents and touches no
+    // network and no node_modules, so this runs anywhere.
+    let manifest = write_temp(
+        "remove-basic/package.json",
+        r#"{
+  "name": "remove-basic",
+  "version": "1.0.0",
+  "dependencies": {
+    "ms": "2.1.3",
+    "left-pad": "1.3.0"
+  }
+}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    write_temp(
+        "remove-basic/package-lock.json",
+        r#"{
+  "name": "remove-basic",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "remove-basic",
+      "version": "1.0.0",
+      "dependencies": {
+        "ms": "2.1.3",
+        "left-pad": "1.3.0"
+      }
+    },
+    "node_modules/left-pad": {
+      "version": "1.3.0",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+      "integrity": "sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA==",
+      "license": "WTFPL"
+    },
+    "node_modules/ms": {
+      "version": "2.1.3",
+      "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
+      "integrity": "sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==",
+      "license": "MIT"
+    }
+  }
+}"#,
+    );
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["remove", "left-pad", "--no-install"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+
+    let manifest_after = std::fs::read_to_string(dir.join("package.json")).unwrap();
+    assert!(
+        !manifest_after.contains("left-pad") && manifest_after.contains("ms"),
+        "package.json should have lost only left-pad: {manifest_after}"
+    );
+    let lock_after = std::fs::read_to_string(dir.join("package-lock.json")).unwrap();
+    assert!(
+        !lock_after.contains("left-pad"),
+        "the lockfile should have lost the package and its entry: {lock_after}"
+    );
+    assert!(
+        lock_after.contains("node_modules/ms"),
+        "the surviving package must stay: {lock_after}"
+    );
+    // --no-install must not have created a tree.
+    assert!(
+        !dir.join("node_modules").exists(),
+        "--no-install must not touch node_modules"
+    );
+}
+
+#[test]
+fn remove_reports_an_absent_name_and_changes_nothing() {
+    let manifest = write_temp(
+        "remove-absent/package.json",
+        r#"{"name":"remove-absent","dependencies":{"ms":"2.1.3"}}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    let lock_text = r#"{
+  "name": "remove-absent",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "remove-absent", "version": "1.0.0", "dependencies": { "ms": "2.1.3" } },
+    "node_modules/ms": { "version": "2.1.3", "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz" }
+  }
+}"#;
+    write_temp("remove-absent/package-lock.json", lock_text);
+    let manifest_before = std::fs::read_to_string(dir.join("package.json")).unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["remove", "not-a-dependency", "--no-install"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // npm reports this and exits 0; the warning names the code.
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(
+        stderr.contains("OAM-PKG0013"),
+        "expected the absent-name warning; stderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package.json")).unwrap(),
+        manifest_before,
+        "an absent name must leave package.json byte-identical"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package-lock.json")).unwrap(),
+        lock_text,
+        "an absent name must leave the lockfile byte-identical"
+    );
+}
+
+#[test]
+fn remove_refuses_a_workspace_and_changes_nothing() {
+    let manifest = write_temp(
+        "remove-ws/package.json",
+        r#"{"name":"remove-ws","workspaces":["packages/*"]}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    let lock_text = r#"{
+  "name": "remove-ws",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "remove-ws", "version": "1.0.0", "workspaces": ["packages/*"] },
+    "packages/a": { "name": "a", "version": "1.0.0" }
+  }
+}"#;
+    write_temp("remove-ws/package-lock.json", lock_text);
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["remove", "a", "--no-install"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "a workspace must be refused; stderr: {stderr}");
+    assert!(
+        stderr.contains("OAM-PKG0012") && stderr.contains("workspace"),
+        "the refusal must name the shape; stderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package-lock.json")).unwrap(),
+        lock_text,
+        "a refusal must leave the lockfile untouched"
+    );
+}
+
+#[test]
+fn remove_dry_run_writes_nothing() {
+    let manifest = write_temp(
+        "remove-dry/package.json",
+        r#"{"name":"remove-dry","dependencies":{"ms":"2.1.3"}}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    let lock_text = r#"{
+  "name": "remove-dry",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "remove-dry", "version": "1.0.0", "dependencies": { "ms": "2.1.3" } },
+    "node_modules/ms": { "version": "2.1.3" }
+  }
+}"#;
+    write_temp("remove-dry/package-lock.json", lock_text);
+    let manifest_before = std::fs::read_to_string(dir.join("package.json")).unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["remove", "ms", "--dry-run"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(
+        stderr.contains("would remove"),
+        "a dry run must say so; stderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package.json")).unwrap(),
+        manifest_before,
+        "--dry-run must not write package.json"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package-lock.json")).unwrap(),
+        lock_text,
+        "--dry-run must not write the lockfile"
+    );
+}
+
+// -- oam update ---------------------------------------------------------
+
+/// `oam update` needs a lockfile: it re-resolves from the one it holds, so
+/// without one there is nothing to keep and nothing to move. The refusal
+/// names the fix (`oam install`) and touches no network.
+#[test]
+fn update_without_a_lockfile_names_install() {
+    let manifest = write_temp("update-nolock/package.json", r#"{"name":"update-nolock"}"#);
+    let dir = manifest.parent().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["update", "--no-install"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "a missing lockfile must fail: {stderr}");
+    assert!(
+        stderr.contains("OAM-PKG0021") && stderr.contains("oam install"),
+        "the refusal names the fix; stderr: {stderr}"
+    );
+    assert!(
+        !dir.join("package-lock.json").exists(),
+        "a refused update must not create a lockfile"
+    );
+}
+
+/// A name that is not a dependency is a warning, not a failure -- and it
+/// changes nothing. npm reports the same and exits 0.
+///
+/// Deliberately a project with NO dependencies: that takes the no-network
+/// branch of the command (nothing to fetch), so the absent-name reporting is
+/// asserted without a registry.
+#[test]
+fn update_reports_an_absent_name_and_changes_nothing() {
+    let manifest = write_temp(
+        "update-absent/package.json",
+        r#"{"name":"update-absent","version":"1.0.0"}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    let lock_text = r#"{
+  "name": "update-absent",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "update-absent", "version": "1.0.0" }
+  }
+}"#;
+    write_temp("update-absent/package-lock.json", lock_text);
+    let manifest_before = std::fs::read_to_string(dir.join("package.json")).unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["update", "left-pad", "--no-install"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "an absent name is not fatal: {stderr}");
+    assert!(
+        stderr.contains("OAM-PKG0013") && stderr.contains("left-pad"),
+        "the warning names the name; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("nothing to update"),
+        "and it says it stopped rather than resolving: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package.json")).unwrap(),
+        manifest_before,
+        "an absent name must leave package.json byte-identical"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package-lock.json")).unwrap(),
+        lock_text,
+        "an absent name must leave the lockfile byte-identical"
+    );
+}
+
+/// An empty project: nothing to resolve and nothing to fetch, so this runs
+/// with no registry. The root entry is rewritten to mirror the manifest, and
+/// `--dry-run` writes nothing.
+#[test]
+fn update_dry_run_on_an_empty_project_writes_nothing() {
+    let manifest = write_temp(
+        "update-empty/package.json",
+        r#"{"name":"update-empty","version":"1.0.0"}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    let lock_text = r#"{
+  "name": "update-empty",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "update-empty", "version": "1.0.0" }
+  }
+}"#;
+    write_temp("update-empty/package-lock.json", lock_text);
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["update", "--dry-run", "--no-install"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package-lock.json")).unwrap(),
+        lock_text,
+        "--dry-run must not write the lockfile"
+    );
+}
+
+/// A valid v3 lockfile with no deps should succeed with 0 packages.
+#[test]
 fn install_parses_empty_lockfile_v3() {
-    // A valid v3 lockfile with no deps should succeed with 0 packages.
     let lockfile = write_temp(
         "install-empty/package-lock.json",
         r#"{
@@ -43664,12 +44288,13 @@ fn node_flag_lift_refusals_stay_refusals() {
     );
 }
 
-/// `oam update` is `self-update`'s visible alias, and a REAL subcommand at
+/// `oam update` is the dependency-upgrade command, and a REAL subcommand at
 /// every layer that decides what a first bare token means. Three copies of
 /// that list exist, and each has bitten separately:
 ///
-///  - clap (the alias itself). Without it the word was refused outright --
-///    "unrecognized subcommand 'update'", exit 2 (measured on main).
+///  - clap. It used to be `self-update`'s visible alias; it is now its own
+///    `Command::Update`, so `oam update --help` prints the UPDATE help, not
+///    self-update's.
 ///  - `SUBCOMMANDS` (crates/oam_cli/src/main.rs): the bare-script dispatch
 ///    and space_form_hint read only this list, so a fold missing here makes a
 ///    cwd FILE named `update` win over the subcommand, or `--allow-env
@@ -43677,15 +44302,19 @@ fn node_flag_lift_refusals_stay_refusals() {
 ///  - `OAM_SUBCOMMANDS` (js/node_compat.js): the self-spawn rewrite's own
 ///    copy, which had ALREADY drifted once -- `cache` was missing from it
 ///    since it shipped, so `spawnSync(process.execPath, ['cache', 'info'])`
-///    died of "cannot read .../cache" instead of dispatching (measured;
-///    fixed alongside this alias).
+///    died of "cannot read .../cache" instead of dispatching (measured).
 ///
-/// The tag `notatag` is refused by the self-update code itself (exit 1, "is
-/// not a release tag") BEFORE any network or file is touched, so dispatch can
-/// be asserted without updating anything: a run that never reached that code
-/// (clap exit 2, the hint's exit 9, a script dispatch) cannot print it.
+/// Two things are asserted that only this flip makes observable:
+///
+///  * the old meaning is REFUSED with a hint, not silently re-interpreted --
+///    `oam update --version vX` used to download a release, and now prints
+///    OAM-PKG0022 naming `oam self-update` (exit 2).
+///  * `oam self-update` still runs its own code: `--version notatag` is
+///    refused (exit 1, "is not a release tag") BEFORE any network or file is
+///    touched, which is what proves dispatch reached self-update and not a
+///    script or a clap usage error.
 #[test]
-fn update_alias_is_a_real_subcommand_at_every_dispatch_layer() {
+fn update_is_a_real_subcommand_and_self_update_kept_its_own() {
     // The shadow: a cwd FILE named `update` that must LOSE to the subcommand
     // (bare-script dispatch) and never run. It prints loudly if it is.
     let shadow = write_temp("update-shadow/update", "console.log('SHADOW_SCRIPT_RAN');");
@@ -43709,8 +44338,9 @@ fn update_alias_is_a_real_subcommand_at_every_dispatch_layer() {
         )
     };
 
-    // Layer 1: clap dispatches the alias to self-update -- from a cwd whose
-    // file named `update` would win if the SUBCOMMANDS fold were missing.
+    // Layer 1: clap dispatches `update` to the dependency command -- from a
+    // cwd whose file named `update` would win if the SUBCOMMANDS fold were
+    // missing. The help text is the update command's, not self-update's.
     let out = run(&["update", "--help"], &shadow_dir);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -43719,21 +44349,45 @@ fn update_alias_is_a_real_subcommand_at_every_dispatch_layer() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(
-        stdout.contains("Update oam in place"),
-        "self-update's help, not a script run: {stdout}"
+        stdout.contains("newest version their ranges already allow"),
+        "the dependency-update help, not self-update's: {stdout}"
+    );
+    assert!(
+        !stdout.contains("Update oam in place"),
+        "self-update's help must not answer `oam update`: {stdout}"
     );
     assert!(
         !stdout.contains("SHADOW_SCRIPT_RAN"),
         "the cwd file named `update` must not win the dispatch: {stdout}"
     );
-    // And the alias is VISIBLE: help lists it beside the canonical name.
+    // And it is no longer an ALIAS: `oam --help` lists it as a command, and
+    // the self-update row carries no alias.
     let out = run(&["--help"], &clean);
+    let help = String::from_utf8_lossy(&out.stdout);
     assert!(
-        String::from_utf8_lossy(&out.stdout).contains("[aliases: update]"),
-        "the alias must show in `oam --help`"
+        !help.contains("[aliases: update]"),
+        "`update` is a subcommand now, not self-update's alias: {help}"
     );
-    // The code under the alias really runs: its own refusal, not clap's.
+
+    // The retired meaning is refused with a hint naming the canonical
+    // spelling -- the point of intercepting before clap.
     let out = run(&["update", "--version", "notatag"], &shadow_dir);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "a clap usage-error exit, not a self-update attempt: {stderr}"
+    );
+    assert!(stderr.contains("OAM-PKG0022"), "{stderr}");
+    assert!(stderr.contains("oam self-update"), "{stderr}");
+    assert!(
+        !stderr.contains("is not a release tag"),
+        "the old meaning must NOT run: {stderr}"
+    );
+
+    // `oam self-update` still dispatches to its own code: its refusal, not
+    // clap's, and not the redirect.
+    let out = run(&["self-update", "--version", "notatag"], &shadow_dir);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(
         out.status.code(),
@@ -43741,24 +44395,31 @@ fn update_alias_is_a_real_subcommand_at_every_dispatch_layer() {
         "the self-update code refuses it, not clap: {stderr}"
     );
     assert!(stderr.contains("is not a release tag"), "{stderr}");
+    assert!(!stderr.contains("OAM-PKG0022"), "{stderr}");
 
     // Layer 2: the SUBCOMMANDS fold, isolated in a dir WITHOUT an `update`
     // file -- bare `--allow-env` takes the next token as its list unless it
-    // is a subcommand, so exit 9 with the space-form hint here would mean the
-    // fold is missing even though clap accepts the alias.
-    let out = run(&["--allow-env", "update", "--version", "notatag"], &clean);
+    // is a subcommand, so a space-form hint here would mean the fold is
+    // missing even though clap accepts the subcommand. `--help` (not
+    // `--version`) is the token used on purpose: a `--version` would trip the
+    // redirect above and exit 2 whatever SUBCOMMANDS held, which would make
+    // this layer pass without testing the fold at all.
+    let out = run(&["--allow-env", "update", "--help"], &clean);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(
-        out.status.code(),
-        Some(1),
-        "hint exit 9 = `update` missing from SUBCOMMANDS: {stderr}"
+    assert!(
+        out.status.success(),
+        "bare --allow-env must NOT read `update` as its list: {stderr}"
     );
-    assert!(stderr.contains("is not a release tag"), "{stderr}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("newest version their ranges already allow"),
+        "the update subcommand must dispatch: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
     assert!(!stderr.contains("takes its list with '='"), "{stderr}");
 
     // Layer 3: the self-spawn rewrite's own copy. Both names it has to know:
-    // `update` (new) and `cache` (missing since it shipped -- the drift this
-    // third list invites).
+    // `update` (a subcommand) and `cache` (missing since it shipped -- the
+    // drift this third list invites).
     let probe = write_temp(
         "update-selfspawn.mjs",
         "import { spawnSync } from 'node:child_process';\n\
@@ -43780,8 +44441,8 @@ fn update_alias_is_a_real_subcommand_at_every_dispatch_layer() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("UPDATE_EXIT=1"), "{stdout}");
-    assert!(stdout.contains("is not a release tag"), "{stdout}");
+    assert!(stdout.contains("UPDATE_EXIT=2"), "{stdout}");
+    assert!(stdout.contains("OAM-PKG0022"), "{stdout}");
     assert!(stdout.contains("CACHE_EXIT=0"), "{stdout}");
     assert!(stdout.contains("path:"), "{stdout}");
 }
@@ -51671,4 +52332,244 @@ immediate ran"#;
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(out.status.success(), "exit: {:?}", out.status);
+}
+
+// ── `.npmrc` and the tarball cache end to end ──
+
+/// A project directory in the run temp dir holding `package.json` and a
+/// `.npmrc`, for a test that drives `oam add` with no `--registry`: the
+/// `.npmrc` is then the only thing naming a registry.
+fn npmrc_project(tag: &str, npmrc: &str, package_json: &str) -> PathBuf {
+    let manifest = write_temp(&format!("{tag}/package.json"), package_json);
+    write_temp(&format!("{tag}/.npmrc"), npmrc);
+    manifest.parent().unwrap().to_path_buf()
+}
+
+/// The one-version registry this file's npmrc tests serve.
+fn npmrc_universe() -> oam_test_registry::Universe {
+    use oam_test_registry::{PackageVersion, Universe};
+    let mut universe = Universe::new();
+    universe
+        .publish(
+            "left-pad",
+            PackageVersion::new("1.0.0").file("index.js", "1"),
+        )
+        .unwrap();
+    universe
+}
+
+/// `registry=<url>` plus a `//<host>/:_authToken=` line, where `<host>` is the
+/// authority of `url` -- host and port, no scheme -- as npm writes it.
+fn npmrc_with_token(url: &str, token: &str) -> String {
+    let host = url.strip_prefix("http://").unwrap_or(url);
+    format!("registry={url}\n//{host}/:_authToken={token}\n")
+}
+
+/// `oam add <args>` run in `project_dir` under the suite's environment and
+/// deadline, so a test can pass no `--registry` and let the `.npmrc` decide.
+fn run_oam_add(project_dir: &std::path::Path, args: &[&str]) -> Output {
+    let mut cmd = oam_command(args);
+    cmd.current_dir(project_dir);
+    bounded_output(&mut cmd)
+}
+
+/// `.npmrc` is the ONLY thing naming the registry and the credential here:
+/// with no `--registry`, `oam add left-pad` must read the project `.npmrc`,
+/// build the registry from its `registry=` line, and attach the token keyed
+/// to that exact host. This is the first end-to-end exercise of
+/// `Npmrc::layered` + `build_registry`, and only an e2e over the real binary
+/// proves the pair actually reaches the wire: a unit test sees the parsed
+/// config and the registry struct, never the `Authorization` header a real
+/// server recorded.
+#[test]
+fn npmrc_supplies_the_registry_and_the_token() {
+    use oam_test_registry::{Behaviors, Registry as FakeRegistry, Route};
+    let fake = FakeRegistry::start_with(
+        npmrc_universe(),
+        Behaviors::new().require_token(Route::Packuments, "s3cret"),
+    )
+    .expect("start the fake registry");
+
+    let project_dir = npmrc_project(
+        "npmrc-token",
+        &npmrc_with_token(&fake.url(), "s3cret"),
+        r#"{"name":"npmrc-token","version":"1.0.0"}"#,
+    );
+
+    let out = run_oam_add(&project_dir, &["add", "left-pad"]);
+    assert!(
+        out.status.success(),
+        "an .npmrc-registered add must succeed; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // The read path really used the fake: the package is in the tree, and
+    // the tree came from this registry (no real network was available).
+    assert!(
+        project_dir.join("node_modules/left-pad/package.json").is_file(),
+        "the resolved package must be reified under node_modules"
+    );
+
+    let requests = fake.requests_matching(&Route::Packuments);
+    assert_eq!(requests.len(), 1, "one packument request for left-pad");
+    assert_eq!(
+        requests[0].kind,
+        oam_test_registry::RequestKind::Packument {
+            name: "left-pad".to_owned()
+        },
+        "the registry base came from the .npmrc's registry= line"
+    );
+    assert_eq!(
+        requests[0].bearer_token().as_deref(),
+        Some("s3cret"),
+        "the .npmrc token keyed to this host must reach the wire"
+    );
+}
+
+/// The security property `Npmrc::credential_for` exists for: a token keyed to
+/// one host is NEVER sent to another, even when the project's registry is
+/// that other host. Here the registry requires a token, so the mismatch shows
+/// up twice -- the run fails with a 401 and the recorded request carries no
+/// `Authorization` header at all. A unit test could assert the parsed config
+/// returns no credential for a foreign URL, but not that the real request
+/// went out bare.
+#[test]
+fn npmrc_token_scoped_to_another_host_is_not_sent() {
+    use oam_test_registry::{Behaviors, Registry as FakeRegistry, Route};
+    let fake = FakeRegistry::start_with(
+        npmrc_universe(),
+        Behaviors::new().require_token(Route::Packuments, "s3cret"),
+    )
+    .expect("start the fake registry");
+
+    let project_dir = npmrc_project(
+        "npmrc-foreign-token",
+        &format!(
+            "registry={}\n//other.invalid/:_authToken=tok\n",
+            fake.url()
+        ),
+        r#"{"name":"npmrc-foreign-token","version":"1.0.0"}"#,
+    );
+
+    let out = run_oam_add(&project_dir, &["add", "left-pad"]);
+    assert!(
+        !out.status.success(),
+        "a registry that requires a token must fail a tokenless request: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        !project_dir.join("package-lock.json").exists(),
+        "a failed fetch must not leave a lockfile behind"
+    );
+
+    let requests = fake.requests_matching(&Route::Packuments);
+    assert!(!requests.is_empty(), "the fetch must have been attempted");
+    for request in &requests {
+        assert!(
+            !request.has_authorization(),
+            "a token keyed to another host must not be sent here: {:?}",
+            request.authorization()
+        );
+    }
+}
+
+/// A `.npmrc` key oam does not implement is reported, not silently dropped:
+/// `proxy=http://127.0.0.1:1` alongside a good `registry=` line makes
+/// `oam install --frozen-lockfile` warn with OAM-PKG0023. The warning is
+/// rendered by `build_registry` BEFORE the registry is consulted, and this
+/// project has no dependencies, so nothing is fetched -- hence the loopback
+/// port that is closed and the resulting lockfile that needs no change.
+#[test]
+fn npmrc_unsupported_key_warns() {
+    let dir = npmrc_project(
+        "npmrc-unsupported",
+        "proxy=http://127.0.0.1:1\nregistry=http://127.0.0.1:9\n",
+        r#"{"name":"npmrc-unsupported","version":"1.0.0"}"#,
+    );
+    let lock_text = r#"{
+  "name": "npmrc-unsupported",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": { "": { "name": "npmrc-unsupported", "version": "1.0.0" } }
+}"#;
+    write_temp("npmrc-unsupported/package-lock.json", lock_text);
+
+    let mut cmd = oam_command(&["install", "--frozen-lockfile"]);
+    cmd.current_dir(&dir);
+    let out = bounded_output(&mut cmd);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "an unsupported key is a warning, not a failure: {stderr}"
+    );
+    assert!(
+        stderr.contains("OAM-PKG0023"),
+        "an unsupported .npmrc key must be named by code: {stderr}"
+    );
+    assert!(
+        stderr.contains("proxy"),
+        "the warning must name the key it did not honour: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package-lock.json")).unwrap(),
+        lock_text,
+        "no dependency means no reason to touch the lockfile"
+    );
+}
+
+/// `oam --json cache info` reports the tarball cache beside the bytecode one,
+/// with a path, an entry count and a byte total. NOTE: this asserts the
+/// REPORTING path only -- the entry is seeded by hand under the cache dir the
+/// test chose, because a full seed would need an install of a downloaded
+/// tarball (a fake registry, a real fetch and a real extraction) and what is
+/// under test here is `oam_loader::tarball_cache::stats` reached through the
+/// cache root the CLI resolved from `OAM_CACHE_DIR`, not the install path.
+/// An in-crate unit test cannot make that reach: `tarball_cache::dir()` reads
+/// the process environment once, and `oam_loader` forbids `unsafe`, so
+/// nothing in-process can set `OAM_CACHE_DIR` for it.
+#[test]
+fn cache_info_reports_the_tarball_cache() {
+    let dir = scratch_dir("cache-tarballs");
+    let cache = dir.join("oam-cache");
+    std::fs::create_dir_all(cache.join("tarballs")).unwrap();
+    let entry = cache.join("tarballs/sha512-fixture%2Bentry");
+    std::fs::write(&entry, b"seeded tarball bytes").unwrap();
+
+    let mut cmd = oam_command(&["--json", "cache", "info"]);
+    cmd.current_dir(&dir).env("OAM_CACHE_DIR", &cache);
+    let out = bounded_output(&mut cmd);
+    assert!(
+        out.status.success(),
+        "--json cache info must succeed; stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let parsed: serde_json::Value = serde_json::from_str(stdout.trim())
+        .unwrap_or_else(|e| panic!("--json cache info must be one JSON object ({e}): {stdout}"));
+    let tarballs = parsed
+        .get("tarballs")
+        .unwrap_or_else(|| panic!("cache info must report tarballs: {stdout}"));
+    assert_eq!(
+        tarballs.get("entries").and_then(|v| v.as_u64()),
+        Some(1),
+        "the hand-seeded file must be counted: {stdout}"
+    );
+    // Compared canonically: the CLI reports the path it resolved, which is the
+    // same directory however each side spells separators or a short name.
+    assert_eq!(
+        tarballs
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(std::path::Path::new),
+        Some(cache.join("tarballs").as_path()),
+        "the report must name the cache dir the CLI resolved: {stdout}"
+    );
+    assert_eq!(
+        tarballs.get("bytes").and_then(|v| v.as_u64()),
+        Some(20),
+        "the reported byte total is the seeded file's size: {stdout}"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

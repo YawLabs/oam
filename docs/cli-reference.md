@@ -14,17 +14,55 @@ overview, plus the environment variables, which `--help` does not list.
 | `oam daemon` | Inspect or stop the per-project type-check daemon. |
 | `oam mcp` | Serve oam's introspection to coding agents over MCP (stdio). E.g. `claude mcp add oam -- oam mcp`. |
 | `oam serve <file>` | `oam run` with `PORT`/`HOST` set from `--port`/`--host`. |
-| `oam install` | Install from the lockfile (the `npm ci` equivalent). |
+| `oam install` | Install from the lockfile. Resolves and writes the lockfile first when it is missing or no longer matches `package.json` (a dependency added, removed, or its range changed), then installs from it. A version already pinned that still satisfies its range keeps its version, so making a lockfile current does not churn what it did not have to; a lockfile that is already current means no network work at all. `--registry` overrides the default registry. |
+| `oam install --frozen-lockfile` | The CI mode: require the lockfile to exist and match `package.json`, and refuse to resolve or write it. A missing lockfile is `OAM-PKG0019`; a stale one is `OAM-PKG0020`, and the message names the difference. |
 | `oam install --precompile` | `oam install`, plus transpile the TypeScript shipped inside installed packages into `node_modules/.oam/precompile/` so the first run pays no transpile cost. Walks every package in the lockfile — a warm (already-installed) tree is populated or refreshed too, and entries invalidate automatically when a package's source, oam's transpiler, or the effective JSX settings change. |
+| `oam remove <pkg>...` | Remove packages from `package.json` and the lockfile, then reconcile `node_modules`. Drops each name from every dependency section, prunes the packages nothing depends on any more **without re-hoisting** (as npm does), and recomputes the `dev` / `optional` / `devOptional` / `peer` flags. `--no-install` edits the two documents only; `--dry-run` reports without writing. A name that is not a dependency is a warning, not a failure. Refused, with nothing changed, for a workspace or a `file:` link dependency. Writes are atomic and the lockfile is written before `package.json`, so an interrupted run is recoverable with `oam install`. |
+| `oam add <pkg>...` | Add packages from the registry. Resolves each spec (`name`, `name@1.2.3`, `name@^1.2.0`, `name@next`), writes npm's `save-prefix` range into `package.json` (`^` by default; `--save-exact` for a bare version), rewrites the lockfile from the resolved tree, and installs. `-D` / `-O` / `--save-peer` choose the dependency map. A version already pinned in the lockfile that still satisfies its range is reused, so adding one package does not churn the rest. `--registry` overrides the default; `--no-install` and `--dry-run` behave as for `remove`. Registry packages only for now: git, remote-tarball and `file:` specs, and workspaces, are refused by name. |
+| `oam update [pkg...]` | Update packages to the newest version their ranges already allow. Re-resolves each named package -- or every package, when none is named -- to the best version allowed by `package.json` and by the packages that depend on it, rewrites the lockfile, and installs. A range is never crossed (`^1.2.0` moves from 1.2.3 to the newest 1.x, never to 2.x) and `package.json` is never edited; widen a range with `oam add <pkg>@<range>`. A package already at the newest version its range allows leaves the lockfile byte-identical. A name that is not a dependency is a warning, not a failure. `--registry` overrides the default; `--no-install` and `--dry-run` behave as for `remove`. A trusted package whose version moves is named before the install, since the trust list is keyed by name alone. To update the oam binary itself use `oam self-update`: `oam update` was that command's alias through v0.23.1, and `oam update --version` is now refused with a hint pointing there (`OAM-PKG0022`). |
 | `oam trust` | Manage the trust list for package lifecycle scripts. |
 | `oam compile <file>` | Embed a **pre-bundled** JS file into a standalone executable. Bundle it yourself first (esbuild/rollup); this does not bundle. |
-| `oam self-update` | Update in place. Verifies the release's signed `RELEASE-MANIFEST` against the release keys built into oam (before v0.18.0: a pinned `SHA256SUMS` digest), then the binary against it. Refuses a downgrade unless `--version` names the tag. `oam update` runs the same command (visible alias). |
-| `oam cache info` / `oam cache clean` | Inspect or delete the V8 bytecode cache (see `OAM_CODE_CACHE` below). `clean` also deletes the transpile cache beside it (`OAM_TRANSPILE_CACHE`). |
+| `oam self-update` | Update in place. Verifies the release's signed `RELEASE-MANIFEST` against the release keys built into oam (before v0.18.0: a pinned `SHA256SUMS` digest), then the binary against it. Refuses a downgrade unless `--version` names the tag. Through v0.23.1 `oam update` was a visible alias of this command; it is now the dependency-upgrade command, so `self-update` is the only spelling for updating the binary. |
+| `oam cache info` / `oam cache clean` | Inspect or delete the caches oam keeps on disk: the V8 bytecode cache (see `OAM_CODE_CACHE` below), the transpile cache beside it (`OAM_TRANSPILE_CACHE`), and the package tarball cache (`OAM_TARBALL_CACHE`). `info` prints each directory, entry count and total size; `clean` deletes all three (safe at any time -- each repopulates itself). |
 
 Global: `--json` emits machine-readable ODIF JSONL on stderr instead of
 pretty-printed errors — the form agents should consume. The envelope is
 documented at <https://oamjs.org/docs/odif>, and every code it can carry at
 <https://oamjs.org/docs/errors>.
+
+### Registries and `.npmrc`
+
+`oam add` / `oam install` / `oam update` read npm's `.npmrc` to choose a
+registry and, for a private one, what credential to send. `--registry <url>`
+overrides it outright. Honoured keys:
+
+| Key | Effect |
+|---|---|
+| `registry=<url>` | The default registry (npm's public one when unset). |
+| `@scope:registry=<url>` | That scope's own registry, e.g. `@acme:registry=https://npm.internal.example.com`. |
+| `//host[:port]/path/:_authToken=<token>` | Sent as `Authorization: Bearer <token>`, but **only** to URLs under `//host/path/`. |
+| `//host[:port]/path/:_auth=<base64>` | Sent as `Authorization: Basic <base64>`, npm's older spelling. |
+
+Layering is npm's: the nearest `.npmrc` at or above the project directory
+**wins over** the user file (`$XDG_CONFIG_HOME/npm/npmrc`, else `~/.npmrc`),
+and `${VAR}` in either file expands against the environment. There is no
+default form: npm has no `${VAR-default}`, an unset `${VAR}` stays the literal
+text `${VAR}` rather than becoming empty, and `${VAR?}` is the blank fallback.
+
+A credential is scoped to a **URL prefix**, never to the registry in general:
+a token for `npm.internal.example.com` is not sent to `registry.npmjs.org`, and
+a scope's registry does not inherit the default registry's token — the two
+leaks that "attach the registry's token" would cause. The **longest** matching
+prefix wins, and a prefix must end at a `/`, so `//host/team/` does not match
+`//host/team-other/`. A registry that redirects a request to another host does
+not take the `Authorization` header with it (reqwest strips it on a
+host/port/scheme change).
+
+Not honoured, and reported by name in an `OAM-PKG0023` warning so a request
+never goes out silently misconfigured: `proxy`, `https-proxy`, `noproxy`,
+`strict-ssl`, `always-auth`, `cafile`, `ca`, `cert`, `key`, `username`,
+`_password`, and the `fetch-retries*` knobs. A registry that needs one of them
+answers 401/403 rather than being reached.
 
 Every check -- `oam check`, and the one `oam run --check=warn` or
 `--check=block` makes -- also sees oam's own declarations for the `oam:` modules
@@ -120,6 +158,7 @@ line; the debugger is not. Full story:
 | `OAM_MAX_BODY_BYTES` | Aggregate cap on queued HTTP request-body bytes across all in-flight requests (default 512MB). Past it, excess uploads are shed rather than buffered. Per-request backpressure is the first line of defence; this bounds the total once concurrency is high. |
 | `OAM_CODE_CACHE` | V8 bytecode cache across runs. On by default; `0`, `off`, `false` or `no` turns it off entirely -- no consume, no produce, no write. Blobs live under `<cache dir>/bytecode`, content-addressed by source text + V8 build, so a stale blob is a miss, never a wrong hit. Housekeeping is automatic: at most once a day a run sweeps the directory on a background thread, deleting orphaned `.tmp` files older than 10 minutes and blobs not written in 30 days. `oam cache info` prints the directory, entry count and total size; `oam cache clean` deletes it (safe at any time -- the next run recompiles and repopulates). |
 | `OAM_TRANSPILE_CACHE` | Transpile output cache across runs (TypeScript/TSX -> JS). On by default; `0`, `off`, `false` or `no` turns it off entirely -- no read, no write. Entries live under `<cache dir>/transpile`, content-addressed by source text + transpile settings, so a stale entry is a miss, never a wrong hit. Every filesystem failure is a silent miss: the fallback (transpile again) is always correct. Housekeeping matches the bytecode cache: at most once a day a run that stores an entry sweeps the directory on a background thread, deleting orphaned temp files older than 10 minutes and entries not written in 30 days; `oam cache clean` deletes the directory. |
+| `OAM_TARBALL_CACHE` | Package tarball cache across runs (`oam install` / `add` / `update`). On by default; `0`, `off`, `false` or `no` turns it off entirely -- no read, no write. A downloaded tarball lives under `<cache dir>/tarballs`, named for the SRI `integrity` the lockfile records, percent-encoded into a single path component (a base64 `/` becomes `%2F`), so the name is a deterministic, injective encoding of the content address rather than the address itself: every read re-hashes the bytes against the `integrity` the caller passes and treats a mismatch as a miss, deleting the entry. A tarball without an `integrity` is never cached (there is nothing to key it by), and bytes are verified before they are stored. Housekeeping sweeps the `.tmp-<pid>-<seq>` files an interrupted write left behind, at most once per process. `oam cache info` reports it and `oam cache clean` deletes the directory; a cached tarball is a pure accelerator, so removing it only costs a future download. |
 | `OAM_CACHE_DIR` | Where oam keeps its caches (bytecode, transpile output, type-check daemon state). Default: `%LOCALAPPDATA%\oam` on Windows, `$XDG_CACHE_HOME/oam` or `~/.cache/oam` elsewhere; when none of those resolve (a scrubbed environment), the system temp dir -- never the working directory. An empty value counts as unset, and a relative one is taken against the directory oam was started in. |
 | `OAM_IO_URING` | Opt into the Linux io_uring FS path with `1`, `true`, `on` or `yes`; any other value leaves it off. Off by default — it benchmarked as not a win. No effect elsewhere. |
 | `OAM_GRAPH_PREFETCH` | Parallel prefetch of an ES module graph: the files a graph will load are read and prepared off the JS thread ahead of the loader reaching them. On by default; `0`, `off`, `false` or `no` restores the strictly serial load path. Read once at startup. |

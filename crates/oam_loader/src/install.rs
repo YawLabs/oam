@@ -1,16 +1,35 @@
-//! Lockfile-driven package installer (MVP: frozen-lockfile mode only).
+//! Lockfile-driven package installer.
 //!
 //! Reads npm's `package-lock.json` v3, downloads tarballs from the resolved
 //! URLs, verifies SRI integrity hashes, extracts into `node_modules`, and
 //! creates `.bin` shims. The `npm ci` counterpart for oam projects: it makes
 //! `node_modules` match the lockfile -- a package whose installed version
 //! differs from the lockfile's is re-extracted, a package the lockfile no
-//! longer names is removed, and an optional entry for another platform
-//! (`os` / `cpu`) is skipped.
+//! longer names is removed, and an entry for another platform
+//! (`os` / `cpu` / `libc`) is skipped or refused by its own optionality.
+//!
+//! `--frozen-lockfile` installs exactly this and refuses a missing or stale
+//! lockfile (`OAM-PKG0019` / `OAM-PKG0020`). Without it, the caller
+//! (`oam install`) RESOLVES AND WRITES the lockfile first when it is missing
+//! or its root entry no longer matches `package.json`, then reifies through
+//! this module -- resolution lives in `oam_pkg`, not here.
 //!
 //! Not `npm ci` yet: workspace `link` entries are not created (skipped with
-//! a warning), `libc` is not filtered on, nested packages get no
-//! `node_modules/.bin` of their own, and stale `.bin` shims are not removed.
+//! a warning), nested packages get no `node_modules/.bin` of their own, and
+//! stale `.bin` shims are not removed.
+//!
+//! Platform filtering is `os`, `cpu` AND `libc`, all three by npm's
+//! `checkPlatform` rule (`platform_list_allows`): a required package that
+//! does not match this build is refused, an optional one is skipped, and a
+//! package that declares `libc` does not match a host whose libc cannot be
+//! determined -- that last case is npm's, and deliberate.
+//!
+//! A downloaded tarball is kept in the content-addressed cache
+//! ([`crate::tarball_cache`], keyed by the integrity the lockfile records and
+//! re-hashed against that integrity string on every read), so a second
+//! install of the same version across projects downloads nothing. The fetch
+//! loop is still SERIAL: bounded concurrency is a named gap, not an
+//! approximation.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -55,6 +74,9 @@ pub(crate) struct LockfileEntry {
     os: Option<serde_json::Value>,
     /// `process.arch` values the package supports (`!x` excludes one).
     cpu: Option<serde_json::Value>,
+    /// The C library the package is built against (`glibc` / `musl`), for the
+    /// same `!x`-excludes rule as `os` and `cpu`.
+    libc: Option<serde_json::Value>,
 }
 
 /// This build's `process.platform`.
@@ -108,10 +130,81 @@ fn platform_list_allows(list: Option<&serde_json::Value>, value: &str) -> bool {
     matched || negated == entries.len()
 }
 
-/// Whether a lockfile entry's `os` and `cpu` lists admit this build.
+/// This build's C library family (npm's `currentEnv.libc`): `"glibc"`,
+/// `"musl"`, or `None` when it cannot be determined.
+///
+/// Linux only -- npm returns `undefined` for every other platform, and the
+/// field is a Linux concern. Detection follows npm: read `/usr/bin/ldd` and
+/// look for `musl` or `GNU C Library`; failing that, ask the runtime report for
+/// a glibc version or a musl loader among its shared objects. oam has neither
+/// of node's report machinery nor a `/usr/bin/ldd` it can trust on every
+/// distribution, so this uses the filesystem check and falls back to `None`,
+/// which `platform_list_allows` then treats exactly as npm treats its own
+/// `undefined`: a package that DECLARES `libc` is skipped, one that does not
+/// is unaffected.
+fn node_libc() -> Option<&'static str> {
+    if node_platform() != "linux" {
+        return None;
+    }
+    let content = std::fs::read_to_string("/usr/bin/ldd").ok()?;
+    if content.contains("musl") {
+        return Some("musl");
+    }
+    if content.contains("GNU C Library") {
+        return Some("glibc");
+    }
+    None
+}
+
+/// A platform list as a short string for a diagnostic: the joined entries, or
+/// `-` when the entry carries none (which allows everything).
+fn describe_platform_list(list: Option<&serde_json::Value>) -> String {
+    use serde_json::Value;
+    let entries: Vec<&str> = match list {
+        Some(Value::String(s)) => vec![s.as_str()],
+        Some(Value::Array(items)) => items.iter().filter_map(|v| v.as_str()).collect(),
+        _ => return "-".to_owned(),
+    };
+    if entries.is_empty() {
+        "-".to_owned()
+    } else {
+        entries.join(",")
+    }
+}
+
+/// Whether a lockfile entry's `os`, `cpu` and `libc` lists admit THIS build:
+/// the real `process.platform`, `process.arch` and C library.
 fn entry_matches_platform(entry: &LockfileEntry) -> bool {
-    platform_list_allows(entry.os.as_ref(), node_platform())
-        && platform_list_allows(entry.cpu.as_ref(), node_arch())
+    entry_matches_platform_for(entry, node_platform(), node_arch(), node_libc())
+}
+
+/// [`entry_matches_platform`] against a host described explicitly rather than
+/// read from this process, so every arm of the rule is reachable from a test.
+///
+/// The `libc` arm is npm's exact rule, including the case that reads
+/// backwards but is deliberate: a package that DECLARES `libc` does not match
+/// a host whose libc could not be determined (`checkPlatform`'s
+/// `if (target.libc && !libc) libcOk = false`). That is what keeps a
+/// musl-built binary out of a host that might be glibc; being unable to tell
+/// is treated as "does not match", not "matches".
+///
+/// The parameters exist because the `libc: None` arm is unreachable on a
+/// Linux host that can read `/usr/bin/ldd` (glibc and musl CI both take the
+/// `Some` arm), so a test of the real function can only ever observe the
+/// branch its own host selects -- which would leave the rule that refuses a
+/// declared-libc package on an unknown host unproven.
+fn entry_matches_platform_for(
+    entry: &LockfileEntry,
+    platform: &str,
+    arch: &str,
+    libc: Option<&str>,
+) -> bool {
+    platform_list_allows(entry.os.as_ref(), platform)
+        && platform_list_allows(entry.cpu.as_ref(), arch)
+        && match libc {
+            Some(libc) => platform_list_allows(entry.libc.as_ref(), libc),
+            None => entry.libc.is_none(),
+        }
 }
 
 /// The package directory name a lockfile key installs under, or `None` when
@@ -202,8 +295,8 @@ pub struct InstallSummary {
 ///   `installed` count and `errors` list together describe what landed.
 /// * `Err(_)` — `OAM-PKG0001` (lockfile read or parse failure),
 ///   `OAM-PKG0002` (unsupported lockfileVersion), `OAM-PKG0003` (async
-///   runtime or HTTP client init failure), `OAM-PKG0006` (non-frozen mode
-///   rejected). No packages were attempted.
+///   runtime or HTTP client init failure), `OAM-PKG0019` (no lockfile).
+///   No packages were attempted.
 #[derive(Debug)]
 pub enum InstallOutcome {
     /// Every package installed cleanly.
@@ -279,16 +372,32 @@ pub enum InstallOutcome {
 ///   non-zero or could not be started).
 /// * `Err(_)` — `OAM-PKG0001` (lockfile read or parse),
 ///   `OAM-PKG0002` (unsupported version), `OAM-PKG0003` (runtime or HTTP
-///   client init), `OAM-PKG0006` (non-frozen mode rejected).
+///   client init), `OAM-PKG0019` (no lockfile).
 pub fn install(
     project_dir: &Path,
     frozen: bool,
     precompile: bool,
 ) -> Result<InstallOutcome, Vec<Diagnostic>> {
-    if !frozen {
+    // `frozen` is the CI contract and nothing more: it says the lockfile must
+    // not be *written*. It does not make this function resolve, and it cannot
+    // -- the resolver lives in `oam_pkg` and this crate does not depend on it.
+    // Bringing a stale lockfile up to date is `oam install`'s job, done before
+    // this call (`make_lockfile_current` in `oam_cli`), so both modes reach
+    // here with a lockfile that already describes the project.
+    //
+    // Keeping resolution out of this crate is deliberate: one implementation of
+    // it, in one crate, so `oam install` and `oam add` cannot disagree about a
+    // version. A mode that needed this function to change the lockfile would
+    // have to grow the resolver here, and that is the boundary being held.
+    let _ = frozen;
+    // The lockfile must exist either way. A caller that got here without one
+    // is a bug in the caller, and saying so is better than an ENOENT from
+    // three frames down.
+    if !project_dir.join("package-lock.json").is_file() {
         return Err(vec![diag(
-            "OAM-PKG0006",
-            "only --frozen-lockfile mode is supported in this release",
+            "OAM-PKG0019",
+            "package-lock.json does not exist; run `oam install` without \
+             --frozen-lockfile to create it",
         )]);
     }
     // Install mutates the project layout (it writes node_modules/, and a
@@ -404,14 +513,21 @@ pub fn install(
         };
         if !entry_matches_platform(entry) {
             // npm skips an optional package built for another platform and
-            // refuses a required one (EBADPLATFORM).
+            // refuses a required one (EBADPLATFORM). The message names what
+            // the entry requires and what this build is, so a refusal is
+            // actionable rather than a bare "unsupported platform".
             if !entry.optional {
                 errors.push(diag(
                     "OAM-PKG0004",
                     format!(
-                        "failed to install {key}: the package does not support this platform ({} {}) and is not optional",
+                        "failed to install {key}: the package does not support this platform \
+                         (this build is {} {} {}, the package requires os={} cpu={} libc={}) and is not optional",
                         node_platform(),
-                        node_arch()
+                        node_arch(),
+                        node_libc().unwrap_or("unknown-libc"),
+                        describe_platform_list(entry.os.as_ref()),
+                        describe_platform_list(entry.cpu.as_ref()),
+                        describe_platform_list(entry.libc.as_ref()),
                     ),
                 ));
             }
@@ -467,6 +583,7 @@ pub fn install(
                     Some(resolved),
                     &scripts_ran_dir,
                     &trust,
+                    entry.optional,
                     &mut errors,
                 )
             {
@@ -536,6 +653,7 @@ pub fn install(
                     Some(resolved),
                     &scripts_ran_dir,
                     &trust,
+                    entry.optional,
                     &mut errors,
                 ) {
                     pending_scripts.push(ps);
@@ -797,7 +915,7 @@ fn read_lockfile(path: &Path) -> Result<Lockfile, Vec<Diagnostic>> {
         vec![diag(
             "OAM-PKG0001",
             format!(
-                "cannot read {}: {e} (run `npm install` to generate a lockfile)",
+                "cannot read {}: {e} (run `oam install` to generate one)",
                 path.display()
             ),
         )]
@@ -848,20 +966,88 @@ fn fetch_and_extract(
     replace: bool,
     notes: &mut Vec<String>,
 ) -> Result<(), String> {
-    // Retry up to 3 times: registry CDNs see transient 5xx and TLS resets on
-    // CI runners; npm itself defaults to 5. One retry (the original) gave up
-    // too easily for flaky-network environments without adding meaningful
-    // resilience over zero retries. A 4xx other than 408/429 is final and is
-    // not retried (see `status_is_transient`).
-    let data = download_with_retry(rt, client, url, 3)?;
+    let data = tarball_bytes(rt, client, url, integrity)?;
+    extract_tarball_with(&data, dest, replace, notes)
+}
+
+/// The tarball bytes for one lockfile entry, from the cache when it holds
+/// them and from `url` otherwise -- fetching and extracting are separable so
+/// each half can be driven on its own.
+///
+/// The cache is resolved ONCE here (`tarball_cache::active_dir`), because it
+/// is a property of the process: whether it is switched off, and where it
+/// lives. The directory it yields is then passed explicitly to the read and
+/// the store, which is what lets a test drive those two against a directory it
+/// chose -- this crate forbids `unsafe` (`#![forbid(unsafe_code)]` in lib.rs,
+/// so an in-process `set_var` is out of reach) and the real `install()` would
+/// otherwise read the developer's own cache.
+///
+/// Preconditions, both the caller's: `url` is an http(s) URL (install checks
+/// that before getting here), and the returned bytes are what the integrity
+/// names when one was given -- a cache hit is re-verified in
+/// [`crate::tarball_cache::get_in`] and a download is verified here before it
+/// is returned, stored, or handed on to be extracted.
+fn tarball_bytes(
+    rt: &tokio::runtime::Runtime,
+    client: &reqwest::Client,
+    url: &str,
+    integrity: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    tarball_bytes_with(
+        crate::tarball_cache::active_dir().as_deref(),
+        rt,
+        client,
+        url,
+        integrity,
+    )
+}
+
+/// [`tarball_bytes`] against an explicit cache directory (`None` = no cache).
+fn tarball_bytes_with(
+    cache: Option<&Path>,
+    rt: &tokio::runtime::Runtime,
+    client: &reqwest::Client,
+    url: &str,
+    integrity: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    // Cache first, keyed by the integrity -- which IS the tarball's content
+    // address, so a hit is provably the bytes the lockfile names (the read
+    // re-hashes against the integrity string; see tarball_cache). Only an
+    // entry WITH an integrity can be cached: without one there is nothing to
+    // key it by, and
+    // an unkeyed cache would serve whatever happened to be there -- which is
+    // also why an entry with no integrity never reads the cache at all.
+    let data = match (integrity, cache) {
+        (Some(sri), Some(dir)) => match crate::tarball_cache::get_in(dir, sri, verify_integrity) {
+            Some(hit) => hit,
+            None => {
+                // Retry up to 3 times: registry CDNs see transient 5xx and
+                // TLS resets on CI runners; npm itself defaults to 5. One
+                // retry (the original) gave up too easily for flaky-network
+                // environments without adding meaningful resilience over
+                // zero retries. A 4xx other than 408/429 is final and is
+                // not retried (see `status_is_transient`).
+                let data = download_with_retry(rt, client, url, 3)?;
+                // Store only after the bytes verified, so a registry that
+                // served something else never lands in the cache under a
+                // name it does not match.
+                crate::tarball_cache::put_in(dir, sri, &data, verify_integrity);
+                data
+            }
+        },
+        _ => download_with_retry(rt, client, url, 3)?,
+    };
 
     // An entry without an integrity hash is extracted unverified; the caller
-    // reports that as a warning.
+    // reports that as a warning. With one, verify here even on a cache hit --
+    // `tarball_cache::get_in` already did, but THIS is where a package's bytes
+    // are declared trustworthy, and one more hash of a hit is cheap next to
+    // the extraction that follows. It also keeps the no-cache and cache paths
+    // identical in the check they make.
     if let Some(sri) = integrity {
         verify_integrity(&data, sri)?;
     }
-
-    extract_tarball_with(&data, dest, replace, notes)
+    Ok(data)
 }
 
 fn download_with_retry(
@@ -1306,6 +1492,166 @@ fn create_symlink_entry(
 
 // ── Bin linking ─────────────────────────────────────────────────────────
 
+/// Removes `.bin` shims that no longer belong to any package the lockfile
+/// names, and returns the command names removed.
+///
+/// `link_bins` only ever *creates* shims, so a package removed from the
+/// lockfile leaves its command behind -- a dangling shim pointing at a
+/// deleted file, which is worse than no shim because the shell finds it and
+/// then fails. `oam install` cannot fix this in general: a shim may belong to
+/// a package npm installed and the lockfile still names, and deleting a shim
+/// oam did not create would break a working tree. So this runs only on the
+/// explicit removal path, where the caller knows the lockfile is the whole
+/// truth.
+///
+/// A shim is removed only when BOTH hold:
+///
+/// * no lockfile entry still declares that command name in its `bin` (so a
+///   package that merely changed version keeps its shim), and
+/// * it is **broken or oam-shaped**: on unix a symlink whose target no
+///   longer exists, on Windows a `.cmd` file oam writes. A live symlink oam
+///   did not create -- npm's `.bin` layout on unix, or a hand-made link -- is
+///   left alone, because a removal that prunes something working is worse
+///   than a stale shim.
+///
+/// Removal is best-effort: one that fails is left for the next run.
+///
+/// `pub(crate)`: it takes [`LockfileEntry`], which is not part of this
+/// module's public surface. [`prune_stale_bins`] is the public entry point.
+pub(crate) fn prune_stale_bin_shims(
+    node_modules: &Path,
+    packages: &[(&str, &LockfileEntry)],
+) -> Vec<String> {
+    let bin_dir = node_modules.join(".bin");
+    let Ok(read) = std::fs::read_dir(&bin_dir) else {
+        return Vec::new();
+    };
+
+    // Every command name the lockfile still declares, from the lockfile's own
+    // `bin` field (falling back to the installed package.json, as link_bins
+    // does, so a shim is never dropped for a package that is still there).
+    let mut wanted: HashSet<String> = HashSet::new();
+    for (key, entry) in packages {
+        let dir_name = lockfile_key_package(key);
+        if dir_name.is_none() || key.strip_prefix("node_modules/") != dir_name {
+            continue;
+        }
+        let pkg_dir = node_modules.parent().unwrap_or(node_modules).join(key);
+        let bin_field = match entry.bin.clone() {
+            Some(bin) => bin,
+            None => {
+                let Ok(raw) = std::fs::read_to_string(pkg_dir.join("package.json")) else {
+                    continue;
+                };
+                let Ok(pj) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                    continue;
+                };
+                let Some(bin) = pj.get("bin").cloned() else {
+                    continue;
+                };
+                bin
+            }
+        };
+        let pkg_name: &str = entry.name.as_deref().unwrap_or(*key);
+        match &bin_field {
+            serde_json::Value::String(_) => {
+                if let Some(name) = safe_bin_name(pkg_name) {
+                    wanted.insert(name.to_string());
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for name in map.keys() {
+                    if let Some(name) = safe_bin_name(name) {
+                        wanted.insert(name.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut removed = Vec::new();
+    for item in read.flatten() {
+        let Ok(file_name) = item.file_name().into_string() else {
+            continue;
+        };
+        // A shim is `<name>` on unix and `<name>.cmd` on Windows. npm's
+        // `.ps1` / `.sh` companions and any dot-entry are not ours to remove.
+        let (name, from_cmd) = match file_name.strip_suffix(".cmd") {
+            Some(stem) => (stem, true),
+            None => (file_name.as_str(), false),
+        };
+        if name.is_empty() || name.starts_with('.') {
+            continue;
+        }
+        // `wanted` holds command names as the packages spell them, so a
+        // package whose bin is itself named `foo.cmd` is matched by the full
+        // file name rather than the stripped stem.
+        if wanted.contains(name) || wanted.contains(&file_name) {
+            continue;
+        }
+        let path = item.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        // A directory of that name is not a shim.
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            continue;
+        }
+        // The second condition: only something broken or oam-shaped goes.
+        let removable = if meta.file_type().is_symlink() {
+            // Unix (and a symlinked shim anywhere): the package a shim points
+            // at is gone exactly when the link is broken, so that is the
+            // discriminator. `metadata` follows the link, so an error here is
+            // the missing target. A LIVE link is left alone -- it may be
+            // npm's, or a hand-made one, and pruning something that works is
+            // worse than leaving a stale shim.
+            std::fs::metadata(&path).is_err()
+        } else {
+            // A regular file is only ours on Windows, where oam writes .cmd.
+            cfg!(windows) && from_cmd
+        };
+        if !removable {
+            continue;
+        }
+        let removed_ok = if meta.file_type().is_symlink() {
+            std::fs::remove_file(&path).is_ok() || std::fs::remove_dir(&path).is_ok()
+        } else {
+            std::fs::remove_file(&path).is_ok()
+        };
+        if removed_ok {
+            removed.push(name.to_string());
+        }
+    }
+    removed.sort();
+    removed
+}
+
+/// Removes the `node_modules/.bin` shims a lockfile no longer justifies, for
+/// the explicit-removal path (`oam remove`).
+///
+/// Reads `project_dir/package-lock.json` itself, so a caller does not need
+/// this module's private lockfile types. Returns the command names removed;
+/// an unreadable or unparseable lockfile removes nothing (the caller has
+/// already validated it, and a lockfile that cannot be read names no
+/// packages, which must not be taken as licence to delete every shim).
+///
+/// See `prune_stale_bin_shims` (private) for why this is not part of
+/// `oam install`.
+pub fn prune_stale_bins(project_dir: &Path) -> Vec<String> {
+    let lockfile_path = project_dir.join("package-lock.json");
+    let Ok(lockfile) = read_lockfile(&lockfile_path) else {
+        return Vec::new();
+    };
+    let packages: Vec<(&str, &LockfileEntry)> = lockfile
+        .packages
+        .iter()
+        .filter(|(key, _)| !key.is_empty())
+        .map(|(key, entry)| (key.as_str(), entry))
+        .collect();
+    prune_stale_bin_shims(&project_dir.join("node_modules"), &packages)
+}
+
 /// Scan installed packages for `bin` entries and create shims in
 /// `node_modules/.bin/`.
 ///
@@ -1600,6 +1946,14 @@ struct PendingScripts {
     /// AFTER every phase for this package succeeds, so a later warm install
     /// skips re-running (npm run-once semantics).
     marker_path: PathBuf,
+    /// Reachable only through optional dependencies: a failed phase is a
+    /// WARNING, not an error, and does not fail the command -- npm runs an
+    /// optional dependency's scripts best-effort exactly as it installs its
+    /// tarball best-effort. Without this the two halves disagree: a failed
+    /// optional FETCH is tolerated (above) while a failed optional SCRIPT was
+    /// not, so `fsevents`-style packages failed their own install on a
+    /// platform the script does not support.
+    is_optional: bool,
 }
 
 /// Path of the per-package "scripts already ran" stamp under
@@ -1639,6 +1993,7 @@ fn check_lifecycle_scripts(
     resolved: Option<&str>,
     scripts_ran_dir: &Path,
     trust: &crate::trust::TrustConfig,
+    is_optional: bool,
     errors: &mut Vec<Diagnostic>,
 ) -> Option<PendingScripts> {
     let content = std::fs::read_to_string(dest.join("package.json")).ok()?;
@@ -1704,6 +2059,7 @@ fn check_lifecycle_scripts(
         pkg_name: declared_name.to_string(),
         scripts: present,
         marker_path: script_marker_path(scripts_ran_dir, key),
+        is_optional,
     })
 }
 
@@ -1759,11 +2115,27 @@ fn run_lifecycle_scripts(
         for (phase, cmd) in &pkg.scripts {
             if let Err(e) = run_one_script(cmd, phase, &pkg.pkg_dir, &bin_dir) {
                 all_ok = false;
+                // An optional dependency's script is best-effort, like its
+                // tarball fetch: npm installs it if it can and carries on if
+                // it cannot, so a failure is a WARNING and the command still
+                // succeeds. A required package's failure is an ERROR.
                 errors.push(Diagnostic::new(
                     "OAM-PKG0009",
-                    Severity::Error,
+                    if pkg.is_optional {
+                        Severity::Warning
+                    } else {
+                        Severity::Error
+                    },
                     Origin::Install,
-                    format!("{}: {phase} script failed: {e}", pkg.pkg_name),
+                    format!(
+                        "{}: {phase} script failed: {e}{}",
+                        pkg.pkg_name,
+                        if pkg.is_optional {
+                            " (the package is optional, so the install continues)"
+                        } else {
+                            ""
+                        }
+                    ),
                 ));
                 // As npm does, a failed phase ends this package's lifecycle:
                 // a later phase would run against a half-prepared package.
@@ -2432,8 +2804,17 @@ mod tests {
         let empty = crate::trust::TrustConfig::default();
         let mut errors = Vec::new();
         assert!(
-            check_lifecycle_scripts(&pkg, "p", "p", None, &scripts_ran_dir, &empty, &mut errors)
-                .is_none()
+            check_lifecycle_scripts(
+                &pkg,
+                "p",
+                "p",
+                None,
+                &scripts_ran_dir,
+                &empty,
+                false,
+                &mut errors
+            )
+            .is_none()
         );
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].code, "OAM-PKG0007");
@@ -2449,6 +2830,7 @@ mod tests {
             None,
             &scripts_ran_dir,
             &trusted,
+            false,
             &mut errors2,
         )
         .expect("trusted pkg with scripts yields pending");
@@ -2487,6 +2869,7 @@ mod tests {
             pkg_name: "trusted-pkg".to_string(),
             scripts: vec![("postinstall", "echo done > marker.txt".to_string())],
             marker_path: stamp.clone(),
+            is_optional: false,
         }];
         let mut errors = Vec::new();
         run_lifecycle_scripts(&pending, &nm, &mut errors);
@@ -2680,11 +3063,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    // #24: install with `frozen = false` must fail fast with OAM-PKG0006
-    // and a message that names the flag, so users see why the install was
-    // refused rather than getting a generic error.
+    // A non-frozen install with NO lockfile fails with a message that names
+    // the flag, so a caller that skipped `make_lockfile_current` sees why
+    // rather than an ENOENT from deep inside the reify path.
+    //
+    // This used to assert OAM-PKG0006 ("only --frozen-lockfile mode is
+    // supported"), which was the pre-resolver contract: `install` refused
+    // non-frozen outright. Now that `oam install` resolves in `oam_cli` before
+    // calling here, both modes reify, and the only thing left for this
+    // function to refuse is a missing lockfile.
     #[test]
-    fn install_non_frozen_returns_pkg0006() {
+    fn install_non_frozen_without_a_lockfile_names_the_flag() {
         let tmp = std::env::temp_dir().join(format!(
             "oam-install-test-nonfrozen-{}-{}",
             std::process::id(),
@@ -2695,16 +3084,39 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
-        // Lockfile content is irrelevant — the non-frozen check fires first.
+        // No package-lock.json: the missing-lockfile check fires first.
         let result = install(&tmp, false, false);
         assert!(result.is_err());
         let errors = result.unwrap_err();
-        assert_eq!(errors[0].code, "OAM-PKG0006");
+        assert_eq!(errors[0].code, "OAM-PKG0019");
         assert!(
             errors[0].message.contains("frozen-lockfile"),
             "message should mention frozen-lockfile; got: {}",
             errors[0].message
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // Frozen mode with no lockfile is refused the same way, and for the same
+    // reason: there is nothing to reify. The difference a frozen run makes is
+    // that it must not *create* one, which is `oam_cli`'s check (it reports
+    // OAM-PKG0019 before ever calling here).
+    #[test]
+    fn install_frozen_without_a_lockfile_is_refused() {
+        let tmp = std::env::temp_dir().join(format!(
+            "oam-install-test-frozen-nolock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let result = install(&tmp, true, false);
+        assert!(result.is_err());
+        let errors = result.unwrap_err();
+        assert_eq!(errors[0].code, "OAM-PKG0019");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -2740,6 +3152,14 @@ mod tests {
         let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
         gz.write_all(&tar_data).unwrap();
         gz.finish().unwrap()
+    }
+
+    /// The `sha512-<base64>` SRI string naming `data`, as a registry publishes
+    /// one: what a lockfile's `integrity` must hold for these bytes.
+    fn sri_of(data: &[u8]) -> String {
+        use sha2::{Digest, Sha512};
+        let engine = &base64::engine::general_purpose::STANDARD;
+        format!("sha512-{}", base64::Engine::encode(engine, Sha512::digest(data)))
     }
 
     // A lockfile key is only ever a package path inside the project.
@@ -2802,6 +3222,268 @@ mod tests {
             Some(&json!(["linux", "!linux"])),
             "linux"
         ));
+    }
+
+    /// `libc` is filtered on, by npm's `checkPlatform` rule for it -- and the
+    /// case that reads backwards is deliberate: an entry that DECLARES `libc`
+    /// does not match a host whose libc is UNKNOWN
+    /// (`if (target.libc && !libc) libcOk = false`). Engineered here rather
+    /// than left to the host, because on a glibc machine the interesting
+    /// branch is unreachable.
+    #[test]
+    fn entry_matches_platform_filters_libc_like_npm() {
+        use serde_json::json;
+
+        // A host whose libc is known: the declared list decides.
+        let known = |entry: &LockfileEntry| match node_libc() {
+            Some(libc) => platform_list_allows(entry.libc.as_ref(), libc),
+            None => entry.libc.is_none(),
+        };
+
+        // No libc declared, ever admitted -- on any host, known or not.
+        let none = LockfileEntry::default();
+        assert!(known(&none));
+        assert!(
+            entry_matches_platform(&none),
+            "an entry that declares no libc is admitted on every host"
+        );
+
+        // An `!`-excluding entry: `["!musl"]` admits a glibc host and refuses
+        // a musl one. Checked against whatever this host actually is.
+        let excluding = LockfileEntry {
+            libc: Some(json!(["!musl"])),
+            ..LockfileEntry::default()
+        };
+        if let Some(libc) = node_libc() {
+            assert_eq!(
+                known(&excluding),
+                libc != "musl",
+                "`!musl` admits exactly the non-musl host"
+            );
+        } else {
+            // Unknown host: an `!`-only list has nothing to exclude, so the
+            // list rule itself allows it -- but `entry_matches_platform`
+            // refuses because the field is DECLARED and the host is unknown.
+            assert!(!entry_matches_platform(&excluding));
+        }
+
+        // A plainly declared libc: an exact match is required.
+        let glibc_only = LockfileEntry {
+            libc: Some(json!(["glibc"])),
+            ..LockfileEntry::default()
+        };
+        match node_libc() {
+            Some(libc) => assert_eq!(known(&glibc_only), libc == "glibc"),
+            None => assert!(
+                !entry_matches_platform(&glibc_only),
+                "a declared libc against an unknown host is a non-match"
+            ),
+        }
+    }
+
+    /// A `!libc` entry is one npm writes for "anything but musl": the rule is
+    /// the same `!x` exclusion as `os` and `cpu`, not a separate one.
+    #[test]
+    fn a_negated_libc_follows_the_same_exclusion_rule() {
+        use serde_json::json;
+        // Exercised through the shared list rule, which is where the `!`
+        // handling lives for all three fields.
+        assert!(platform_list_allows(Some(&json!(["!musl"])), "glibc"));
+        assert!(!platform_list_allows(Some(&json!(["!musl"])), "musl"));
+        assert!(platform_list_allows(Some(&json!(["musl", "!glibc"])), "musl"));
+        assert!(!platform_list_allows(Some(&json!(["musl", "!glibc"])), "glibc"));
+    }
+
+    /// The `libc` arm against a host named by the test, so every branch of it
+    /// is exercised on every machine.
+    ///
+    /// The case that matters is unreachable from `entry_matches_platform`
+    /// alone: on any Linux leg whose libc `node_libc` can determine (glibc AND
+    /// musl CI included) the `None` arm never runs, so the rule that refuses a
+    /// declared-libc package on a host that cannot say what it is would go
+    /// unproven -- and it is the arm a lockfile actually reaches for
+    /// `libc`-declaring platform packages.
+    #[test]
+    fn libc_declared_against_an_unknown_host_is_a_non_match() {
+        use serde_json::json;
+
+        let declaring = |libc: serde_json::Value| LockfileEntry {
+            libc: Some(libc),
+            ..LockfileEntry::default()
+        };
+
+        // Unknown host (`libc = None`, npm's `undefined`): a declared list is
+        // a non-match because the comparison cannot be made, and an entry that
+        // declares nothing is admitted whatever the field would have said.
+        assert!(
+            !entry_matches_platform_for(&declaring(json!(["glibc"])), "linux", "x64", None),
+            "a declared libc does not match a host whose libc is unknown"
+        );
+        assert!(
+            entry_matches_platform_for(&LockfileEntry::default(), "linux", "x64", None),
+            "an entry that declares no libc is admitted on an unknown host"
+        );
+
+        // A known host: the declared list decides.
+        assert!(
+            !entry_matches_platform_for(&declaring(json!(["!musl"])), "linux", "x64", Some("musl")),
+            "`!musl` refuses the musl host it excludes"
+        );
+        assert!(
+            !entry_matches_platform_for(&declaring(json!(["glibc"])), "linux", "x64", Some("musl")),
+            "a glibc-only package does not match a musl host"
+        );
+        assert!(
+            entry_matches_platform_for(&declaring(json!(["glibc"])), "linux", "x64", Some("glibc")),
+            "and it does match the glibc host it names"
+        );
+
+        // The parameters really are consulted, rather than the host being read
+        // behind them: an entry for another platform is refused by the same
+        // call that admitted it above.
+        let other_platform = LockfileEntry {
+            os: Some(json!(["darwin"])),
+            ..LockfileEntry::default()
+        };
+        assert!(!entry_matches_platform_for(
+            &other_platform,
+            "linux",
+            "x64",
+            Some("glibc")
+        ));
+        assert!(entry_matches_platform_for(
+            &other_platform,
+            "darwin",
+            "x64",
+            Some("glibc")
+        ));
+        let other_cpu = LockfileEntry {
+            cpu: Some(json!(["arm64"])),
+            ..LockfileEntry::default()
+        };
+        assert!(!entry_matches_platform_for(
+            &other_cpu,
+            "linux",
+            "x64",
+            Some("glibc")
+        ));
+        assert!(entry_matches_platform_for(
+            &other_cpu,
+            "linux",
+            "arm64",
+            Some("glibc")
+        ));
+
+        // End to end and host-independent: the real function consults the
+        // host, so this only pins what it does with it -- the anonymous entry
+        // is admitted everywhere, and the check agrees with the same rule
+        // evaluated against the host of this run.
+        let none = LockfileEntry::default();
+        assert!(entry_matches_platform(&none));
+        assert_eq!(
+            entry_matches_platform(&declaring(json!(["glibc"]))),
+            match node_libc() {
+                Some(libc) => libc == "glibc",
+                None => false,
+            }
+        );
+    }
+
+    /// The cache is consulted before the network: a tarball already stored
+    /// under its integrity is installed with NO server to fetch it from.
+    ///
+    /// This is the seam `install()` uses: `fetch_and_extract` is
+    /// `tarball_bytes` (which resolves the cache directory once, from the
+    /// process environment) then `extract_tarball_with`, and
+    /// `tarball_bytes_with` is that same lookup and store with the directory
+    /// passed in. Driving the explicit-directory form is what makes the claim
+    /// testable in-process: the real `install()` cannot be pointed at a
+    /// directory of a test's choosing, because `OAM_CACHE_DIR` is read once
+    /// per process and this crate forbids `unsafe`, so a test cannot set it.
+    /// The wiring underneath -- a lockfile going through `install()`, the
+    /// cache directory coming from the environment, the server's fetch count
+    /// -- is covered by tests/install_live_registry.rs, which re-execs the
+    /// test binary for exactly that reason.
+    ///
+    /// The dead URL is the point: a port with no listener refuses the
+    /// connection, so an attempted fetch fails loudly instead of quietly
+    /// succeeding against a live server that would hide the cache.
+    #[test]
+    fn a_cached_tarball_is_installed_without_fetching_it() {
+        let tmp = fresh_dir("cache-hit");
+        let cache = tmp.join("cache").join("tarballs");
+        std::fs::create_dir_all(&cache).unwrap();
+        // The bytes the registry would serve, and the integrity naming them.
+        let data = tarball_of(&[
+            (
+                "package/package.json",
+                r#"{"name":"cached","version":"1.0.0"}"#,
+            ),
+            ("package/index.js", "exports.cached = true;\n"),
+        ]);
+        let integrity = sri_of(&data);
+        crate::tarball_cache::put_in(&cache, &integrity, &data, verify_integrity);
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = http_client_builder().no_proxy().build().unwrap();
+
+        // A port with no listener: nothing is bound, so a refusal would be
+        // the connection's, not a 404 from a server that answered.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let dead = format!("http://127.0.0.1:{port}/cached/-/cached-1.0.0.tgz");
+
+        // Without a cache directory this URL cannot install. That is the
+        // control: it shows the hit below is the cache and not a server that
+        // answered on a URL that turned out to work.
+        assert!(
+            tarball_bytes_with(None, &rt, &client, &dead, Some(&integrity)).is_err(),
+            "the dead URL must be unusable, or the next assertion proves nothing"
+        );
+
+        // With the entry in the cache, the same URL is never contacted.
+        let got = tarball_bytes_with(Some(&cache), &rt, &client, &dead, Some(&integrity))
+            .expect("a cached tarball needs no server");
+        assert_eq!(got, data, "the cache served the stored bytes");
+        let dest = tmp.join("node_modules").join("cached");
+        extract_tarball_with(&got, &dest, false, &mut Vec::new()).unwrap();
+        assert!(dest.join("index.js").is_file());
+
+        // An integrity the cache does not hold is a MISS even though the
+        // bytes for that package are right there: the key is the integrity
+        // string the lockfile records, never the tarball's contents.
+        let other = format!("sha512-{}", "A".repeat(86));
+        assert!(
+            tarball_bytes_with(Some(&cache), &rt, &client, &dead, Some(&other)).is_err(),
+            "another integrity falls through to the fetch"
+        );
+        // And an entry with NO integrity never reads the cache at all: there
+        // is nothing to key the lookup by, so the bytes the cache holds for
+        // this package must not be served.
+        assert!(
+            tarball_bytes_with(Some(&cache), &rt, &client, &dead, None).is_err(),
+            "a lockfile without an integrity cannot be served from the cache"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The diagnostic names what the entry requires and what this build is, so
+    /// a refusal is actionable.
+    #[test]
+    fn the_platform_refusal_names_both_sides() {
+        use serde_json::json;
+        assert_eq!(describe_platform_list(None), "-");
+        assert_eq!(describe_platform_list(Some(&json!(["linux"]))), "linux");
+        assert_eq!(
+            describe_platform_list(Some(&json!(["darwin", "linux"]))),
+            "darwin,linux"
+        );
+        assert_eq!(describe_platform_list(Some(&json!([]))), "-");
     }
 
     // Link entries, entries for another platform and non-URL `resolved`
@@ -3076,10 +3758,56 @@ mod tests {
         assert!(verify_integrity(data, "").is_err());
     }
 
+    /// The `.bin` sweep on the removal path: a broken shim goes, a live one
+    /// stays, and a command a surviving package still declares is kept even
+    /// when its shim is broken.
+    ///
+    /// Unix-only: the shims are symlinks, and the discriminator this asserts
+    /// (a broken link) does not exist on Windows, where oam writes `.cmd`.
+    #[cfg(unix)]
+    #[test]
+    fn prune_stale_bin_shims_removes_only_broken_or_unwanted_shims() {
+        let tmp = fresh_dir("stale-bins");
+        let nm = tmp.join("node_modules");
+        let bin = nm.join(".bin");
+        std::fs::create_dir_all(&bin).unwrap();
+
+        // A package that is still installed, and one that is gone.
+        let keeper_dir = nm.join("keeper");
+        std::fs::create_dir_all(&keeper_dir).unwrap();
+        std::fs::write(keeper_dir.join("cli.js"), "").unwrap();
+        let gone_dir = nm.join("gone");
+        std::fs::create_dir_all(&gone_dir).unwrap();
+        std::fs::write(gone_dir.join("cli.js"), "").unwrap();
+
+        // `keeper` still declares its command; `gone`'s command is stale.
+        std::os::unix::fs::symlink("../keeper/cli.js", bin.join("keeper")).unwrap();
+        std::os::unix::fs::symlink("../gone/cli.js", bin.join("stale")).unwrap();
+        // A shim that is still live but belongs to no lockfile entry: kept,
+        // because pruning something that works is worse than a stale shim.
+        std::os::unix::fs::symlink("../keeper/cli.js", bin.join("foreign")).unwrap();
+
+        let entries = vec![(
+            "node_modules/keeper",
+            LockfileEntry {
+                bin: Some(serde_json::json!({ "keeper": "cli.js" })),
+                ..Default::default()
+            },
+        )];
+        let packages: Vec<(&str, &LockfileEntry)> =
+            entries.iter().map(|(k, e)| (*k, e)).collect();
+
+        let removed = prune_stale_bin_shims(&nm, &packages);
+        assert_eq!(removed, ["stale"], "only the broken, unclaimed shim goes");
+        assert!(bin.join("keeper").exists(), "a declared command keeps its shim");
+        assert!(bin.join("foreign").exists(), "a live shim is left alone");
+        assert!(!bin.join("stale").exists(), "a broken shim is removed");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     // npm strips the tarball's first path component whatever it is called.
     #[test]
-    fn extract_tarball_strips_any_root_directory() {
-        let gz = tarball_of(&[
+    fn extract_tarball_strips_any_root_directory() {        let gz = tarball_of(&[
             ("pkg-root/package.json", r#"{"name":"t","version":"1.0.0"}"#),
             ("pkg-root/lib/index.js", "module.exports = 1;\n"),
             ("stray-file-beside-the-root", "ignored"),
@@ -3240,8 +3968,17 @@ mod tests {
         // Installed as "p" with no lockfile name: the manifest disagrees.
         let mut errors = Vec::new();
         assert!(
-            check_lifecycle_scripts(&pkg, "p", "p", None, &scripts_ran_dir, &trust, &mut errors)
-                .is_none()
+            check_lifecycle_scripts(
+                &pkg,
+                "p",
+                "p",
+                None,
+                &scripts_ran_dir,
+                &trust,
+                false,
+                &mut errors
+            )
+            .is_none()
         );
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert_eq!(errors[0].code, "OAM-PKG0007");
@@ -3257,6 +3994,7 @@ mod tests {
                 Some("https://registry.example.invalid/p/-/p-1.0.0.tgz"),
                 &scripts_ran_dir,
                 &trust,
+                false,
                 &mut errors,
             )
             .is_none()
@@ -3273,6 +4011,7 @@ mod tests {
             Some("https://registry.example.invalid/other/-/other-1.0.0.tgz"),
             &scripts_ran_dir,
             &trust,
+            false,
             &mut errors,
         )
         .expect("consistent identity and trusted");
@@ -3471,6 +4210,7 @@ mod tests {
                 ("postinstall", "echo ran > post.txt".to_string()),
             ],
             marker_path: stamp.clone(),
+            is_optional: false,
         }];
         let mut errors = Vec::new();
         run_lifecycle_scripts(&pending, &nm, &mut errors);
@@ -3487,6 +4227,133 @@ mod tests {
             "postinstall must not run"
         );
         assert!(!stamp.exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A failed script on an OPTIONAL package is a WARNING, so the install
+    /// still succeeds -- npm treats an optional dependency's install as
+    /// best-effort end to end, and a failed optional FETCH was already
+    /// tolerated (see `install()`); a failed optional SCRIPT used to be an
+    /// Error, which made the two halves disagree.
+    #[test]
+    fn a_failed_optional_script_is_a_warning_not_an_error() {
+        let tmp = fresh_dir("optional-script-failure");
+        let nm = tmp.join("node_modules");
+        let pkg_dir = nm.join("opt");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        let stamp = script_marker_path(&nm.join(".oam").join("scripts-ran"), "node_modules/opt");
+        let pending = vec![PendingScripts {
+            pkg_dir: pkg_dir.clone(),
+            pkg_name: "opt".to_string(),
+            scripts: vec![("postinstall", "exit 1".to_string())],
+            marker_path: stamp.clone(),
+            is_optional: true,
+        }];
+        let mut errors = Vec::new();
+        run_lifecycle_scripts(&pending, &nm, &mut errors);
+
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].code, "OAM-PKG0009");
+        assert_eq!(
+            errors[0].severity,
+            Severity::Warning,
+            "an optional package's failed script must not fail the command"
+        );
+        assert!(
+            errors[0].message.contains("optional"),
+            "and the message says why it is not fatal: {}",
+            errors[0].message
+        );
+        // No marker: a later warm install re-attempts it.
+        assert!(!stamp.exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// An optional package's failed script stops neither the install nor the
+    /// packages after it.
+    ///
+    /// The single-package case is already pinned above
+    /// (`a_failed_optional_script_is_a_warning_not_an_error`); what that test
+    /// cannot show is the CONSEQUENCE, because with one package there is
+    /// nothing left to continue to. Here a required package is queued behind
+    /// the failing optional one, so the pass continuing is observable: the
+    /// required package's script still runs and still gets its run-once
+    /// stamp, and the only diagnostic is the optional package's Warning. Read
+    /// off the diagnostics alone this would be ambiguous -- an Error and a
+    /// Warning look equally "reported" -- which is why the assertion is on
+    /// what ran, not just on what was said.
+    #[test]
+    fn an_optional_entrys_failed_script_does_not_fail_the_install() {
+        let tmp = fresh_dir("optional-script-continues");
+        let nm = tmp.join("node_modules");
+        let scripts_ran_dir = nm.join(".oam").join("scripts-ran");
+        let optional_dir = nm.join("fsevents");
+        let required_dir = nm.join("after");
+        std::fs::create_dir_all(&optional_dir).unwrap();
+        std::fs::create_dir_all(&required_dir).unwrap();
+
+        let optional_stamp = script_marker_path(&scripts_ran_dir, "node_modules/fsevents");
+        let required_stamp = script_marker_path(&scripts_ran_dir, "node_modules/after");
+        let pending = vec![
+            PendingScripts {
+                pkg_dir: optional_dir,
+                pkg_name: "fsevents".to_string(),
+                // `exit 1` works under both `sh -c` and `cmd /C`.
+                scripts: vec![("postinstall", "exit 1".to_string())],
+                marker_path: optional_stamp.clone(),
+                is_optional: true,
+            },
+            PendingScripts {
+                pkg_dir: required_dir.clone(),
+                pkg_name: "after".to_string(),
+                scripts: vec![("postinstall", "echo ran > ran.txt".to_string())],
+                marker_path: required_stamp.clone(),
+                is_optional: false,
+            },
+        ];
+        let mut errors = Vec::new();
+        run_lifecycle_scripts(&pending, &nm, &mut errors);
+
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].code, "OAM-PKG0009");
+        assert_eq!(
+            errors[0].severity,
+            Severity::Warning,
+            "the optional package's failure must not make the install fail"
+        );
+        assert!(
+            errors[0].message.contains("fsevents") && errors[0].message.contains("optional"),
+            "and the diagnostic names the package and why it is not fatal: {}",
+            errors[0].message
+        );
+        // The install continued: the next package's script ran and stamped.
+        assert!(
+            required_dir.join("ran.txt").is_file(),
+            "a failure in an optional package must not skip the packages after it"
+        );
+        assert!(required_stamp.is_file(), "and its run-once stamp is written");
+        assert!(
+            !optional_stamp.exists(),
+            "the optional package gets no stamp, so a warm install re-attempts it"
+        );
+
+        // A required package's failure is the contrast that makes the above
+        // mean something: the same failure shape, an Error severity.
+        let mut errors = Vec::new();
+        run_lifecycle_scripts(
+            &[PendingScripts {
+                pkg_dir: nm.join("required"),
+                pkg_name: "required".to_string(),
+                scripts: vec![("postinstall", "exit 1".to_string())],
+                marker_path: script_marker_path(&scripts_ran_dir, "node_modules/required"),
+                is_optional: false,
+            }],
+            &nm,
+            &mut errors,
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].severity, Severity::Error);
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

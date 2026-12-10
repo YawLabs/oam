@@ -24,6 +24,71 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
 
 ## [Unreleased]
 
+### Added
+
+- **`oam add`, `oam remove`, `oam update`, and a lockfile-writing `oam install`.** oam's own
+  package manager, so a project never needs the npm CLI while its `package-lock.json`
+  (`lockfileVersion` 3) stays compatible with Node. All four commands use a new crate,
+  `crates/oam_pkg`: a lossless reader/writer for `package.json` and `package-lock.json`, an
+  owned node-semver, an npm-package-arg-shaped spec parser, a registry client, npm's
+  `pick-manifest` version choice, npm's hoisting placement, and the `remove`/`update`
+  transforms. The reifier is the existing installer, so there is still one implementation of
+  putting files on disk. Registry packages only for now: workspaces, git, remote-tarball and
+  `file:` dependencies are refused by name, with nothing changed. See `docs/cli-reference.md`.
+- **`oam install` writes the lockfile.** Plain `oam install` resolves and writes
+  `package-lock.json` when it is missing or its root entry no longer matches `package.json`,
+  then installs from it (npm's semantics). `--frozen-lockfile` is now the explicit CI mode:
+  a missing lockfile is `OAM-PKG0019` and a stale one is `OAM-PKG0020`. A version already
+  pinned that still satisfies its range keeps its version, so making a lockfile current does
+  not churn what it did not have to.
+- **Peer dependencies resolve.** `resolve` reads `peerDependenciesMeta`, so an optional peer
+  (`{"optional": true}`) is a constraint the tree may leave unsatisfied rather than a hard
+  failure, and a lockfile oam writes records the `peer` flag on a peer-only node. The flag comes
+  from `oam_pkg::remove`'s reachability pass (`remove::entry_dep_flags`), shared with the
+  lockfile writer rather than re-derived, because `peer` is a property of the whole graph. Not
+  modelled yet: npm's peer-*set* co-placement and `override`/`--force` conflict resolution, so a
+  graph whose peers genuinely disagree is refused rather than approximated.
+- **Private registries and `.npmrc`.** `oam add` / `oam install` / `oam update` read npm's
+  `.npmrc` (project file over user file, with `${VAR}` expansion) for `registry`,
+  `@scope:registry`, and `//host/path/:_authToken` / `:_auth`. A credential is scoped to the
+  URL prefix it names and is sent nowhere else -- neither to a different host nor from a
+  scope's registry to the default one -- the longest matching prefix wins, and a prefix stops
+  at a `/`. A registry that redirects a request elsewhere does not take the `Authorization`
+  header with it (reqwest 0.13 strips it on a host/port/scheme change; measured against its
+  source, which the design had left as an unchecked claim). Unsupported keys (`proxy`,
+  `cert`/`key`, `strict-ssl`, `username`/`_password`, ...) are reported by name in an
+  `OAM-PKG0023` warning rather than ignored silently.
+- **`libc` platform filtering, and optional packages never fail the command.** An entry declaring
+  `libc` no longer installs onto a host whose C library does not match, by npm's
+  `checkPlatform` rule -- including its deliberate case that a package declaring `libc` does not
+  match a host whose libc cannot be determined, so "cannot tell" never becomes "matches". And a
+  failed lifecycle script on an **optional** package is now a warning rather than an error: a
+  failed optional *fetch* was already tolerated, so the two halves disagreed, and an optional
+  dependency whose install script failed failed its own install.
+- **A content-addressed tarball cache.** A downloaded package tarball is kept under the cache
+  directory keyed by the integrity hash the lockfile records -- percent-encoded into one path
+  component, so the name is a deterministic, injective encoding of the content address rather
+  than the address itself -- so a second install of the same version -- across projects, or
+  after `rm -rf node_modules` -- downloads nothing. Every read re-hashes the bytes against the
+  `integrity` string the caller passes and treats a mismatch as a miss (deleting it), because
+  the cache is a shared cross-run location and a name is not proof. The bytes are
+  verified before they are stored, so a registry that served something other than the integrity
+  it promised cannot land under a name it does not match. `oam cache info` reports it and
+  `oam cache clean` removes it; `OAM_TARBALL_CACHE=0` disables it. The fetch loop is still
+  serial -- bounded concurrent fetch remains a named gap.
+
+### Changed
+
+- **`oam update` is now the dependency-upgrade command** (npm's `update`), and is no longer a
+  visible alias of `oam self-update`. It re-resolves the named packages -- or every package
+  -- to the newest version the ranges in `package.json` already allow, rewrites the lockfile,
+  and reinstalls; it never crosses a range and never edits `package.json`. `oam self-update`
+  is unchanged and is now the only spelling for updating the binary. `oam update --version`
+  (the self-update flag) is refused with a hint naming `oam self-update` (`OAM-PKG0022`, exit
+  2) rather than silently meaning something new: the alias shipped in v0.21.1, so the word
+  changes meaning three minor releases later. `oam update --dry-run` keeps the npm meaning
+  (report the dependency changes it would make).
+
 ### Removed
 
 - **The unpublished `oamjs` npm channel.** The `npm/` directory (a launcher package and five
@@ -37,6 +102,15 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
   is removed; the script tests are now step 12 and the Miri aliasing models step 13. The
   release version bump no longer regenerates npm manifests or needs node, and its footprint
   guard accepts `Cargo.toml` and `Cargo.lock` only.
+
+### Fixed
+
+- **The root entry of `package-lock.json` is written again.** `LockDoc::insert_value` refuses
+  the root key `""` by design (it is not a `node_modules/<name>` path) and refuses a key that
+  already has an entry, so `oam_pkg`'s whole-lockfile writer -- the root entry plus every
+  surviving package -- could not go through it. A new `LockDoc::set_value` accepts the root
+  key and replaces an existing entry; the package commands use it. Found while wiring `oam
+  update`; `oam add` and non-frozen `oam install` hit the same wall.
 
 ## [0.23.1] - 2026-12-02
 

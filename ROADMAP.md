@@ -99,7 +99,12 @@ v0.14.0 rather than taken from a status note, with the evidence that settled it.
   shapes the issue described: 3913 ms vs 3918 ms, and 3921 ms vs 3968 ms. Node does not exit
   early either, so there was no divergence to fix. Closed as not-planned.
 
-Cut order under constraint: AI-starter features -> own bundler (bless Rolldown) -> slip
-`oam install` past 1.0 -> macOS perf tuning. Never cut: the Windows gate
+Cut order under constraint: AI-starter features -> own bundler (bless Rolldown) ->
+macOS perf tuning. Never cut: the Windows gate
 (`scripts/ci-local.sh` on the win-arm64 dev box + the win-x64 release leg), the
 conformance dashboard, semver gates.
+
+`oam install` is no longer in the cut order: it is the reify engine every
+package command goes through (`oam remove`, `oam add` and `oam update`), so
+cutting it would leave oam's own package management with no way to put files
+on disk.

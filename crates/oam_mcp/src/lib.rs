@@ -835,7 +835,7 @@ const KNOWN_CODES: &[(&str, &str)] = &[
     ),
     (
         "OAM-PKG0001",
-        "The lockfile could not be read or parsed. If package-lock.json is missing, run `npm install` once to generate it -- oam installs from the lockfile and does not write one.",
+        "The lockfile could not be read or parsed. If package-lock.json is missing, run `oam install` once to generate it (or `npm install`, which writes the same lockfileVersion 3). A file that is present but unreadable is a permissions or truncation problem: `oam install` rewrites it once the name problem is fixed.",
     ),
     (
         "OAM-PKG0002",
@@ -855,7 +855,7 @@ const KNOWN_CODES: &[(&str, &str)] = &[
     ),
     (
         "OAM-PKG0006",
-        "Only --frozen-lockfile mode is supported in this release. `oam install` is the `npm ci` equivalent: it installs exactly what the lockfile says and never changes it.",
+        "Reserved for the frozen-lockfile contract. `oam install` is the `npm ci` equivalent: it installs exactly what the lockfile says. Without `--frozen-lockfile` it also RESOLVES AND WRITES the lockfile when it is missing or its root entry no longer matches package.json (npm's non-CI behaviour); WITH the flag a missing lockfile is OAM-PKG0019 and a stale one is OAM-PKG0020 and nothing is written.",
     ),
     (
         "OAM-PKG0007",
@@ -868,6 +868,62 @@ const KNOWN_CODES: &[(&str, &str)] = &[
     (
         "OAM-PKG0009",
         "A lifecycle script you trusted ran and failed. The message names the package and the phase. The install is partial: the package is on disk but its build step did not complete.",
+    ),
+    (
+        "OAM-PKG0010",
+        "`oam remove` could not read package.json. The message carries the underlying error. Nothing was changed.",
+    ),
+    (
+        "OAM-PKG0011",
+        "`oam remove` or `oam update` could not read or parse package-lock.json. oam writes lockfileVersion 3 only; run `oam install` to generate one, or `npm install` on npm 9 or later for the same version. Nothing was changed.",
+    ),
+    (
+        "OAM-PKG0012",
+        "`oam remove` refused: the project holds a shape the removal transform does not model -- a workspace, a `file:` link dependency, a lockfile entry that is not a node_modules path, or a lockfile with no root entry. The message names the shape. Nothing was changed, because a workspace member and an orphan are indistinguishable to the reachability walk, and guessing would delete a member.",
+    ),
+    (
+        "OAM-PKG0013",
+        "Warning: `oam remove` or `oam update` was asked for a name that is not a dependency of the project. Nothing was removed or updated and nothing was written; npm reports the same and exits 0. A name that is only a transitive dependency also lands here -- removing it means dropping the edge from whichever package depends on it, and updating it means re-resolving the edge from whichever package depends on it, neither of which oam does by name yet.",
+    ),
+    (
+        "OAM-PKG0014",
+        "`oam add` was given an argument that names no package -- a bare URL, a path, or a spec with no name. Name the package it should be installed as, or use a spec that carries one. Nothing was changed.",
+    ),
+    (
+        "OAM-PKG0015",
+        "`oam add` was given a dependency spec oam cannot resolve yet: a git repository, a remote tarball, a `file:` path, a workspace, or a name that is not a valid package name. The message names the kind. Registry versions, ranges and tags work. Nothing was changed.",
+    ),
+    (
+        "OAM-PKG0016",
+        "`oam add` could not build its HTTP client, could not start its async runtime, or was given a registry URL that is not an absolute http(s) URL. A relative registry URL would silently resolve against nothing, so it is refused rather than attempted. Nothing was changed.",
+    ),
+    (
+        "OAM-PKG0017",
+        "`oam add` found no version of a package that satisfies the requested range. The registry was read successfully, so the range is the problem: check that the version exists, or widen the range. Nothing was changed.",
+    ),
+    (
+        "OAM-PKG0018",
+        "`oam add` failed while resolving or placing the dependency tree -- a package was resolved but not placed, or the graph could not be expressed as a hoisted tree. The message names the package. Nothing was changed.",
+    ),
+    (
+        "OAM-PKG0019",
+        "A lockfile is required but missing: `oam install --frozen-lockfile` was given without one, or a non-frozen `oam install` reached the installer without having created it. Run `oam install` without `--frozen-lockfile` once to create the lockfile, then commit it.",
+    ),
+    (
+        "OAM-PKG0020",
+        "`oam install --frozen-lockfile` was given but the lockfile no longer matches package.json -- a dependency was added, removed, or its range changed. The message names the difference. This is the CI contract: a frozen install must fail rather than rewrite the lockfile. Run `oam install` without the flag, then commit the updated lockfile.",
+    ),
+    (
+        "OAM-PKG0021",
+        "`oam update` could not read package-lock.json. An update re-resolves from the lockfile it holds, so it has nothing to keep without one. Run `oam install` once to create a lockfile, then `oam update`. Nothing was changed.",
+    ),
+    (
+        "OAM-PKG0022",
+        "`oam update --version` (or `--version=<tag>`) was given. `oam update` updates the project's dependencies inside the ranges package.json declares and never edits package.json or moves the binary; the flag that updates the oam binary belongs to `oam self-update`, which `oam update` used to alias. Re-run it as `oam self-update --version <tag>`. Nothing was changed.",
+    ),
+    (
+        "OAM-PKG0023",
+        "Warning: the project's `.npmrc` sets a key oam does not honour -- a proxy, a client certificate, `strict-ssl`, or a username/password pair. The request goes out without it, so a registry that requires one of those answers 401/403 rather than being reached. The honoured keys are `registry`, `@scope:registry`, `//host/:_authToken` and `//host/:_auth`.",
     ),
     (
         "OAM-NATIVE0001",

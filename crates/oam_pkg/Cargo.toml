@@ -1,0 +1,51 @@
+[package]
+name = "oam_pkg"
+description = "Package management building blocks for oam: the lossless package-lock.json / package.json document layer, npm-flavoured semver and the dependency-spec parser that `oam add`, `oam remove` and `oam update` are built from."
+version.workspace = true
+publish.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# The document layer's only needs are the JSON model and the error type.
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+# WHATWG URL parsing for the dependency-spec classifier: npm tells a hosted
+# git repository, a git URL and a remote tarball apart in terms of
+# `new URL(...)`. Already in the graph (reqwest, oam_core).
+url = { workspace = true }
+# The registry client (src/registry.rs): a packument fetch through the client
+# `oam install` already builds, gzip-decoded per request. All three are
+# existing workspace dependencies of oam_loader, so this adds no new package
+# to the build -- but it does mean oam_pkg is no longer a purely offline
+# crate: it does network I/O as well as file I/O.
+reqwest = { workspace = true }
+tokio = { workspace = true }
+flate2 = { workspace = true }
+
+[dev-dependencies]
+# The differential tests read the checked-in oracle tables (tests/fixtures).
+serde_json = { workspace = true }
+# The integration tests prove `pick` and the registry client read the shape a
+# real registry serves, by running against a live in-process one instead of a
+# hand-written JSON blob. Test-only: nothing in the oam binary links it.
+# `reqwest` and `tokio` are NOT repeated here: they are regular dependencies
+# above, and a test target already sees those.
+oam_test_registry = { path = "../oam_test_registry" }
+
+[lints.clippy]
+# The crate is `#![forbid(unsafe_code)]`, so the coverage lints are moot --
+# but a stray `// Safety:` prose comment still trips this one, and did.
+unnecessary_safety_comment = "deny"
+
+[lints.cargo]
+# A dependency no target of this crate uses fails the gate on every leg.
+# `-D warnings` after `--` reaches rustc and clippy only; cargo's own lints
+# are not rustc lints, so warn-by-default `unused_dependencies` (cargo 1.100)
+# would otherwise only print. Per-package, not `[workspace.lints]`: every
+# member has its own `[lints.clippy]`, which `lints.workspace = true` cannot
+# be combined with. vendor/ crates are excluded from the workspace and keep
+# their upstream manifests. Measured limits on 1.100: dev-dependencies are
+# not checked, and a direct dependency that is also reachable through another
+# dependency is not reported.
+unused_dependencies = "deny"

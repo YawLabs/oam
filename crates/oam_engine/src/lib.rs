@@ -65,6 +65,16 @@ static V8_INIT: Once = Once::new();
 /// `RUNTIME_CONTEXT_INDEX` in build.rs.
 pub(crate) const RUNTIME_CONTEXT_INDEX: usize = 0;
 
+/// The node version oam claims, as a plain `x.y.z`, from `.node-version`
+/// (baked in by `build.rs` as `OAM_NODE_VERSION`).
+///
+/// This is what `process.versions.node` reports, and it is what the package
+/// resolver checks a dependency's `engines.node` against: a package that
+/// excludes the node oam emulates should not be preferred over one that
+/// accepts it. A `&str` because every consumer either parses it (semver) or
+/// prints it.
+pub const NODE_VERSION: &str = env!("OAM_NODE_VERSION");
+
 /// Build-time startup snapshot: js/bootstrap.js pre-parsed, pre-evaluated,
 /// compiled code retained. Every runtime materializes its context from this
 /// blob (`Context::from_snapshot` at [`RUNTIME_CONTEXT_INDEX`]); natives are
