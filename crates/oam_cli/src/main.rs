@@ -2704,8 +2704,6 @@ fn make_lockfile_current(
     };
 
     // The whole decision: is the lockfile's root still what the manifest asks
-    // for? A current lockfile means no network, no resolve, no write.
-    // The whole decision: is the lockfile's root still what the manifest asks
     // for? A current lockfile means no network, no resolve, no write -- for
     // both frozen and non-frozen runs.
     let stale = match oam_pkg::plan::lockfile_is_current(&manifest, &lock) {
@@ -2805,7 +2803,7 @@ fn make_lockfile_current(
             return Some(ExitCode::FAILURE);
         }
     };
-    let registry = match build_registry(registry_url, None, project_dir, client, json) {
+    let registry = match build_registry(registry_url, None, project_dir, client) {
         Ok(registry) => registry,
         Err(e) => {
             render(
@@ -2937,9 +2935,11 @@ fn empty_tree(root: &oam_pkg::resolve::RootManifest) -> oam_pkg::resolve::Tree {
 /// passed `--registry`, else the `.npmrc`'s registry for the package being
 /// fetched (a scope's own registry over the default), else npm's public one.
 ///
-/// The `.npmrc` is read once per project (a project file over the user one),
-/// and its warning list is drained to stderr: a `proxy=` line oam is not
-/// honouring is the kind of thing a user must be told, not silently unproxied.
+/// The `.npmrc` is read once per project (a project file over the user one).
+/// Its ignored keys are NOT reported here: each command calls
+/// [`report_ignored_npmrc_keys`] once itself, because `oam install` with a
+/// current lockfile never builds a registry yet still fetches tarballs
+/// without the proxy/TLS settings the `.npmrc` asked for.
 ///
 /// The credential is resolved for the chosen base URL specifically, so a
 /// private host's token is never attached to a request to a different host.
@@ -2948,8 +2948,29 @@ fn build_registry(
     package: Option<&str>,
     project_dir: &Path,
     client: reqwest::Client,
-    json: bool,
 ) -> Result<oam_pkg::registry::Registry, oam_pkg::registry::RegistryClientError> {
+    let npmrc = oam_pkg::npmrc::Npmrc::layered(project_dir, &|key| std::env::var(key).ok())
+        .unwrap_or_default();
+    // `--registry` wins outright; otherwise a scope's registry, then the
+    // default from `.npmrc`. `package` is the name being fetched when the
+    // caller knows it (a scoped registry applies to that scope alone).
+    let base = explicit.or_else(|| {
+        package
+            .and_then(|name| npmrc.registry_for(name))
+            .or(npmrc.registry())
+    });
+    let registry = oam_pkg::registry::Registry::new(base, client)?;
+    // Resolve the credential against the registry's OWN base, which is the
+    // whole point: a token scoped to another host must not be sent here.
+    let credential = npmrc.credential_for(registry.base());
+    Ok(registry.with_credential(credential))
+}
+
+/// Drains the layered `.npmrc`'s ignored keys to stderr as OAM-PKG0023: a
+/// `proxy=` line oam is not honouring is the kind of thing a user must be
+/// told, not silently unproxied. Called once per package command, before any
+/// request goes out.
+fn report_ignored_npmrc_keys(project_dir: &Path, json: bool) {
     let npmrc = oam_pkg::npmrc::Npmrc::layered(project_dir, &|key| std::env::var(key).ok())
         .unwrap_or_default();
     for ignored in npmrc.ignored_keys() {
@@ -2966,19 +2987,6 @@ fn build_registry(
             json,
         );
     }
-    // `--registry` wins outright; otherwise a scope's registry, then the
-    // default from `.npmrc`. `package` is the name being fetched when the
-    // caller knows it (a scoped registry applies to that scope alone).
-    let base = explicit.or_else(|| {
-        package
-            .and_then(|name| npmrc.registry_for(name))
-            .or(npmrc.registry())
-    });
-    let registry = oam_pkg::registry::Registry::new(base, client)?;
-    // Resolve the credential against the registry's OWN base, which is the
-    // whole point: a token scoped to another host must not be sent here.
-    let credential = npmrc.credential_for(registry.base());
-    Ok(registry.with_credential(credential))
 }
 
 /// `oam install`: reify the lockfile, resolving it first when it is stale.
@@ -2990,6 +2998,10 @@ fn install_command(
 ) -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let project_dir = project_root(&cwd);
+
+    // Up front, not inside the registry build: a current lockfile skips the
+    // resolve entirely, but the tarball fetch below still ignores these keys.
+    report_ignored_npmrc_keys(&project_dir, json);
 
     // Non-frozen: make the lockfile current first, then reify from it. Frozen:
     // refuse unless it is already current, which is the CI contract -- a lock
@@ -3426,7 +3438,8 @@ fn add_command(packages: &[String], options: AddSaveOptions<'_>, json: bool) -> 
     // `.npmrc` decides the base when `--registry` is absent, and a spec for a
     // scoped package picks up that scope's registry.
     let scoped_name = packages.first().map(String::as_str);
-    let registry = match build_registry(options.registry, scoped_name, &project_dir, client, json) {
+    report_ignored_npmrc_keys(&project_dir, json);
+    let registry = match build_registry(options.registry, scoped_name, &project_dir, client) {
         Ok(registry) => registry,
         Err(e) => {
             render(
@@ -3793,7 +3806,8 @@ fn update_command(
                 return ExitCode::FAILURE;
             }
         };
-        let registry = match build_registry(registry_url, None, &project_dir, client, json) {
+        report_ignored_npmrc_keys(&project_dir, json);
+        let registry = match build_registry(registry_url, None, &project_dir, client) {
             Ok(registry) => registry,
             Err(e) => {
                 render(

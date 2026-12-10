@@ -52502,9 +52502,10 @@ fn npmrc_token_scoped_to_another_host_is_not_sent() {
 /// A `.npmrc` key oam does not implement is reported, not silently dropped:
 /// `proxy=http://127.0.0.1:1` alongside a good `registry=` line makes
 /// `oam install --frozen-lockfile` warn with OAM-PKG0023. The warning is
-/// rendered by `build_registry` BEFORE the registry is consulted, and this
-/// project has no dependencies, so nothing is fetched -- hence the loopback
-/// port that is closed and the resulting lockfile that needs no change.
+/// rendered at the top of `install_command`, even though this lockfile is
+/// already current and so no registry is ever built, and this project has no
+/// dependencies, so nothing is fetched -- hence the loopback port that is
+/// closed and the resulting lockfile that needs no change.
 #[test]
 fn npmrc_unsupported_key_warns() {
     let dir = npmrc_project(
