@@ -301,6 +301,9 @@ pub enum Flag {
     /// `devOptional`: reachable through both dev and optional edges, and
     /// through no production edge.
     DevOptional,
+    /// `extraneous`: present in `packages` but reachable from no edge at all
+    /// (npm's writer emits this flag alone, suppressing the others).
+    Extraneous,
     /// `peer`: reachable only as a peer dependency.
     Peer,
     /// `hasInstallScript`: the package declares a preinstall, install or
@@ -315,10 +318,11 @@ pub enum Flag {
 
 impl Flag {
     /// Every flag.
-    pub const ALL: [Flag; 7] = [
+    pub const ALL: [Flag; 8] = [
         Flag::Dev,
         Flag::Optional,
         Flag::DevOptional,
+        Flag::Extraneous,
         Flag::Peer,
         Flag::HasInstallScript,
         Flag::Link,
@@ -331,6 +335,7 @@ impl Flag {
             Flag::Dev => "dev",
             Flag::Optional => "optional",
             Flag::DevOptional => "devOptional",
+            Flag::Extraneous => "extraneous",
             Flag::Peer => "peer",
             Flag::HasInstallScript => "hasInstallScript",
             Flag::Link => "link",
@@ -1286,8 +1291,8 @@ mod tests {
         assert_eq!(
             entry.view().field_names().collect::<Vec<_>>(),
             [
-                "version", "resolved", "integrity", "dev", "devOptional", "hasInstallScript",
-                "inBundle", "license", "link", "optional", "peer"
+                "version", "resolved", "integrity", "dev", "devOptional", "extraneous",
+                "hasInstallScript", "inBundle", "license", "link", "optional", "peer"
             ]
         );
         for flag in Flag::ALL {

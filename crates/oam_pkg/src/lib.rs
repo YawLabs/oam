@@ -37,5 +37,6 @@ pub mod collate;
 pub mod json;
 pub mod lockdoc;
 pub mod manifest;
+pub mod remove;
 pub mod semver;
 pub mod spec;
