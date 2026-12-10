@@ -1734,6 +1734,28 @@ mod tests {
         );
     }
 
+    /// A name in both `dependencies` and `optionalDependencies` is ONE edge,
+    /// and it is the OPTIONAL one: `optionalDependencies` loads after
+    /// `dependencies`, so it wins, exactly as npm writes it once (the entry is
+    /// `optional: true`, never both flags).
+    #[test]
+    fn optional_wins_over_prod_so_a_name_is_written_once() {
+        let mut src = source(&[("ms", &[("2.1.3", &[])])]);
+        let mut manifest = root(&[("ms", "^2.1.3")]);
+        manifest.optional_dependencies = vec![("ms".to_owned(), "^2.1.3".to_owned())];
+        let tree = resolve(&manifest, &mut src, &EngineEnv::none(), &[], &[]).unwrap();
+
+        // One node, one edge -- not two entries for the same name.
+        let index = tree.at_key("node_modules/ms").expect("resolved");
+        assert_eq!(tree.nodes[index].edges_out.len(), 1, "one edge for one name");
+        assert_eq!(
+            tree.nodes[index].edges_out["ms"].kind,
+            EdgeKind::Optional,
+            "the optional kind is the one npm's load order keeps"
+        );
+        assert!(tree.nodes[index].optional, "and the node is optional");
+    }
+
     /// A tag spec resolves to whatever the tag points at.
     #[test]
     fn a_tag_spec_resolves() {

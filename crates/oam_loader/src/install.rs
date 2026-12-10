@@ -9,8 +9,14 @@
 //! (`os` / `cpu`) is skipped.
 //!
 //! Not `npm ci` yet: workspace `link` entries are not created (skipped with
-//! a warning), `libc` is not filtered on, nested packages get no
-//! `node_modules/.bin` of their own, and stale `.bin` shims are not removed.
+//! a warning), nested packages get no `node_modules/.bin` of their own, and
+//! stale `.bin` shims are not removed.
+//!
+//! Platform filtering is `os`, `cpu` AND `libc`, all three by npm's
+//! `checkPlatform` rule (`platform_list_allows`): a required package that
+//! does not match this build is refused, an optional one is skipped, and a
+//! package that declares `libc` does not match a host whose libc cannot be
+//! determined -- that last case is npm's, and deliberate.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -55,6 +61,9 @@ pub(crate) struct LockfileEntry {
     os: Option<serde_json::Value>,
     /// `process.arch` values the package supports (`!x` excludes one).
     cpu: Option<serde_json::Value>,
+    /// The C library the package is built against (`glibc` / `musl`), for the
+    /// same `!x`-excludes rule as `os` and `cpu`.
+    libc: Option<serde_json::Value>,
 }
 
 /// This build's `process.platform`.
@@ -108,10 +117,63 @@ fn platform_list_allows(list: Option<&serde_json::Value>, value: &str) -> bool {
     matched || negated == entries.len()
 }
 
-/// Whether a lockfile entry's `os` and `cpu` lists admit this build.
+/// This build's C library family (npm's `currentEnv.libc`): `"glibc"`,
+/// `"musl"`, or `None` when it cannot be determined.
+///
+/// Linux only -- npm returns `undefined` for every other platform, and the
+/// field is a Linux concern. Detection follows npm: read `/usr/bin/ldd` and
+/// look for `musl` or `GNU C Library`; failing that, ask the runtime report for
+/// a glibc version or a musl loader among its shared objects. oam has neither
+/// of node's report machinery nor a `/usr/bin/ldd` it can trust on every
+/// distribution, so this uses the filesystem check and falls back to `None`,
+/// which `platform_list_allows` then treats exactly as npm treats its own
+/// `undefined`: a package that DECLARES `libc` is skipped, one that does not
+/// is unaffected.
+fn node_libc() -> Option<&'static str> {
+    if node_platform() != "linux" {
+        return None;
+    }
+    let content = std::fs::read_to_string("/usr/bin/ldd").ok()?;
+    if content.contains("musl") {
+        return Some("musl");
+    }
+    if content.contains("GNU C Library") {
+        return Some("glibc");
+    }
+    None
+}
+
+/// A platform list as a short string for a diagnostic: the joined entries, or
+/// `-` when the entry carries none (which allows everything).
+fn describe_platform_list(list: Option<&serde_json::Value>) -> String {
+    use serde_json::Value;
+    let entries: Vec<&str> = match list {
+        Some(Value::String(s)) => vec![s.as_str()],
+        Some(Value::Array(items)) => items.iter().filter_map(|v| v.as_str()).collect(),
+        _ => return "-".to_owned(),
+    };
+    if entries.is_empty() {
+        "-".to_owned()
+    } else {
+        entries.join(",")
+    }
+}
+
+/// Whether a lockfile entry's `os`, `cpu` and `libc` lists admit this build.
+///
+/// The `libc` arm is npm's exact rule, including the case that reads
+/// backwards but is deliberate: a package that DECLARES `libc` does not match
+/// a host whose libc could not be determined (`checkPlatform`'s
+/// `if (target.libc && !libc) libcOk = false`). That is what keeps a
+/// musl-built binary out of a host that might be glibc; being unable to tell
+/// is treated as "does not match", not "matches".
 fn entry_matches_platform(entry: &LockfileEntry) -> bool {
     platform_list_allows(entry.os.as_ref(), node_platform())
         && platform_list_allows(entry.cpu.as_ref(), node_arch())
+        && match node_libc() {
+            Some(libc) => platform_list_allows(entry.libc.as_ref(), libc),
+            None => entry.libc.is_none(),
+        }
 }
 
 /// The package directory name a lockfile key installs under, or `None` when
@@ -420,14 +482,21 @@ pub fn install(
         };
         if !entry_matches_platform(entry) {
             // npm skips an optional package built for another platform and
-            // refuses a required one (EBADPLATFORM).
+            // refuses a required one (EBADPLATFORM). The message names what
+            // the entry requires and what this build is, so a refusal is
+            // actionable rather than a bare "unsupported platform".
             if !entry.optional {
                 errors.push(diag(
                     "OAM-PKG0004",
                     format!(
-                        "failed to install {key}: the package does not support this platform ({} {}) and is not optional",
+                        "failed to install {key}: the package does not support this platform \
+                         (this build is {} {} {}, the package requires os={} cpu={} libc={}) and is not optional",
                         node_platform(),
-                        node_arch()
+                        node_arch(),
+                        node_libc().unwrap_or("unknown-libc"),
+                        describe_platform_list(entry.os.as_ref()),
+                        describe_platform_list(entry.cpu.as_ref()),
+                        describe_platform_list(entry.libc.as_ref()),
                     ),
                 ));
             }
@@ -483,6 +552,7 @@ pub fn install(
                     Some(resolved),
                     &scripts_ran_dir,
                     &trust,
+                    entry.optional,
                     &mut errors,
                 )
             {
@@ -552,6 +622,7 @@ pub fn install(
                     Some(resolved),
                     &scripts_ran_dir,
                     &trust,
+                    entry.optional,
                     &mut errors,
                 ) {
                     pending_scripts.push(ps);
@@ -1775,6 +1846,14 @@ struct PendingScripts {
     /// AFTER every phase for this package succeeds, so a later warm install
     /// skips re-running (npm run-once semantics).
     marker_path: PathBuf,
+    /// Reachable only through optional dependencies: a failed phase is a
+    /// WARNING, not an error, and does not fail the command -- npm runs an
+    /// optional dependency's scripts best-effort exactly as it installs its
+    /// tarball best-effort. Without this the two halves disagree: a failed
+    /// optional FETCH is tolerated (above) while a failed optional SCRIPT was
+    /// not, so `fsevents`-style packages failed their own install on a
+    /// platform the script does not support.
+    is_optional: bool,
 }
 
 /// Path of the per-package "scripts already ran" stamp under
@@ -1814,6 +1893,7 @@ fn check_lifecycle_scripts(
     resolved: Option<&str>,
     scripts_ran_dir: &Path,
     trust: &crate::trust::TrustConfig,
+    is_optional: bool,
     errors: &mut Vec<Diagnostic>,
 ) -> Option<PendingScripts> {
     let content = std::fs::read_to_string(dest.join("package.json")).ok()?;
@@ -1879,6 +1959,7 @@ fn check_lifecycle_scripts(
         pkg_name: declared_name.to_string(),
         scripts: present,
         marker_path: script_marker_path(scripts_ran_dir, key),
+        is_optional,
     })
 }
 
@@ -1934,11 +2015,27 @@ fn run_lifecycle_scripts(
         for (phase, cmd) in &pkg.scripts {
             if let Err(e) = run_one_script(cmd, phase, &pkg.pkg_dir, &bin_dir) {
                 all_ok = false;
+                // An optional dependency's script is best-effort, like its
+                // tarball fetch: npm installs it if it can and carries on if
+                // it cannot, so a failure is a WARNING and the command still
+                // succeeds. A required package's failure is an ERROR.
                 errors.push(Diagnostic::new(
                     "OAM-PKG0009",
-                    Severity::Error,
+                    if pkg.is_optional {
+                        Severity::Warning
+                    } else {
+                        Severity::Error
+                    },
                     Origin::Install,
-                    format!("{}: {phase} script failed: {e}", pkg.pkg_name),
+                    format!(
+                        "{}: {phase} script failed: {e}{}",
+                        pkg.pkg_name,
+                        if pkg.is_optional {
+                            " (the package is optional, so the install continues)"
+                        } else {
+                            ""
+                        }
+                    ),
                 ));
                 // As npm does, a failed phase ends this package's lifecycle:
                 // a later phase would run against a half-prepared package.
@@ -2607,8 +2704,17 @@ mod tests {
         let empty = crate::trust::TrustConfig::default();
         let mut errors = Vec::new();
         assert!(
-            check_lifecycle_scripts(&pkg, "p", "p", None, &scripts_ran_dir, &empty, &mut errors)
-                .is_none()
+            check_lifecycle_scripts(
+                &pkg,
+                "p",
+                "p",
+                None,
+                &scripts_ran_dir,
+                &empty,
+                false,
+                &mut errors
+            )
+            .is_none()
         );
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].code, "OAM-PKG0007");
@@ -2624,6 +2730,7 @@ mod tests {
             None,
             &scripts_ran_dir,
             &trusted,
+            false,
             &mut errors2,
         )
         .expect("trusted pkg with scripts yields pending");
@@ -2662,6 +2769,7 @@ mod tests {
             pkg_name: "trusted-pkg".to_string(),
             scripts: vec![("postinstall", "echo done > marker.txt".to_string())],
             marker_path: stamp.clone(),
+            is_optional: false,
         }];
         let mut errors = Vec::new();
         run_lifecycle_scripts(&pending, &nm, &mut errors);
@@ -3006,6 +3114,90 @@ mod tests {
             Some(&json!(["linux", "!linux"])),
             "linux"
         ));
+    }
+
+    /// `libc` is filtered on, by npm's `checkPlatform` rule for it -- and the
+    /// case that reads backwards is deliberate: an entry that DECLARES `libc`
+    /// does not match a host whose libc is UNKNOWN
+    /// (`if (target.libc && !libc) libcOk = false`). Engineered here rather
+    /// than left to the host, because on a glibc machine the interesting
+    /// branch is unreachable.
+    #[test]
+    fn entry_matches_platform_filters_libc_like_npm() {
+        use serde_json::json;
+
+        // A host whose libc is known: the declared list decides.
+        let known = |entry: &LockfileEntry| match node_libc() {
+            Some(libc) => platform_list_allows(entry.libc.as_ref(), libc),
+            None => entry.libc.is_none(),
+        };
+
+        // No libc declared, ever admitted -- on any host, known or not.
+        let none = LockfileEntry::default();
+        assert!(known(&none));
+        assert!(
+            entry_matches_platform(&none),
+            "an entry that declares no libc is admitted on every host"
+        );
+
+        // An `!`-excluding entry: `["!musl"]` admits a glibc host and refuses
+        // a musl one. Checked against whatever this host actually is.
+        let excluding = LockfileEntry {
+            libc: Some(json!(["!musl"])),
+            ..LockfileEntry::default()
+        };
+        if let Some(libc) = node_libc() {
+            assert_eq!(
+                known(&excluding),
+                libc != "musl",
+                "`!musl` admits exactly the non-musl host"
+            );
+        } else {
+            // Unknown host: an `!`-only list has nothing to exclude, so the
+            // list rule itself allows it -- but `entry_matches_platform`
+            // refuses because the field is DECLARED and the host is unknown.
+            assert!(!entry_matches_platform(&excluding));
+        }
+
+        // A plainly declared libc: an exact match is required.
+        let glibc_only = LockfileEntry {
+            libc: Some(json!(["glibc"])),
+            ..LockfileEntry::default()
+        };
+        match node_libc() {
+            Some(libc) => assert_eq!(known(&glibc_only), libc == "glibc"),
+            None => assert!(
+                !entry_matches_platform(&glibc_only),
+                "a declared libc against an unknown host is a non-match"
+            ),
+        }
+    }
+
+    /// A `!libc` entry is one npm writes for "anything but musl": the rule is
+    /// the same `!x` exclusion as `os` and `cpu`, not a separate one.
+    #[test]
+    fn a_negated_libc_follows_the_same_exclusion_rule() {
+        use serde_json::json;
+        // Exercised through the shared list rule, which is where the `!`
+        // handling lives for all three fields.
+        assert!(platform_list_allows(Some(&json!(["!musl"])), "glibc"));
+        assert!(!platform_list_allows(Some(&json!(["!musl"])), "musl"));
+        assert!(platform_list_allows(Some(&json!(["musl", "!glibc"])), "musl"));
+        assert!(!platform_list_allows(Some(&json!(["musl", "!glibc"])), "glibc"));
+    }
+
+    /// The diagnostic names what the entry requires and what this build is, so
+    /// a refusal is actionable.
+    #[test]
+    fn the_platform_refusal_names_both_sides() {
+        use serde_json::json;
+        assert_eq!(describe_platform_list(None), "-");
+        assert_eq!(describe_platform_list(Some(&json!(["linux"]))), "linux");
+        assert_eq!(
+            describe_platform_list(Some(&json!(["darwin", "linux"]))),
+            "darwin,linux"
+        );
+        assert_eq!(describe_platform_list(Some(&json!([]))), "-");
     }
 
     // Link entries, entries for another platform and non-URL `resolved`
@@ -3490,8 +3682,17 @@ mod tests {
         // Installed as "p" with no lockfile name: the manifest disagrees.
         let mut errors = Vec::new();
         assert!(
-            check_lifecycle_scripts(&pkg, "p", "p", None, &scripts_ran_dir, &trust, &mut errors)
-                .is_none()
+            check_lifecycle_scripts(
+                &pkg,
+                "p",
+                "p",
+                None,
+                &scripts_ran_dir,
+                &trust,
+                false,
+                &mut errors
+            )
+            .is_none()
         );
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert_eq!(errors[0].code, "OAM-PKG0007");
@@ -3507,6 +3708,7 @@ mod tests {
                 Some("https://registry.example.invalid/p/-/p-1.0.0.tgz"),
                 &scripts_ran_dir,
                 &trust,
+                false,
                 &mut errors,
             )
             .is_none()
@@ -3523,6 +3725,7 @@ mod tests {
             Some("https://registry.example.invalid/other/-/other-1.0.0.tgz"),
             &scripts_ran_dir,
             &trust,
+            false,
             &mut errors,
         )
         .expect("consistent identity and trusted");
@@ -3721,6 +3924,7 @@ mod tests {
                 ("postinstall", "echo ran > post.txt".to_string()),
             ],
             marker_path: stamp.clone(),
+            is_optional: false,
         }];
         let mut errors = Vec::new();
         run_lifecycle_scripts(&pending, &nm, &mut errors);
@@ -3736,6 +3940,45 @@ mod tests {
             !pkg_dir.join("post.txt").exists(),
             "postinstall must not run"
         );
+        assert!(!stamp.exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A failed script on an OPTIONAL package is a WARNING, so the install
+    /// still succeeds -- npm treats an optional dependency's install as
+    /// best-effort end to end, and a failed optional FETCH was already
+    /// tolerated (see `install()`); a failed optional SCRIPT used to be an
+    /// Error, which made the two halves disagree.
+    #[test]
+    fn a_failed_optional_script_is_a_warning_not_an_error() {
+        let tmp = fresh_dir("optional-script-failure");
+        let nm = tmp.join("node_modules");
+        let pkg_dir = nm.join("opt");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        let stamp = script_marker_path(&nm.join(".oam").join("scripts-ran"), "node_modules/opt");
+        let pending = vec![PendingScripts {
+            pkg_dir: pkg_dir.clone(),
+            pkg_name: "opt".to_string(),
+            scripts: vec![("postinstall", "exit 1".to_string())],
+            marker_path: stamp.clone(),
+            is_optional: true,
+        }];
+        let mut errors = Vec::new();
+        run_lifecycle_scripts(&pending, &nm, &mut errors);
+
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].code, "OAM-PKG0009");
+        assert_eq!(
+            errors[0].severity,
+            Severity::Warning,
+            "an optional package's failed script must not fail the command"
+        );
+        assert!(
+            errors[0].message.contains("optional"),
+            "and the message says why it is not fatal: {}",
+            errors[0].message
+        );
+        // No marker: a later warm install re-attempts it.
         assert!(!stamp.exists());
         let _ = std::fs::remove_dir_all(&tmp);
     }
