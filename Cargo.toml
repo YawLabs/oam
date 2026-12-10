@@ -345,6 +345,7 @@ oam_engine = { path = "crates/oam_engine", default-features = false }
 oam_core = { path = "crates/oam_core" }
 oam_diagnostics = { path = "crates/oam_diagnostics" }
 oam_loader = { path = "crates/oam_loader" }
+oam_pkg = { path = "crates/oam_pkg" }
 oam_ts = { path = "crates/oam_ts" }
 oam_mcp = { path = "crates/oam_mcp" }
 

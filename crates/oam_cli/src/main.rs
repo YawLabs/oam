@@ -161,6 +161,28 @@ enum Command {
         #[arg(long, default_value = "false")]
         precompile: bool,
     },
+    /// Remove packages from package.json and the lockfile (npm uninstall).
+    ///
+    /// Drops each name from every dependency section of package.json and from
+    /// the lockfile, prunes the packages nothing depends on any more (without
+    /// re-hoisting, as npm does), and recomputes the dev / optional / peer
+    /// flags. `node_modules` is then reconciled: stale directories and the
+    /// .bin shims of removed packages go.
+    ///
+    /// Refused, with nothing changed, for a workspace or a `file:` link
+    /// dependency -- shapes this transform does not model yet.
+    Remove {
+        /// One or more npm package names.
+        #[arg(required = true)]
+        packages: Vec<String>,
+        /// Change package.json and the lockfile, but do not touch
+        /// node_modules.
+        #[arg(long)]
+        no_install: bool,
+        /// Report what would change, without changing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Manage the trust list for lifecycle scripts.
     ///
     /// oam install skips all lifecycle scripts (preinstall, install, postinstall)
@@ -1587,6 +1609,11 @@ fn dispatch(cli: Cli) -> ExitCode {
             frozen_lockfile,
             precompile,
         } => install_command(*frozen_lockfile, *precompile, cli.json),
+        Command::Remove {
+            packages,
+            no_install,
+            dry_run,
+        } => remove_command(packages, *no_install, *dry_run, cli.json),
         Command::Trust { action } => {
             let code = trust_command(action);
             // A malformed trust file is a queued loader warning (the loader
@@ -2491,9 +2518,218 @@ fn install_command(frozen_lockfile: bool, precompile: bool, json: bool) -> ExitC
     }
 }
 
+/// `oam remove`: drop packages from `package.json` and the lockfile, then
+/// reconcile `node_modules`.
+///
+/// Order matters and is deliberate. Both documents are edited in memory and
+/// written before anything touches `node_modules`, so a project whose
+/// lockfile and manifest disagree with the disk is recoverable with one
+/// `oam install`; the reverse (a pruned tree with the old lockfile) is not.
+/// A refusal from the transform happens before either write.
+fn remove_command(
+    packages: &[String],
+    no_install: bool,
+    dry_run: bool,
+    json: bool,
+) -> ExitCode {
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let project_dir = project_root(&cwd);
+    let manifest_path = project_dir.join("package.json");
+    let lock_path = project_dir.join("package-lock.json");
+
+    let mut manifest = match oam_pkg::manifest::Manifest::read(&manifest_path) {
+        Ok(manifest) => manifest,
+        Err(e) => {
+            render(
+                &Diagnostic::new(
+                    "OAM-PKG0010",
+                    Severity::Error,
+                    Origin::Install,
+                    format!("cannot read {}: {e}", manifest_path.display()),
+                ),
+                json,
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let mut lock = match oam_pkg::lockdoc::LockDoc::read(&lock_path) {
+        Ok(lock) => lock,
+        Err(e) => {
+            render(
+                &Diagnostic::new(
+                    "OAM-PKG0011",
+                    Severity::Error,
+                    Origin::Install,
+                    format!(
+                        "cannot read {}: {e} (run `npm install` to generate one)",
+                        lock_path.display()
+                    ),
+                ),
+                json,
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    // Dry run: do the transform in memory and report, writing nothing.
+    if dry_run {
+        let removal = match oam_pkg::remove::remove(&mut manifest, &mut lock, packages) {
+            Ok(removal) => removal,
+            Err(e) => return remove_failure(&e, json),
+        };
+        report_removal(&removal, json, true);
+        return ExitCode::SUCCESS;
+    }
+
+    let removal = match oam_pkg::remove::remove_and_write(
+        &mut manifest,
+        &mut lock,
+        packages,
+        &manifest_path,
+        &lock_path,
+    ) {
+        Ok(removal) => removal,
+        Err(e) => return remove_failure(&e, json),
+    };
+    report_removal(&removal, json, false);
+
+    // An absent name is a no-op, not a failure: nothing changed, so there is
+    // nothing to reconcile and npm exits 0 here too.
+    if removal.removed.is_empty() {
+        return ExitCode::SUCCESS;
+    }
+
+    if no_install {
+        return ExitCode::SUCCESS;
+    }
+
+    // Reify: `oam install` prunes any package directory the lockfile no
+    // longer names, so this both removes the dropped packages and leaves the
+    // survivors alone. It is the same engine every other command uses, which
+    // is what keeps the tree and the lockfile from drifting.
+    let result = oam_loader::install::install(&project_dir, true, false);
+    report_loader_warnings(json);
+    match result {
+        Ok(outcome) => {
+            let (installed, errors) = match outcome {
+                oam_loader::install::InstallOutcome::Complete(summary) => {
+                    (summary.packages_installed, Vec::new())
+                }
+                oam_loader::install::InstallOutcome::Partial {
+                    installed,
+                    errors,
+                    ..
+                } => (installed, errors),
+            };
+            for d in &errors {
+                render(d, json);
+            }
+            if json {
+                render(
+                    &Diagnostic::new(
+                        "OAM-PKG0000",
+                        Severity::Info,
+                        Origin::Install,
+                        format!("reconciled node_modules: {installed} package(s) present"),
+                    ),
+                    true,
+                );
+            } else {
+                eprintln!("oam remove: reconciled node_modules ({installed} package(s))");
+            }
+
+            // The `.bin` shims of the packages that just went are dangling
+            // links to deleted files -- the shell finds them and then fails.
+            // `link_bins` only ever creates shims, so they are swept here,
+            // on the explicit-removal path where the lockfile is the whole
+            // truth about what should exist.
+            let swept = oam_loader::install::prune_stale_bins(&project_dir);
+            if !swept.is_empty() && !json {
+                eprintln!(
+                    "oam remove: removed {} stale .bin shim(s): {}",
+                    swept.len(),
+                    swept.join(", ")
+                );
+            }
+
+            if errors.iter().any(|d| d.severity == Severity::Error) {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
+        }
+        Err(diagnostics) => {
+            for d in &diagnostics {
+                render(d, json);
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Renders a refused removal. The transform's refusals name a shape the
+/// command cannot model; they are errors, not warnings, because nothing was
+/// changed and the user has to do something else.
+fn remove_failure(e: &oam_pkg::remove::RemoveError, json: bool) -> ExitCode {
+    let message = match e {
+        oam_pkg::remove::RemoveError::Unsupported { what } => {
+            format!("{what}. Nothing was changed.")
+        }
+        other => format!("{other}. Nothing was changed."),
+    };
+    render(
+        &Diagnostic::new("OAM-PKG0012", Severity::Error, Origin::Install, message),
+        json,
+    );
+    ExitCode::FAILURE
+}
+
+/// Reports what a removal did. `dry_run` changes only the wording, so a
+/// reader is never told a file changed when it did not.
+fn report_removal(removal: &oam_pkg::remove::Removal, json: bool, dry_run: bool) {
+    let prefix = if dry_run { "would remove" } else { "removed" };
+    for name in &removal.absent {
+        // Not an error: npm reports this and exits 0.
+        render(
+            &Diagnostic::new(
+                "OAM-PKG0013",
+                Severity::Warning,
+                Origin::Install,
+                format!("{name} is not a dependency of this project; nothing to do"),
+            ),
+            json,
+        );
+    }
+    if json {
+        render(
+            &Diagnostic::new(
+                "OAM-PKG0000",
+                Severity::Info,
+                Origin::Install,
+                format!(
+                    "{prefix} {} package(s), pruned {} entr(ies) from the lockfile",
+                    removal.removed.len(),
+                    removal.pruned.len()
+                ),
+            ),
+            true,
+        );
+    } else {
+        for name in &removal.removed {
+            eprintln!("oam remove: {prefix} {name}");
+        }
+        if !removal.pruned.is_empty() {
+            eprintln!(
+                "oam remove: {} entr(ies) no longer reachable: {}",
+                removal.pruned.len(),
+                removal.pruned.join(", ")
+            );
+        }
+    }
+}
+
 /// `oam trust`: manage the per-project and global lifecycle-script trust list.
-fn trust_command(action: &TrustAction) -> ExitCode {
-    use oam_loader::trust::TrustConfig;
+fn trust_command(action: &TrustAction) -> ExitCode {    use oam_loader::trust::TrustConfig;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let project_dir = project_root(&cwd);
 
@@ -3819,6 +4055,7 @@ const SUBCOMMANDS: &[&str] = &[
     "mcp",
     "serve",
     "install",
+    "remove",
     "trust",
     "compile",
     "cache",

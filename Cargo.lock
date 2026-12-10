@@ -2224,6 +2224,7 @@ dependencies = [
  "oam_engine",
  "oam_loader",
  "oam_mcp",
+ "oam_pkg",
  "oam_ts",
  "reqwest",
  "serde_json",

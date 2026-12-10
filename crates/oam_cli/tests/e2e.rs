@@ -38080,6 +38080,208 @@ fn install_stops_at_the_project_and_never_installs_an_ancestor_lockfile() {
 }
 
 #[test]
+fn remove_drops_the_package_from_the_manifest_and_the_lockfile() {
+    // `oam remove --no-install` edits the two documents and touches no
+    // network and no node_modules, so this runs anywhere.
+    let manifest = write_temp(
+        "remove-basic/package.json",
+        r#"{
+  "name": "remove-basic",
+  "version": "1.0.0",
+  "dependencies": {
+    "ms": "2.1.3",
+    "left-pad": "1.3.0"
+  }
+}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    write_temp(
+        "remove-basic/package-lock.json",
+        r#"{
+  "name": "remove-basic",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "remove-basic",
+      "version": "1.0.0",
+      "dependencies": {
+        "ms": "2.1.3",
+        "left-pad": "1.3.0"
+      }
+    },
+    "node_modules/left-pad": {
+      "version": "1.3.0",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz",
+      "integrity": "sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA==",
+      "license": "WTFPL"
+    },
+    "node_modules/ms": {
+      "version": "2.1.3",
+      "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz",
+      "integrity": "sha512-6FlzubTLZG3J2a/NVCAleEhjzq5oxgHyaCU9yYXvcLsvoVaHJq/s5xXI6/XXP6tz7R9xAOtHnSO/tXtF3WRTlA==",
+      "license": "MIT"
+    }
+  }
+}"#,
+    );
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["remove", "left-pad", "--no-install"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+
+    let manifest_after = std::fs::read_to_string(dir.join("package.json")).unwrap();
+    assert!(
+        !manifest_after.contains("left-pad") && manifest_after.contains("ms"),
+        "package.json should have lost only left-pad: {manifest_after}"
+    );
+    let lock_after = std::fs::read_to_string(dir.join("package-lock.json")).unwrap();
+    assert!(
+        !lock_after.contains("left-pad"),
+        "the lockfile should have lost the package and its entry: {lock_after}"
+    );
+    assert!(
+        lock_after.contains("node_modules/ms"),
+        "the surviving package must stay: {lock_after}"
+    );
+    // --no-install must not have created a tree.
+    assert!(
+        !dir.join("node_modules").exists(),
+        "--no-install must not touch node_modules"
+    );
+}
+
+#[test]
+fn remove_reports_an_absent_name_and_changes_nothing() {
+    let manifest = write_temp(
+        "remove-absent/package.json",
+        r#"{"name":"remove-absent","dependencies":{"ms":"2.1.3"}}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    let lock_text = r#"{
+  "name": "remove-absent",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "remove-absent", "version": "1.0.0", "dependencies": { "ms": "2.1.3" } },
+    "node_modules/ms": { "version": "2.1.3", "resolved": "https://registry.npmjs.org/ms/-/ms-2.1.3.tgz" }
+  }
+}"#;
+    write_temp("remove-absent/package-lock.json", lock_text);
+    let manifest_before = std::fs::read_to_string(dir.join("package.json")).unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["remove", "not-a-dependency", "--no-install"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // npm reports this and exits 0; the warning names the code.
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(
+        stderr.contains("OAM-PKG0013"),
+        "expected the absent-name warning; stderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package.json")).unwrap(),
+        manifest_before,
+        "an absent name must leave package.json byte-identical"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package-lock.json")).unwrap(),
+        lock_text,
+        "an absent name must leave the lockfile byte-identical"
+    );
+}
+
+#[test]
+fn remove_refuses_a_workspace_and_changes_nothing() {
+    let manifest = write_temp(
+        "remove-ws/package.json",
+        r#"{"name":"remove-ws","workspaces":["packages/*"]}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    let lock_text = r#"{
+  "name": "remove-ws",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "remove-ws", "version": "1.0.0", "workspaces": ["packages/*"] },
+    "packages/a": { "name": "a", "version": "1.0.0" }
+  }
+}"#;
+    write_temp("remove-ws/package-lock.json", lock_text);
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["remove", "a", "--no-install"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "a workspace must be refused; stderr: {stderr}");
+    assert!(
+        stderr.contains("OAM-PKG0012") && stderr.contains("workspace"),
+        "the refusal must name the shape; stderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package-lock.json")).unwrap(),
+        lock_text,
+        "a refusal must leave the lockfile untouched"
+    );
+}
+
+#[test]
+fn remove_dry_run_writes_nothing() {
+    let manifest = write_temp(
+        "remove-dry/package.json",
+        r#"{"name":"remove-dry","dependencies":{"ms":"2.1.3"}}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    let lock_text = r#"{
+  "name": "remove-dry",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "remove-dry", "version": "1.0.0", "dependencies": { "ms": "2.1.3" } },
+    "node_modules/ms": { "version": "2.1.3" }
+  }
+}"#;
+    write_temp("remove-dry/package-lock.json", lock_text);
+    let manifest_before = std::fs::read_to_string(dir.join("package.json")).unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["remove", "ms", "--dry-run"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(
+        stderr.contains("would remove"),
+        "a dry run must say so; stderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package.json")).unwrap(),
+        manifest_before,
+        "--dry-run must not write package.json"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package-lock.json")).unwrap(),
+        lock_text,
+        "--dry-run must not write the lockfile"
+    );
+}
+
+#[test]
 fn install_parses_empty_lockfile_v3() {
     // A valid v3 lockfile with no deps should succeed with 0 packages.
     let lockfile = write_temp(

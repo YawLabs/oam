@@ -870,6 +870,22 @@ const KNOWN_CODES: &[(&str, &str)] = &[
         "A lifecycle script you trusted ran and failed. The message names the package and the phase. The install is partial: the package is on disk but its build step did not complete.",
     ),
     (
+        "OAM-PKG0010",
+        "`oam remove` could not read package.json. The message carries the underlying error. Nothing was changed.",
+    ),
+    (
+        "OAM-PKG0011",
+        "`oam remove` could not read or parse package-lock.json. oam writes lockfileVersion 3 only; regenerate with `npm install` on npm 9 or later if the file is missing or from an older npm. Nothing was changed.",
+    ),
+    (
+        "OAM-PKG0012",
+        "`oam remove` refused: the project holds a shape the removal transform does not model -- a workspace, a `file:` link dependency, a lockfile entry that is not a node_modules path, or a lockfile with no root entry. The message names the shape. Nothing was changed, because a workspace member and an orphan are indistinguishable to the reachability walk, and guessing would delete a member.",
+    ),
+    (
+        "OAM-PKG0013",
+        "Warning: `oam remove` was asked for a name that is not a dependency of the project. Nothing was removed and nothing was written; npm reports the same and exits 0. A name that is only a transitive dependency also lands here -- removing it means dropping the edge from whichever package depends on it, which oam does not do yet.",
+    ),
+    (
         "OAM-NATIVE0001",
         "Thrown as an Error's `code` at require() time, not an ODIF diagnostic: native .node addons are disabled by default, because a Node-built addon can deadlock the OS loader inside oam. Set OAM_ENABLE_NATIVE_ADDONS=1 to opt in to oam's N-API support (alpha). Catchable, so `try { require(native) } catch { /* JS fallback */ }` keeps working.",
     ),

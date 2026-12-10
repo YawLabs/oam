@@ -25,6 +25,10 @@ napi = ["oam_engine/napi"]
 oam_engine = { workspace = true, default-features = false }
 oam_diagnostics = { workspace = true }
 oam_loader = { workspace = true }
+# `oam remove` (src/main.rs): the lossless package-lock.json / package.json
+# document layer, the prune + flag recompute, and the refusals for the shapes
+# it does not model.
+oam_pkg = { workspace = true }
 oam_ts = { workspace = true }
 oam_mcp = { workspace = true }
 clap = { workspace = true }

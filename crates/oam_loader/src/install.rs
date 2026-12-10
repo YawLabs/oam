@@ -1306,6 +1306,165 @@ fn create_symlink_entry(
 
 // ── Bin linking ─────────────────────────────────────────────────────────
 
+/// Removes `.bin` shims that no longer belong to any package the lockfile
+/// names, and returns the command names removed.
+///
+/// `link_bins` only ever *creates* shims, so a package removed from the
+/// lockfile leaves its command behind -- a dangling shim pointing at a
+/// deleted file, which is worse than no shim because the shell finds it and
+/// then fails. `oam install` cannot fix this in general: a shim may belong to
+/// a package npm installed and the lockfile still names, and deleting a shim
+/// oam did not create would break a working tree. So this runs only on the
+/// explicit removal path, where the caller knows the lockfile is the whole
+/// truth.
+///
+/// A shim is removed only when BOTH hold:
+///
+/// * no lockfile entry still declares that command name in its `bin` (so a
+///   package that merely changed version keeps its shim), and
+/// * it is **broken or oam-shaped**: on unix a symlink whose target no
+///   longer exists, on Windows a `.cmd` file oam writes. A live symlink oam
+///   did not create -- npm's `.bin` layout on unix, or a hand-made link -- is
+///   left alone, because a removal that prunes something working is worse
+///   than a stale shim.
+///
+/// Removal is best-effort: one that fails is left for the next run.
+///
+/// `pub(crate)`: it takes [`LockfileEntry`], which is not part of this
+/// module's public surface. [`prune_stale_bins`] is the public entry point.
+pub(crate) fn prune_stale_bin_shims(
+    node_modules: &Path,
+    packages: &[(&str, &LockfileEntry)],
+) -> Vec<String> {
+    let bin_dir = node_modules.join(".bin");
+    let Ok(read) = std::fs::read_dir(&bin_dir) else {
+        return Vec::new();
+    };
+
+    // Every command name the lockfile still declares, from the lockfile's own
+    // `bin` field (falling back to the installed package.json, as link_bins
+    // does, so a shim is never dropped for a package that is still there).
+    let mut wanted: HashSet<String> = HashSet::new();
+    for (key, entry) in packages {
+        let dir_name = lockfile_key_package(key);
+        if dir_name.is_none() || key.strip_prefix("node_modules/") != dir_name {
+            continue;
+        }
+        let pkg_dir = node_modules.parent().unwrap_or(node_modules).join(key);
+        let bin_field = match entry.bin.clone() {
+            Some(bin) => bin,
+            None => {
+                let Ok(raw) = std::fs::read_to_string(pkg_dir.join("package.json")) else {
+                    continue;
+                };
+                let Ok(pj) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                    continue;
+                };
+                let Some(bin) = pj.get("bin").cloned() else {
+                    continue;
+                };
+                bin
+            }
+        };
+        let pkg_name: &str = entry.name.as_deref().unwrap_or(*key);
+        match &bin_field {
+            serde_json::Value::String(_) => {
+                if let Some(name) = safe_bin_name(pkg_name) {
+                    wanted.insert(name.to_string());
+                }
+            }
+            serde_json::Value::Object(map) => {
+                for name in map.keys() {
+                    if let Some(name) = safe_bin_name(name) {
+                        wanted.insert(name.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut removed = Vec::new();
+    for item in read.flatten() {
+        let Ok(file_name) = item.file_name().into_string() else {
+            continue;
+        };
+        // A shim is `<name>` on unix and `<name>.cmd` on Windows. npm's
+        // `.ps1` / `.sh` companions and any dot-entry are not ours to remove.
+        let (name, from_cmd) = match file_name.strip_suffix(".cmd") {
+            Some(stem) => (stem, true),
+            None => (file_name.as_str(), false),
+        };
+        if name.is_empty() || name.starts_with('.') {
+            continue;
+        }
+        // `wanted` holds command names as the packages spell them, so a
+        // package whose bin is itself named `foo.cmd` is matched by the full
+        // file name rather than the stripped stem.
+        if wanted.contains(name) || wanted.contains(&file_name) {
+            continue;
+        }
+        let path = item.path();
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        // A directory of that name is not a shim.
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            continue;
+        }
+        // The second condition: only something broken or oam-shaped goes.
+        let removable = if meta.file_type().is_symlink() {
+            // Unix (and a symlinked shim anywhere): the package a shim points
+            // at is gone exactly when the link is broken, so that is the
+            // discriminator. `metadata` follows the link, so an error here is
+            // the missing target. A LIVE link is left alone -- it may be
+            // npm's, or a hand-made one, and pruning something that works is
+            // worse than leaving a stale shim.
+            std::fs::metadata(&path).is_err()
+        } else {
+            // A regular file is only ours on Windows, where oam writes .cmd.
+            cfg!(windows) && from_cmd
+        };
+        if !removable {
+            continue;
+        }
+        let removed_ok = if meta.file_type().is_symlink() {
+            std::fs::remove_file(&path).is_ok() || std::fs::remove_dir(&path).is_ok()
+        } else {
+            std::fs::remove_file(&path).is_ok()
+        };
+        if removed_ok {
+            removed.push(name.to_string());
+        }
+    }
+    removed.sort();
+    removed
+}
+
+/// Removes the `node_modules/.bin` shims a lockfile no longer justifies, for
+/// the explicit-removal path (`oam remove`).
+///
+/// Reads `project_dir/package-lock.json` itself, so a caller does not need
+/// this module's private lockfile types. Returns the command names removed;
+/// an unreadable or unparseable lockfile removes nothing (the caller has
+/// already validated it, and a lockfile that cannot be read names no
+/// packages, which must not be taken as licence to delete every shim).
+///
+/// See [`prune_stale_bin_shims`] for why this is not part of `oam install`.
+pub fn prune_stale_bins(project_dir: &Path) -> Vec<String> {
+    let lockfile_path = project_dir.join("package-lock.json");
+    let Ok(lockfile) = read_lockfile(&lockfile_path) else {
+        return Vec::new();
+    };
+    let packages: Vec<(&str, &LockfileEntry)> = lockfile
+        .packages
+        .iter()
+        .filter(|(key, _)| !key.is_empty())
+        .map(|(key, entry)| (key.as_str(), entry))
+        .collect();
+    prune_stale_bin_shims(&project_dir.join("node_modules"), &packages)
+}
+
 /// Scan installed packages for `bin` entries and create shims in
 /// `node_modules/.bin/`.
 ///
@@ -3076,10 +3235,56 @@ mod tests {
         assert!(verify_integrity(data, "").is_err());
     }
 
+    /// The `.bin` sweep on the removal path: a broken shim goes, a live one
+    /// stays, and a command a surviving package still declares is kept even
+    /// when its shim is broken.
+    ///
+    /// Unix-only: the shims are symlinks, and the discriminator this asserts
+    /// (a broken link) does not exist on Windows, where oam writes `.cmd`.
+    #[cfg(unix)]
+    #[test]
+    fn prune_stale_bin_shims_removes_only_broken_or_unwanted_shims() {
+        let tmp = fresh_dir("stale-bins");
+        let nm = tmp.join("node_modules");
+        let bin = nm.join(".bin");
+        std::fs::create_dir_all(&bin).unwrap();
+
+        // A package that is still installed, and one that is gone.
+        let keeper_dir = nm.join("keeper");
+        std::fs::create_dir_all(&keeper_dir).unwrap();
+        std::fs::write(keeper_dir.join("cli.js"), "").unwrap();
+        let gone_dir = nm.join("gone");
+        std::fs::create_dir_all(&gone_dir).unwrap();
+        std::fs::write(gone_dir.join("cli.js"), "").unwrap();
+
+        // `keeper` still declares its command; `gone`'s command is stale.
+        std::os::unix::fs::symlink("../keeper/cli.js", bin.join("keeper")).unwrap();
+        std::os::unix::fs::symlink("../gone/cli.js", bin.join("stale")).unwrap();
+        // A shim that is still live but belongs to no lockfile entry: kept,
+        // because pruning something that works is worse than a stale shim.
+        std::os::unix::fs::symlink("../keeper/cli.js", bin.join("foreign")).unwrap();
+
+        let entries = vec![(
+            "node_modules/keeper",
+            LockfileEntry {
+                bin: Some(serde_json::json!({ "keeper": "cli.js" })),
+                ..Default::default()
+            },
+        )];
+        let packages: Vec<(&str, &LockfileEntry)> =
+            entries.iter().map(|(k, e)| (*k, e)).collect();
+
+        let removed = prune_stale_bin_shims(&nm, &packages);
+        assert_eq!(removed, ["stale"], "only the broken, unclaimed shim goes");
+        assert!(bin.join("keeper").exists(), "a declared command keeps its shim");
+        assert!(bin.join("foreign").exists(), "a live shim is left alone");
+        assert!(!bin.join("stale").exists(), "a broken shim is removed");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     // npm strips the tarball's first path component whatever it is called.
     #[test]
-    fn extract_tarball_strips_any_root_directory() {
-        let gz = tarball_of(&[
+    fn extract_tarball_strips_any_root_directory() {        let gz = tarball_of(&[
             ("pkg-root/package.json", r#"{"name":"t","version":"1.0.0"}"#),
             ("pkg-root/lib/index.js", "module.exports = 1;\n"),
             ("stray-file-beside-the-root", "ignored"),
