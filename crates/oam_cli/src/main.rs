@@ -3099,7 +3099,7 @@ fn remove_command(
                     Severity::Error,
                     Origin::Install,
                     format!(
-                        "cannot read {}: {e} (run `npm install` to generate one)",
+                        "cannot read {}: {e} (run `oam install` to generate one)",
                         lock_path.display()
                     ),
                 ),

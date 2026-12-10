@@ -58,6 +58,13 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
   source, which the design had left as an unchecked claim). Unsupported keys (`proxy`,
   `cert`/`key`, `strict-ssl`, `username`/`_password`, ...) are reported by name in an
   `OAM-PKG0023` warning rather than ignored silently.
+- **`libc` platform filtering, and optional packages never fail the command.** An entry declaring
+  `libc` no longer installs onto a host whose C library does not match, by npm's
+  `checkPlatform` rule -- including its deliberate case that a package declaring `libc` does not
+  match a host whose libc cannot be determined, so "cannot tell" never becomes "matches". And a
+  failed lifecycle script on an **optional** package is now a warning rather than an error: a
+  failed optional *fetch* was already tolerated, so the two halves disagreed, and an optional
+  dependency whose install script failed failed its own install.
 
 ### Changed
 

@@ -835,7 +835,7 @@ const KNOWN_CODES: &[(&str, &str)] = &[
     ),
     (
         "OAM-PKG0001",
-        "The lockfile could not be read or parsed. If package-lock.json is missing, run `npm install` once to generate it -- oam installs from the lockfile and does not write one.",
+        "The lockfile could not be read or parsed. If package-lock.json is missing, run `oam install` once to generate it (or `npm install`, which writes the same lockfileVersion 3). A file that is present but unreadable is a permissions or truncation problem: `oam install` rewrites it once the name problem is fixed.",
     ),
     (
         "OAM-PKG0002",
@@ -855,7 +855,7 @@ const KNOWN_CODES: &[(&str, &str)] = &[
     ),
     (
         "OAM-PKG0006",
-        "Only --frozen-lockfile mode is supported in this release. `oam install` is the `npm ci` equivalent: it installs exactly what the lockfile says and never changes it.",
+        "Reserved for the frozen-lockfile contract. `oam install` is the `npm ci` equivalent: it installs exactly what the lockfile says. Without `--frozen-lockfile` it also RESOLVES AND WRITES the lockfile when it is missing or its root entry no longer matches package.json (npm's non-CI behaviour); WITH the flag a missing lockfile is OAM-PKG0019 and a stale one is OAM-PKG0020 and nothing is written.",
     ),
     (
         "OAM-PKG0007",
@@ -875,7 +875,7 @@ const KNOWN_CODES: &[(&str, &str)] = &[
     ),
     (
         "OAM-PKG0011",
-        "`oam remove` could not read or parse package-lock.json. oam writes lockfileVersion 3 only; regenerate with `npm install` on npm 9 or later if the file is missing or from an older npm. Nothing was changed.",
+        "`oam remove` or `oam update` could not read or parse package-lock.json. oam writes lockfileVersion 3 only; run `oam install` to generate one, or `npm install` on npm 9 or later for the same version. Nothing was changed.",
     ),
     (
         "OAM-PKG0012",

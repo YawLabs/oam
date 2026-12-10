@@ -1,12 +1,18 @@
-//! Lockfile-driven package installer (MVP: frozen-lockfile mode only).
+//! Lockfile-driven package installer.
 //!
 //! Reads npm's `package-lock.json` v3, downloads tarballs from the resolved
 //! URLs, verifies SRI integrity hashes, extracts into `node_modules`, and
 //! creates `.bin` shims. The `npm ci` counterpart for oam projects: it makes
 //! `node_modules` match the lockfile -- a package whose installed version
 //! differs from the lockfile's is re-extracted, a package the lockfile no
-//! longer names is removed, and an optional entry for another platform
-//! (`os` / `cpu`) is skipped.
+//! longer names is removed, and an entry for another platform
+//! (`os` / `cpu` / `libc`) is skipped or refused by its own optionality.
+//!
+//! `--frozen-lockfile` installs exactly this and refuses a missing or stale
+//! lockfile (`OAM-PKG0019` / `OAM-PKG0020`). Without it, the caller
+//! (`oam install`) RESOLVES AND WRITES the lockfile first when it is missing
+//! or its root entry no longer matches `package.json`, then reifies through
+//! this module -- resolution lives in `oam_pkg`, not here.
 //!
 //! Not `npm ci` yet: workspace `link` entries are not created (skipped with
 //! a warning), nested packages get no `node_modules/.bin` of their own, and
@@ -884,7 +890,7 @@ fn read_lockfile(path: &Path) -> Result<Lockfile, Vec<Diagnostic>> {
         vec![diag(
             "OAM-PKG0001",
             format!(
-                "cannot read {}: {e} (run `npm install` to generate a lockfile)",
+                "cannot read {}: {e} (run `oam install` to generate one)",
                 path.display()
             ),
         )]
