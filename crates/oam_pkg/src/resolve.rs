@@ -157,6 +157,15 @@ pub trait ManifestSource {
     fn packument(&mut self, name: &str) -> Result<Value, ResolveError>;
 }
 
+/// One published version for [`MapSource::publish_full`]: `(version,
+/// dependencies, peers)`, each dependency `(name, range)` and each peer
+/// `(name, range, optional)`.
+pub type VersionRecord<'a> = (
+    &'a str,
+    &'a [(&'a str, &'a str)],
+    &'a [(&'a str, &'a str, bool)],
+);
+
 /// A source backed by a map, for tests and for a caller that already fetched
 /// what it needs.
 #[derive(Debug, Default)]
@@ -188,7 +197,7 @@ impl MapSource {
         // annotation is load-bearing -- `&[]` alone infers the wrong element
         // type and `publish_full` refuses it.
         let no_peers: &[(&str, &str, bool)] = &[];
-        let shared: Vec<(&str, &[(&str, &str)], &[(&str, &str, bool)])> = versions
+        let shared: Vec<VersionRecord<'_>> = versions
             .iter()
             .map(|(version, deps)| (*version, *deps, no_peers))
             .collect();
@@ -201,11 +210,7 @@ impl MapSource {
     /// `{"react": "^18"}` in `peerDependencies` plus
     /// `{"react": {"optional": true}}` in `peerDependenciesMeta`), so a test
     /// can express both peer kinds and the resolver cannot special-case one.
-    pub fn publish_full(
-        &mut self,
-        name: &str,
-        versions: &[(&str, &[(&str, &str)], &[(&str, &str, bool)])],
-    ) -> &mut Self {
+    pub fn publish_full(&mut self, name: &str, versions: &[VersionRecord<'_>]) -> &mut Self {
         let mut map = serde_json::Map::new();
         for (version, deps, peers) in versions {
             let mut manifest = serde_json::Map::new();
@@ -479,10 +484,7 @@ impl Tree {
             if let Some(&child) = self.nodes[node].children.get(name) {
                 return Some(child);
             }
-            match self.nodes[node].parent {
-                Some(parent) => node = parent,
-                None => return None,
-            }
+            node = self.nodes[node].parent?;
         }
     }
 }
@@ -1383,9 +1385,12 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A version without peers, for [`source`]: `(version, dependencies)`.
+    type PlainVersion<'a> = (&'a str, &'a [(&'a str, &'a str)]);
+
     /// A source with the given packages, each a list of
     /// `(version, dependencies)`.
-    fn source(packages: &[(&str, &[(&str, &[(&str, &str)])])]) -> MapSource {
+    fn source(packages: &[(&str, &[PlainVersion<'_>])]) -> MapSource {
         let mut source = MapSource::new();
         for (name, versions) in packages {
             source.publish(name, versions);
@@ -1937,9 +1942,7 @@ mod tests {
     /// A source built from full version records, so a package can declare
     /// peers (required or optional). The `publish` helper above cannot, which
     /// is why every peer test uses this one.
-    fn peer_source(
-        packages: &[(&str, &[(&str, &[(&str, &str)], &[(&str, &str, bool)])])],
-    ) -> MapSource {
+    fn peer_source(packages: &[(&str, &[VersionRecord<'_>])]) -> MapSource {
         let mut source = MapSource::new();
         for (name, versions) in packages {
             source.publish_full(name, versions);

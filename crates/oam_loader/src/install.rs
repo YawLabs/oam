@@ -1986,6 +1986,7 @@ fn script_marker_path(scripts_ran_dir: &Path, key: &str) -> PathBuf {
 /// manifest's own `name` is `declared_name`, and a registry `resolved` URL
 /// carries that same name. Otherwise an `OAM-PKG0007` warning says so and the
 /// scripts are skipped whatever the trust list holds.
+#[allow(clippy::too_many_arguments)]
 fn check_lifecycle_scripts(
     dest: &Path,
     key: &str,
