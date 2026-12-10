@@ -14,13 +14,23 @@ thiserror = { workspace = true }
 # git repository, a git URL and a remote tarball apart in terms of
 # `new URL(...)`. Already in the graph (reqwest, oam_core).
 url = { workspace = true }
+# The registry client (src/registry.rs): a packument fetch through the client
+# `oam install` already builds, gzip-decoded per request. All three are
+# existing workspace dependencies of oam_loader, so this adds no new package
+# to the build -- but it does mean oam_pkg is no longer a purely offline
+# crate: it does network I/O as well as file I/O.
+reqwest = { workspace = true }
+tokio = { workspace = true }
+flate2 = { workspace = true }
 
 [dev-dependencies]
 # The differential tests read the checked-in oracle tables (tests/fixtures).
 serde_json = { workspace = true }
-# The integration test proves `pick` reads the packument shape a real registry
-# serves, by picking against a live in-process one instead of a hand-written
-# JSON blob. Test-only: nothing in the oam binary links it.
+# The integration tests prove `pick` and the registry client read the shape a
+# real registry serves, by running against a live in-process one instead of a
+# hand-written JSON blob. Test-only: nothing in the oam binary links it.
+# `reqwest` and `tokio` are NOT repeated here: they are regular dependencies
+# above, and a test target already sees those.
 oam_test_registry = { path = "../oam_test_registry" }
 
 [lints.clippy]

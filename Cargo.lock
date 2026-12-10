@@ -2409,9 +2409,12 @@ dependencies = [
 name = "oam_pkg"
 version = "0.23.1"
 dependencies = [
+ "flate2",
  "oam_test_registry",
+ "reqwest",
  "serde_json",
  "thiserror 2.0.18",
+ "tokio",
  "url",
 ]
 

@@ -26,9 +26,19 @@
 //!   URL, a path) is, as npm-package-arg classifies it, and npm's
 //!   package-name rules.
 //!
-//! Nothing here talks to a registry, resolves a version or touches
-//! `node_modules`; those are the resolver's and the reifier's jobs, built on
-//! top of these pieces.
+//! And the two pieces that turn a name into a version:
+//!
+//! * [`registry`] -- fetching a packument over HTTP and decoding it. The one
+//!   part of this crate that does network I/O, and it does no more than that:
+//!   it is handed a client, it fetches, it parses.
+//! * [`pick`] -- choosing which published version a spec names, as
+//!   npm-pick-manifest does.
+//! * [`remove`] -- dropping a package from both documents: the root edges,
+//!   the now-unreachable nodes, and the recomputed flags.
+//!
+//! What is NOT here: placement. Deciding *where* in a `node_modules` tree a
+//! package goes, and writing the lockfile entry for it, is the resolver's job
+//! and is built on top of these pieces. Nothing here touches `node_modules`.
 
 #![forbid(unsafe_code)]
 
@@ -38,6 +48,7 @@ pub mod json;
 pub mod lockdoc;
 pub mod manifest;
 pub mod pick;
+pub mod registry;
 pub mod remove;
 pub mod semver;
 pub mod spec;
