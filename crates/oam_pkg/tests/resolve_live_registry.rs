@@ -186,8 +186,8 @@ fn the_read_path_produces_a_lockfile_that_round_trips() {
         is_top: true,
         flags: EntryFlags::default(),
     });
-    lock.insert_value("", &serde_json::Value::Object(root_entry))
-        .expect("the root entry is insertable");
+    lock.set_value("", &serde_json::Value::Object(root_entry))
+        .expect("the root entry is writable");
 
     let mut placed = 0;
     for key in &keys {
@@ -213,8 +213,8 @@ fn the_read_path_produces_a_lockfile_that_round_trips() {
             is_top: false,
             flags,
         });
-        lock.insert_value(key, &serde_json::Value::Object(written))
-            .unwrap_or_else(|e| panic!("{key} is insertable: {e}"));
+        lock.set_value(key, &serde_json::Value::Object(written))
+            .unwrap_or_else(|e| panic!("{key} is writable: {e}"));
         placed += 1;
     }
     assert!(placed >= 3, "the three packages are all recorded");
@@ -270,6 +270,81 @@ fn a_second_run_reuses_the_pinned_version() {
         second.nodes[index].version.normalized(),
         "1.2.0",
         "the pin decides, not the newest version"
+    );
+}
+
+/// `oam update` end to end over the real registry client: an old pin that
+/// still satisfies is dropped for the named package and kept for the others,
+/// and the change report names what moved.
+///
+/// This is the integration proof for the whole update seam: `update::pins`
+/// drops the pin, `resolve` re-picks the newest satisfying version through
+/// `pick` and the HTTP client, and `update::changes` reports it by comparing
+/// the lockfile it read against the tree it got. Each piece has its own
+/// tests; only here do they run against one another.
+#[test]
+fn update_re_picks_only_the_named_package_and_reports_it() {
+    let (_fake, registry, rt) = start();
+
+    // A lockfile holding left-pad 1.2.0: it satisfies ^1.2.0 (so a plain
+    // install would Keep it) but 1.3.0 is also published (so an update moves
+    // it). `@acme/cli` is pinned the same way, to prove an update of
+    // `left-pad` leaves it alone.
+    let lock = LockDoc::parse(
+        br#"{"lockfileVersion":3,"packages":{
+            "":{"name":"fixture-add","version":"1.0.0",
+                 "dependencies":{"left-pad":"^1.2.0","@acme/cli":"^2.0.0"}},
+            "node_modules/left-pad":{"version":"1.2.0"},
+            "node_modules/@acme/cli":{"version":"2.0.0"}}}"#,
+    )
+    .expect("a lockfile");
+
+    let root = RootManifest {
+        name: Some("fixture-add".to_owned()),
+        version: Some("1.0.0".to_owned()),
+        dependencies: vec![
+            ("left-pad".to_owned(), "^1.2.0".to_owned()),
+            ("@acme/cli".to_owned(), "^2.0.0".to_owned()),
+        ],
+        ..Default::default()
+    };
+
+    // Update only `left-pad`: its pin is dropped, `@acme/cli`'s survives.
+    let named = vec!["left-pad".to_owned()];
+    let pins = oam_pkg::update::pins(&lock, &named);
+    assert!(
+        pins.iter().all(|(name, _)| name != "left-pad"),
+        "left-pad's pin is dropped: {pins:?}"
+    );
+    assert!(
+        pins.iter().any(|(name, v)| name == "@acme/cli" && v == "2.0.0"),
+        "@acme/cli's pin survives: {pins:?}"
+    );
+
+    let mut source = RegistrySource::new(&registry, &rt);
+    let tree = resolve(&root, &mut source, &EngineEnv::none(), &pins, &[]).expect("update resolve");
+
+    let index = tree.at_key("node_modules/left-pad").expect("left-pad placed");
+    assert_eq!(
+        tree.nodes[index].version.normalized(),
+        "1.3.0",
+        "the newest version the ^1.2.0 range allows"
+    );
+    let index = tree.at_key("node_modules/@acme/cli").expect("@acme/cli placed");
+    assert_eq!(
+        tree.nodes[index].version.normalized(),
+        "2.0.0",
+        "an un-named package keeps its pinned version"
+    );
+
+    // The report names exactly the move.
+    let report = oam_pkg::update::changes(&lock, &tree);
+    let left_pad: Vec<_> = report.iter().filter(|c| c.name == "left-pad").collect();
+    assert_eq!(left_pad.len(), 1, "one change for left-pad: {report:?}");
+    assert_eq!(left_pad[0].describe(), "left-pad 1.2.0 -> 1.3.0");
+    assert!(
+        report.iter().all(|c| c.name != "@acme/cli"),
+        "@acme/cli did not move, so it is not reported: {report:?}"
     );
 }
 

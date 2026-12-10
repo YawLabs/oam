@@ -131,8 +131,9 @@ pub struct EntryInput<'a> {
 /// writing through [`crate::lockdoc`] gets npm's canonical order, and the
 /// lockfile's own writer sorts every object at serialization time.
 ///
-/// The result is what [`crate::lockdoc::LockDoc::insert_value`] takes, so a
-/// caller can hand it straight over.
+/// The result is what [`crate::lockdoc::LockDoc::set_value`] takes, so a
+/// caller can hand it straight over -- including the root entry, which
+/// `set_value` accepts and `insert_value` does not.
 pub fn entry(input: &EntryInput<'_>) -> Map<String, Value> {
     let mut meta = Map::new();
 

@@ -46991,7 +46991,8 @@
     // Kept in step with the Rust SUBCOMMANDS (crates/oam_cli/src/main.rs):
     // a name missing here gets the `run <name> ...` rewrite and dies of
     // "cannot read .../<name>" instead of dispatching -- `cache` shipped
-    // that way, and `update` would have (self-update's visible alias).
+    // that way, and `update` would have (now a dependency command of its own;
+    // it was self-update's visible alias when this note was written).
     const OAM_SUBCOMMANDS = new Set([
       "run", "test", "repl", "check", "daemon", "mcp", "serve",
       "install", "remove", "add", "trust", "compile", "cache", "self-update", "update",

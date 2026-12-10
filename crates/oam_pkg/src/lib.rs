@@ -37,6 +37,10 @@
 //!   npm's `metaFromNode` does.
 //! * [`remove`] -- dropping a package from both documents: the root edges,
 //!   the now-unreachable nodes, and the recomputed flags.
+//! * [`update`] -- re-resolving inside the ranges `package.json` already
+//!   declares: which pins to drop, and what moved. No algorithm of its own --
+//!   an update is an install with the pins for the named packages dropped, so
+//!   the resolver re-picks exactly those and leaves the rest alone.
 //! * [`resolve`] -- npm's hoisting algorithm: which package goes at which
 //!   depth in the `node_modules` tree. It plans a tree and never touches the
 //!   disk.
@@ -70,3 +74,4 @@ pub mod resolve;
 pub mod save;
 pub mod semver;
 pub mod spec;
+pub mod update;

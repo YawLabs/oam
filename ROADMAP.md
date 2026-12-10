@@ -105,6 +105,6 @@ macOS perf tuning. Never cut: the Windows gate
 conformance dashboard, semver gates.
 
 `oam install` is no longer in the cut order: it is the reify engine every
-package command goes through (`oam remove` today; `oam add` and `oam update`
-next), so cutting it would leave oam's own package management with no way to
-put files on disk.
+package command goes through (`oam remove`, `oam add` and `oam update`), so
+cutting it would leave oam's own package management with no way to put files
+on disk.

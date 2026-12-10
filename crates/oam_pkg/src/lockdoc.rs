@@ -906,6 +906,21 @@ impl LockDoc {
         Ok(())
     }
 
+    /// The key rule [`Self::set_value`] enforces: the root key, or a package
+    /// path, and -- unlike [`Self::check_insertable`] -- an entry may already
+    /// be there, because `set_value` replaces.
+    fn check_settable(&self, key: &str) -> Result<(), LockError> {
+        if key.is_empty() {
+            return Ok(()); // the root entry, `packages[""]`
+        }
+        if package_name_of_key(key).is_none() {
+            return Err(LockError::InvalidKey {
+                key: key.to_string(),
+            });
+        }
+        Ok(())
+    }
+
     /// Adds an empty entry under `key`, at the key's canonical position in
     /// `packages`, and returns it for filling in.
     ///
@@ -935,6 +950,47 @@ impl LockDoc {
         let index = canonical_position(packages, key, true)?;
         packages.insert_at(index, key, node);
         self.entry_mut_or_insert(key)
+    }
+
+    /// Writes `entry` under `key`, replacing any entry already there, with
+    /// keys in canonical order at every depth.
+    ///
+    /// This is the write the package commands need, and it is deliberately
+    /// more permissive than [`Self::insert_value`] in the two ways a
+    /// read-modify-write of a whole lockfile needs:
+    ///
+    /// * `key` may be the ROOT key (`""`), which [`Self::insert_value`]
+    ///   refuses -- the root is not a `node_modules/<name>` path, and the
+    ///   `insert`-family's key rule is about package entries. The root is
+    ///   placed first, where npm writes it.
+    /// * An entry already under `key` is REPLACED rather than refused. Every
+    ///   rewrite of a lockfile starts from the lockfile it read, so the keys
+    ///   it writes are almost always already present; requiring a caller to
+    ///   delete them first would just move the same work into the caller and
+    ///   invite a window where the lockfile is half-edited.
+    ///
+    /// `entry` must be a JSON object, and the key must be one the lockfile
+    /// can hold. Nothing is written on any error.
+    pub fn set_value(
+        &mut self,
+        key: &str,
+        entry: &serde_json::Value,
+    ) -> Result<(), LockError> {
+        // `check_settable`, not `check_insertable`: this method replaces, so
+        // an existing entry is fine, and the root key is a legal target.
+        self.check_settable(key)?;
+        if !entry.is_object() {
+            return Err(LockError::EntryNotAnObject {
+                key: key.to_string(),
+            });
+        }
+        let node = canonical_node(entry)?;
+        let packages = self.packages_mut()?;
+        let index = canonical_position(packages, key, true)?;
+        // `insert_at` removes any member already under `key` first, so this
+        // is the replace.
+        packages.insert_at(index, key, node);
+        Ok(())
     }
 
     /// Removes the entry under `key`. Returns whether there was one.
@@ -1105,6 +1161,53 @@ mod tests {
             Err(LockError::Unsortable(_))
         ));
         assert_eq!(text(&lock), SMALL);
+    }
+
+    /// `set_value` is the write a package command uses: it accepts the ROOT
+    /// key (which `insert_value` refuses -- the root is not a
+    /// `node_modules/<name>` path) and REPLACES an entry already there (which
+    /// `insert_value` refuses -- every lockfile rewrite starts from the file
+    /// it just read, so its keys are almost always present). The two of those
+    /// together are why a whole-lockfile write cannot go through `insert`:
+    /// with `insert_value`, `write_lockfile_from_tree` would fail on the root
+    /// AND on every surviving package.
+    #[test]
+    fn set_value_writes_the_root_and_replaces() {
+        let mut lock = LockDoc::new(Style::npm_default());
+
+        // The root key: refused by insert_value, accepted here, and placed
+        // first -- npm writes the root before any package entry.
+        assert!(matches!(
+            lock.insert_value("", &json!({"name": "x"})),
+            Err(LockError::InvalidKey { .. })
+        ));
+        lock.set_value("", &json!({"name": "x", "version": "1.0.0"}))
+            .expect("the root is settable");
+        assert_eq!(lock.keys().next(), Some(""));
+        assert_eq!(lock.root().and_then(|r| r.name()), Some("x"));
+
+        // A package entry, then a replace of it: no `EntryExists` refusal.
+        lock.set_value("node_modules/ms", &json!({"version": "2.1.2"}))
+            .expect("a new package entry");
+        lock.set_value("node_modules/ms", &json!({"version": "2.1.3"}))
+            .expect("an existing entry is replaced, not refused");
+        assert_eq!(lock.get("node_modules/ms").and_then(|e| e.version()), Some("2.1.3"));
+
+        // The strict refusals still stand, so this is not a hole in the key
+        // rule -- only the root and the already-there case are relaxed.
+        assert!(matches!(
+            lock.set_value("local", &json!({})),
+            Err(LockError::InvalidKey { .. })
+        ));
+        assert!(matches!(
+            lock.set_value("node_modules/a", &json!("1.0.0")),
+            Err(LockError::EntryNotAnObject { .. })
+        ));
+        // A non-ASCII key has no proven place in the order.
+        assert!(matches!(
+            lock.set_value("node_modules/caf\u{e9}", &json!({})),
+            Err(LockError::Unsortable(_))
+        ));
     }
 
     #[test]

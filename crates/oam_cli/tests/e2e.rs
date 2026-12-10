@@ -38589,9 +38589,122 @@ fn remove_dry_run_writes_nothing() {
     );
 }
 
+// -- oam update ---------------------------------------------------------
+
+/// `oam update` needs a lockfile: it re-resolves from the one it holds, so
+/// without one there is nothing to keep and nothing to move. The refusal
+/// names the fix (`oam install`) and touches no network.
 #[test]
-fn install_parses_empty_lockfile_v3() {
-    // A valid v3 lockfile with no deps should succeed with 0 packages.
+fn update_without_a_lockfile_names_install() {
+    let manifest = write_temp("update-nolock/package.json", r#"{"name":"update-nolock"}"#);
+    let dir = manifest.parent().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["update", "--no-install"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "a missing lockfile must fail: {stderr}");
+    assert!(
+        stderr.contains("OAM-PKG0021") && stderr.contains("oam install"),
+        "the refusal names the fix; stderr: {stderr}"
+    );
+    assert!(
+        !dir.join("package-lock.json").exists(),
+        "a refused update must not create a lockfile"
+    );
+}
+
+/// A name that is not a dependency is a warning, not a failure -- and it
+/// changes nothing. npm reports the same and exits 0.
+///
+/// Deliberately a project with NO dependencies: that takes the no-network
+/// branch of the command (nothing to fetch), so the absent-name reporting is
+/// asserted without a registry.
+#[test]
+fn update_reports_an_absent_name_and_changes_nothing() {
+    let manifest = write_temp(
+        "update-absent/package.json",
+        r#"{"name":"update-absent","version":"1.0.0"}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    let lock_text = r#"{
+  "name": "update-absent",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "update-absent", "version": "1.0.0" }
+  }
+}"#;
+    write_temp("update-absent/package-lock.json", lock_text);
+    let manifest_before = std::fs::read_to_string(dir.join("package.json")).unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["update", "left-pad", "--no-install"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "an absent name is not fatal: {stderr}");
+    assert!(
+        stderr.contains("OAM-PKG0013") && stderr.contains("left-pad"),
+        "the warning names the name; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("nothing to update"),
+        "and it says it stopped rather than resolving: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package.json")).unwrap(),
+        manifest_before,
+        "an absent name must leave package.json byte-identical"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package-lock.json")).unwrap(),
+        lock_text,
+        "an absent name must leave the lockfile byte-identical"
+    );
+}
+
+/// An empty project: nothing to resolve and nothing to fetch, so this runs
+/// with no registry. The root entry is rewritten to mirror the manifest, and
+/// `--dry-run` writes nothing.
+#[test]
+fn update_dry_run_on_an_empty_project_writes_nothing() {
+    let manifest = write_temp(
+        "update-empty/package.json",
+        r#"{"name":"update-empty","version":"1.0.0"}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    let lock_text = r#"{
+  "name": "update-empty",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "update-empty", "version": "1.0.0" }
+  }
+}"#;
+    write_temp("update-empty/package-lock.json", lock_text);
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["update", "--dry-run", "--no-install"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package-lock.json")).unwrap(),
+        lock_text,
+        "--dry-run must not write the lockfile"
+    );
+}
+
+#[test]
+fn install_parses_empty_lockfile_v3() {    // A valid v3 lockfile with no deps should succeed with 0 packages.
     let lockfile = write_temp(
         "install-empty/package-lock.json",
         r#"{
@@ -44174,12 +44287,13 @@ fn node_flag_lift_refusals_stay_refusals() {
     );
 }
 
-/// `oam update` is `self-update`'s visible alias, and a REAL subcommand at
+/// `oam update` is the dependency-upgrade command, and a REAL subcommand at
 /// every layer that decides what a first bare token means. Three copies of
 /// that list exist, and each has bitten separately:
 ///
-///  - clap (the alias itself). Without it the word was refused outright --
-///    "unrecognized subcommand 'update'", exit 2 (measured on main).
+///  - clap. It used to be `self-update`'s visible alias; it is now its own
+///    `Command::Update`, so `oam update --help` prints the UPDATE help, not
+///    self-update's.
 ///  - `SUBCOMMANDS` (crates/oam_cli/src/main.rs): the bare-script dispatch
 ///    and space_form_hint read only this list, so a fold missing here makes a
 ///    cwd FILE named `update` win over the subcommand, or `--allow-env
@@ -44187,15 +44301,19 @@ fn node_flag_lift_refusals_stay_refusals() {
 ///  - `OAM_SUBCOMMANDS` (js/node_compat.js): the self-spawn rewrite's own
 ///    copy, which had ALREADY drifted once -- `cache` was missing from it
 ///    since it shipped, so `spawnSync(process.execPath, ['cache', 'info'])`
-///    died of "cannot read .../cache" instead of dispatching (measured;
-///    fixed alongside this alias).
+///    died of "cannot read .../cache" instead of dispatching (measured).
 ///
-/// The tag `notatag` is refused by the self-update code itself (exit 1, "is
-/// not a release tag") BEFORE any network or file is touched, so dispatch can
-/// be asserted without updating anything: a run that never reached that code
-/// (clap exit 2, the hint's exit 9, a script dispatch) cannot print it.
+/// Two things are asserted that only this flip makes observable:
+///
+///  * the old meaning is REFUSED with a hint, not silently re-interpreted --
+///    `oam update --version vX` used to download a release, and now prints
+///    OAM-PKG0022 naming `oam self-update` (exit 2).
+///  * `oam self-update` still runs its own code: `--version notatag` is
+///    refused (exit 1, "is not a release tag") BEFORE any network or file is
+///    touched, which is what proves dispatch reached self-update and not a
+///    script or a clap usage error.
 #[test]
-fn update_alias_is_a_real_subcommand_at_every_dispatch_layer() {
+fn update_is_a_real_subcommand_and_self_update_kept_its_own() {
     // The shadow: a cwd FILE named `update` that must LOSE to the subcommand
     // (bare-script dispatch) and never run. It prints loudly if it is.
     let shadow = write_temp("update-shadow/update", "console.log('SHADOW_SCRIPT_RAN');");
@@ -44219,8 +44337,9 @@ fn update_alias_is_a_real_subcommand_at_every_dispatch_layer() {
         )
     };
 
-    // Layer 1: clap dispatches the alias to self-update -- from a cwd whose
-    // file named `update` would win if the SUBCOMMANDS fold were missing.
+    // Layer 1: clap dispatches `update` to the dependency command -- from a
+    // cwd whose file named `update` would win if the SUBCOMMANDS fold were
+    // missing. The help text is the update command's, not self-update's.
     let out = run(&["update", "--help"], &shadow_dir);
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(
@@ -44229,21 +44348,45 @@ fn update_alias_is_a_real_subcommand_at_every_dispatch_layer() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(
-        stdout.contains("Update oam in place"),
-        "self-update's help, not a script run: {stdout}"
+        stdout.contains("newest version their ranges already allow"),
+        "the dependency-update help, not self-update's: {stdout}"
+    );
+    assert!(
+        !stdout.contains("Update oam in place"),
+        "self-update's help must not answer `oam update`: {stdout}"
     );
     assert!(
         !stdout.contains("SHADOW_SCRIPT_RAN"),
         "the cwd file named `update` must not win the dispatch: {stdout}"
     );
-    // And the alias is VISIBLE: help lists it beside the canonical name.
+    // And it is no longer an ALIAS: `oam --help` lists it as a command, and
+    // the self-update row carries no alias.
     let out = run(&["--help"], &clean);
+    let help = String::from_utf8_lossy(&out.stdout);
     assert!(
-        String::from_utf8_lossy(&out.stdout).contains("[aliases: update]"),
-        "the alias must show in `oam --help`"
+        !help.contains("[aliases: update]"),
+        "`update` is a subcommand now, not self-update's alias: {help}"
     );
-    // The code under the alias really runs: its own refusal, not clap's.
+
+    // The retired meaning is refused with a hint naming the canonical
+    // spelling -- the point of intercepting before clap.
     let out = run(&["update", "--version", "notatag"], &shadow_dir);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "a clap usage-error exit, not a self-update attempt: {stderr}"
+    );
+    assert!(stderr.contains("OAM-PKG0022"), "{stderr}");
+    assert!(stderr.contains("oam self-update"), "{stderr}");
+    assert!(
+        !stderr.contains("is not a release tag"),
+        "the old meaning must NOT run: {stderr}"
+    );
+
+    // `oam self-update` still dispatches to its own code: its refusal, not
+    // clap's, and not the redirect.
+    let out = run(&["self-update", "--version", "notatag"], &shadow_dir);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(
         out.status.code(),
@@ -44251,24 +44394,31 @@ fn update_alias_is_a_real_subcommand_at_every_dispatch_layer() {
         "the self-update code refuses it, not clap: {stderr}"
     );
     assert!(stderr.contains("is not a release tag"), "{stderr}");
+    assert!(!stderr.contains("OAM-PKG0022"), "{stderr}");
 
     // Layer 2: the SUBCOMMANDS fold, isolated in a dir WITHOUT an `update`
     // file -- bare `--allow-env` takes the next token as its list unless it
-    // is a subcommand, so exit 9 with the space-form hint here would mean the
-    // fold is missing even though clap accepts the alias.
-    let out = run(&["--allow-env", "update", "--version", "notatag"], &clean);
+    // is a subcommand, so a space-form hint here would mean the fold is
+    // missing even though clap accepts the subcommand. `--help` (not
+    // `--version`) is the token used on purpose: a `--version` would trip the
+    // redirect above and exit 2 whatever SUBCOMMANDS held, which would make
+    // this layer pass without testing the fold at all.
+    let out = run(&["--allow-env", "update", "--help"], &clean);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert_eq!(
-        out.status.code(),
-        Some(1),
-        "hint exit 9 = `update` missing from SUBCOMMANDS: {stderr}"
+    assert!(
+        out.status.success(),
+        "bare --allow-env must NOT read `update` as its list: {stderr}"
     );
-    assert!(stderr.contains("is not a release tag"), "{stderr}");
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("newest version their ranges already allow"),
+        "the update subcommand must dispatch: {}",
+        String::from_utf8_lossy(&out.stdout)
+    );
     assert!(!stderr.contains("takes its list with '='"), "{stderr}");
 
     // Layer 3: the self-spawn rewrite's own copy. Both names it has to know:
-    // `update` (new) and `cache` (missing since it shipped -- the drift this
-    // third list invites).
+    // `update` (a subcommand) and `cache` (missing since it shipped -- the
+    // drift this third list invites).
     let probe = write_temp(
         "update-selfspawn.mjs",
         "import { spawnSync } from 'node:child_process';\n\
@@ -44290,8 +44440,8 @@ fn update_alias_is_a_real_subcommand_at_every_dispatch_layer() {
         String::from_utf8_lossy(&out.stderr)
     );
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("UPDATE_EXIT=1"), "{stdout}");
-    assert!(stdout.contains("is not a release tag"), "{stdout}");
+    assert!(stdout.contains("UPDATE_EXIT=2"), "{stdout}");
+    assert!(stdout.contains("OAM-PKG0022"), "{stdout}");
     assert!(stdout.contains("CACHE_EXIT=0"), "{stdout}");
     assert!(stdout.contains("path:"), "{stdout}");
 }

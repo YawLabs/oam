@@ -883,7 +883,7 @@ const KNOWN_CODES: &[(&str, &str)] = &[
     ),
     (
         "OAM-PKG0013",
-        "Warning: `oam remove` was asked for a name that is not a dependency of the project. Nothing was removed and nothing was written; npm reports the same and exits 0. A name that is only a transitive dependency also lands here -- removing it means dropping the edge from whichever package depends on it, which oam does not do yet.",
+        "Warning: `oam remove` or `oam update` was asked for a name that is not a dependency of the project. Nothing was removed or updated and nothing was written; npm reports the same and exits 0. A name that is only a transitive dependency also lands here -- removing it means dropping the edge from whichever package depends on it, and updating it means re-resolving the edge from whichever package depends on it, neither of which oam does by name yet.",
     ),
     (
         "OAM-PKG0014",
@@ -912,6 +912,14 @@ const KNOWN_CODES: &[(&str, &str)] = &[
     (
         "OAM-PKG0020",
         "`oam install --frozen-lockfile` was given but the lockfile no longer matches package.json -- a dependency was added, removed, or its range changed. The message names the difference. This is the CI contract: a frozen install must fail rather than rewrite the lockfile. Run `oam install` without the flag, then commit the updated lockfile.",
+    ),
+    (
+        "OAM-PKG0021",
+        "`oam update` could not read package-lock.json. An update re-resolves from the lockfile it holds, so it has nothing to keep without one. Run `oam install` once to create a lockfile, then `oam update`. Nothing was changed.",
+    ),
+    (
+        "OAM-PKG0022",
+        "`oam update --version` (or `--version=<tag>`) was given. `oam update` updates the project's dependencies inside the ranges package.json declares and never edits package.json or moves the binary; the flag that updates the oam binary belongs to `oam self-update`, which `oam update` used to alias. Re-run it as `oam self-update --version <tag>`. Nothing was changed.",
     ),
     (
         "OAM-NATIVE0001",
