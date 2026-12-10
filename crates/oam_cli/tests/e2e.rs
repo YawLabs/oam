@@ -38703,8 +38703,9 @@ fn update_dry_run_on_an_empty_project_writes_nothing() {
     );
 }
 
+/// A valid v3 lockfile with no deps should succeed with 0 packages.
 #[test]
-fn install_parses_empty_lockfile_v3() {    // A valid v3 lockfile with no deps should succeed with 0 packages.
+fn install_parses_empty_lockfile_v3() {
     let lockfile = write_temp(
         "install-empty/package-lock.json",
         r#"{

@@ -65,6 +65,15 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
   failed lifecycle script on an **optional** package is now a warning rather than an error: a
   failed optional *fetch* was already tolerated, so the two halves disagreed, and an optional
   dependency whose install script failed failed its own install.
+- **A content-addressed tarball cache.** A downloaded package tarball is kept under the cache
+  directory keyed by the integrity hash the lockfile records, so a second install of the same
+  version -- across projects, or after `rm -rf node_modules` -- downloads nothing. Every read
+  re-hashes the bytes against the file's own name and treats a mismatch as a miss (deleting it),
+  because the cache is a shared cross-run location and a name is not proof. The bytes are
+  verified before they are stored, so a registry that served something other than the integrity
+  it promised cannot land under a name it does not match. `oam cache info` reports it and
+  `oam cache clean` removes it; `OAM_TARBALL_CACHE=0` disables it. The fetch loop is still
+  serial -- bounded concurrent fetch remains a named gap.
 
 ### Changed
 

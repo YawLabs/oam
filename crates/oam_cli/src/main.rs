@@ -6849,19 +6849,41 @@ fn cache_command(action: &CacheAction, json: bool) -> ExitCode {
     match action {
         CacheAction::Info => {
             let stats = oam_engine::code_cache_stats();
+            // The tarball cache (`<cache dir>/tarballs`) is the other
+            // install-time cache: the downloaded package tarballs, keyed by
+            // integrity. Reported beside the bytecode one so `oam cache info`
+            // answers "how much is oam keeping on disk" in one place.
+            let tarballs = oam_loader::tarball_cache::stats();
             if json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "path": stats.path.to_string_lossy(),
-                        "entries": stats.entries,
-                        "bytes": stats.bytes,
-                    })
-                );
+                let mut out = serde_json::json!({
+                    "path": stats.path.to_string_lossy(),
+                    "entries": stats.entries,
+                    "bytes": stats.bytes,
+                });
+                if let Some((entries, bytes)) = tarballs {
+                    out["tarballs"] = serde_json::json!({
+                        "path": oam_loader::tarball_cache::dir()
+                            .map(|d| d.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        "entries": entries,
+                        "bytes": bytes,
+                    });
+                }
+                println!("{out}");
             } else {
                 println!("path:    {}", stats.path.display());
                 println!("entries: {}", stats.entries);
                 println!("bytes:   {}", stats.bytes);
+                if let Some((entries, bytes)) = tarballs {
+                    println!(
+                        "tarballs: {} entries, {} bytes ({})",
+                        entries,
+                        bytes,
+                        oam_loader::tarball_cache::dir()
+                            .map(|d| d.display().to_string())
+                            .unwrap_or_default()
+                    );
+                }
             }
             ExitCode::SUCCESS
         }
@@ -6883,15 +6905,32 @@ fn cache_command(action: &CacheAction, json: bool) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            // And the tarball cache, for the same reason: a cached tarball is
+            // a pure accelerator, so removing it only costs a future download
+            // (the integrity re-check on read makes that safe at any time).
+            let tarballs = match oam_loader::tarball_cache::clean() {
+                Ok(removed) => removed,
+                Err(e) => {
+                    let dir = oam_loader::tarball_cache::dir().unwrap_or_default();
+                    eprintln!("oam cache: could not remove {}: {e}", dir.display());
+                    return ExitCode::FAILURE;
+                }
+            };
             if json {
                 let mut removed = serde_json::json!({ "removed": path.to_string_lossy() });
                 if let Some(dir) = &transpile {
                     removed["removed_transpile"] = serde_json::json!(dir.to_string_lossy());
                 }
+                if let Some(dir) = &tarballs {
+                    removed["removed_tarballs"] = serde_json::json!(dir.to_string_lossy());
+                }
                 println!("{removed}");
             } else {
                 eprintln!("oam cache: removed {}", path.display());
                 if let Some(dir) = &transpile {
+                    eprintln!("oam cache: removed {}", dir.display());
+                }
+                if let Some(dir) = &tarballs {
                     eprintln!("oam cache: removed {}", dir.display());
                 }
             }

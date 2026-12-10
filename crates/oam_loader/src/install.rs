@@ -23,6 +23,12 @@
 //! does not match this build is refused, an optional one is skipped, and a
 //! package that declares `libc` does not match a host whose libc cannot be
 //! determined -- that last case is npm's, and deliberate.
+//!
+//! A downloaded tarball is kept in the content-addressed cache
+//! ([`crate::tarball_cache`], keyed by the integrity the lockfile records and
+//! re-hashed on every read), so a second install of the same version across
+//! projects downloads nothing. The fetch loop is still SERIAL: bounded
+//! concurrency is a named gap, not an approximation.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -941,15 +947,40 @@ fn fetch_and_extract(
     replace: bool,
     notes: &mut Vec<String>,
 ) -> Result<(), String> {
-    // Retry up to 3 times: registry CDNs see transient 5xx and TLS resets on
-    // CI runners; npm itself defaults to 5. One retry (the original) gave up
-    // too easily for flaky-network environments without adding meaningful
-    // resilience over zero retries. A 4xx other than 408/429 is final and is
-    // not retried (see `status_is_transient`).
-    let data = download_with_retry(rt, client, url, 3)?;
+    // Cache first, keyed by the integrity -- which IS the tarball's content
+    // address, so a hit is provably the bytes the lockfile names (the read
+    // re-hashes against the name; see tarball_cache). Only an entry WITH an
+    // integrity can be cached: without one there is nothing to key it by, and
+    // an unkeyed cache would serve whatever happened to be there.
+    let data = match integrity {
+        Some(sri) => {
+            match crate::tarball_cache::get(sri, verify_integrity) {
+                Some(hit) => hit,
+                None => {
+                    // Retry up to 3 times: registry CDNs see transient 5xx and
+                    // TLS resets on CI runners; npm itself defaults to 5. One
+                    // retry (the original) gave up too easily for flaky-network
+                    // environments without adding meaningful resilience over
+                    // zero retries. A 4xx other than 408/429 is final and is
+                    // not retried (see `status_is_transient`).
+                    let data = download_with_retry(rt, client, url, 3)?;
+                    // Store only after the bytes verified, so a registry that
+                    // served something else never lands in the cache under a
+                    // name it does not match.
+                    crate::tarball_cache::put(sri, &data, verify_integrity);
+                    data
+                }
+            }
+        }
+        None => download_with_retry(rt, client, url, 3)?,
+    };
 
     // An entry without an integrity hash is extracted unverified; the caller
-    // reports that as a warning.
+    // reports that as a warning. With one, verify here even on a cache hit --
+    // `tarball_cache::get` already did, but THIS is where a package's bytes are
+    // declared trustworthy, and one more hash of a hit is cheap next to the
+    // extraction that follows. It also keeps the no-cache and cache paths
+    // identical in the check they make.
     if let Some(sri) = integrity {
         verify_integrity(&data, sri)?;
     }
@@ -1543,7 +1574,8 @@ pub(crate) fn prune_stale_bin_shims(
 /// already validated it, and a lockfile that cannot be read names no
 /// packages, which must not be taken as licence to delete every shim).
 ///
-/// See [`prune_stale_bin_shims`] for why this is not part of `oam install`.
+/// See `prune_stale_bin_shims` (private) for why this is not part of
+/// `oam install`.
 pub fn prune_stale_bins(project_dir: &Path) -> Vec<String> {
     let lockfile_path = project_dir.join("package-lock.json");
     let Ok(lockfile) = read_lockfile(&lockfile_path) else {
