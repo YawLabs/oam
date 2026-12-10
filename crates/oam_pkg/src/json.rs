@@ -806,6 +806,17 @@ impl Document {
         &self.style
     }
 
+    /// The document as a plain JSON value.
+    ///
+    /// A lossy view in the only sense that matters here: the result carries
+    /// the document's content, not its formatting. It is what the root
+    /// lockfile entry is written from, and what a caller that wants to read
+    /// values rather than edit them should use. Editing the result does not
+    /// edit the document.
+    pub fn to_value(&self) -> serde_json::Value {
+        self.root.to_value()
+    }
+
     /// The document as bytes, ready to write.
     pub fn to_bytes(&self) -> Vec<u8> {
         self.to_string().into_bytes()

@@ -46994,7 +46994,7 @@
     // that way, and `update` would have (self-update's visible alias).
     const OAM_SUBCOMMANDS = new Set([
       "run", "test", "repl", "check", "daemon", "mcp", "serve",
-      "install", "remove", "trust", "compile", "cache", "self-update", "update",
+      "install", "remove", "add", "trust", "compile", "cache", "self-update", "update",
       "help",
       "__oamd-ts",
     ]);

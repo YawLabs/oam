@@ -38080,6 +38080,158 @@ fn install_stops_at_the_project_and_never_installs_an_ancestor_lockfile() {
 }
 
 #[test]
+fn add_refuses_a_non_registry_spec_and_changes_nothing() {
+    // No network is needed: a git spec is refused before any request.
+    let manifest = write_temp(
+        "add-git/package.json",
+        r#"{"name":"add-git","version":"1.0.0"}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    let manifest_before = std::fs::read_to_string(dir.join("package.json")).unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["add", "foo@git+https://example.test/foo.git"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "a git spec must be refused: {stderr}");
+    assert!(
+        stderr.contains("OAM-PKG0015") && stderr.contains("git"),
+        "the refusal names the kind; stderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package.json")).unwrap(),
+        manifest_before,
+        "a refusal must leave package.json byte-identical"
+    );
+    assert!(
+        !dir.join("package-lock.json").exists(),
+        "a refusal must not create a lockfile"
+    );
+}
+
+#[test]
+fn add_refuses_a_file_dependency_by_name() {
+    let manifest = write_temp(
+        "add-file/package.json",
+        r#"{"name":"add-file","version":"1.0.0"}"#,
+    );
+    let dir = manifest.parent().unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["add", "local@file:../local"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "a file spec must be refused: {stderr}");
+    assert!(
+        stderr.contains("OAM-PKG0015"),
+        "the refusal names the code; stderr: {stderr}"
+    );
+    assert!(!dir.join("package-lock.json").exists());
+}
+
+#[test]
+fn add_refuses_a_relative_registry_url() {
+    // A relative registry would silently resolve against nothing, so it is
+    // refused before any request is made.
+    let manifest = write_temp(
+        "add-registry/package.json",
+        r#"{"name":"add-registry","version":"1.0.0"}"#,
+    );
+    let dir = manifest.parent().unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["add", "ms", "--registry", "not-a-url"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "a relative registry must be refused: {stderr}"
+    );
+    assert!(
+        stderr.contains("OAM-PKG0016"),
+        "the refusal names the code; stderr: {stderr}"
+    );
+}
+
+#[test]
+fn add_refuses_a_workspace_project() {
+    let manifest = write_temp(
+        "add-ws/package.json",
+        r#"{"name":"add-ws","version":"1.0.0","workspaces":["packages/*"]}"#,
+    );
+    let dir = manifest.parent().unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["add", "ms"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "a workspace must be refused: {stderr}");
+    assert!(
+        stderr.contains("OAM-PKG0012") && stderr.contains("workspace"),
+        "the refusal names the shape; stderr: {stderr}"
+    );
+    assert!(
+        !dir.join("package-lock.json").exists(),
+        "a refused project must not gain a lockfile"
+    );
+}
+
+#[test]
+fn add_reports_an_unreachable_registry_without_writing() {
+    // A loopback port nothing listens on: the failure is a transport error,
+    // reported rather than panicking, and nothing is written.
+    let manifest = write_temp(
+        "add-offline/package.json",
+        r#"{"name":"add-offline","version":"1.0.0"}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    let manifest_before = std::fs::read_to_string(dir.join("package.json")).unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args([
+            "add",
+            "ms",
+            "--registry",
+            "http://127.0.0.1:9",
+            "--no-install",
+        ])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "an unreachable registry must fail: {stderr}"
+    );
+    assert!(
+        stderr.contains("OAM-PKG0018"),
+        "a transport failure is reported; stderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package.json")).unwrap(),
+        manifest_before,
+        "a failed fetch must leave package.json byte-identical"
+    );
+    assert!(
+        !dir.join("package-lock.json").exists(),
+        "a failed fetch must not create a lockfile"
+    );
+}
+
+#[test]
 fn remove_drops_the_package_from_the_manifest_and_the_lockfile() {
     // `oam remove --no-install` edits the two documents and touches no
     // network and no node_modules, so this runs anywhere.

@@ -157,6 +157,17 @@ impl Manifest {
         self.doc.to_bytes()
     }
 
+    /// The manifest as a plain JSON value.
+    ///
+    /// A lossy view, for the places that want the *content* rather than the
+    /// formatting: the lockfile's root entry is written from it (npm mirrors
+    /// the project's own fields there), and the resolver reads its dependency
+    /// maps from it. Editing the result does NOT edit the manifest -- use the
+    /// typed setters for that, which is the point of the document layer.
+    pub fn to_value(&self) -> serde_json::Value {
+        self.doc.to_value()
+    }
+
     /// Writes the manifest to `path` atomically (see
     /// [`atomic`](crate::atomic)).
     pub fn write_atomic(&self, path: &Path) -> Result<(), ManifestError> {

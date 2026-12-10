@@ -66,5 +66,6 @@ pub mod pick;
 pub mod registry;
 pub mod remove;
 pub mod resolve;
+pub mod save;
 pub mod semver;
 pub mod spec;

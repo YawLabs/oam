@@ -886,6 +886,26 @@ const KNOWN_CODES: &[(&str, &str)] = &[
         "Warning: `oam remove` was asked for a name that is not a dependency of the project. Nothing was removed and nothing was written; npm reports the same and exits 0. A name that is only a transitive dependency also lands here -- removing it means dropping the edge from whichever package depends on it, which oam does not do yet.",
     ),
     (
+        "OAM-PKG0014",
+        "`oam add` was given an argument that names no package -- a bare URL, a path, or a spec with no name. Name the package it should be installed as, or use a spec that carries one. Nothing was changed.",
+    ),
+    (
+        "OAM-PKG0015",
+        "`oam add` was given a dependency spec oam cannot resolve yet: a git repository, a remote tarball, a `file:` path, a workspace, or a name that is not a valid package name. The message names the kind. Registry versions, ranges and tags work. Nothing was changed.",
+    ),
+    (
+        "OAM-PKG0016",
+        "`oam add` could not build its HTTP client, could not start its async runtime, or was given a registry URL that is not an absolute http(s) URL. A relative registry URL would silently resolve against nothing, so it is refused rather than attempted. Nothing was changed.",
+    ),
+    (
+        "OAM-PKG0017",
+        "`oam add` found no version of a package that satisfies the requested range. The registry was read successfully, so the range is the problem: check that the version exists, or widen the range. Nothing was changed.",
+    ),
+    (
+        "OAM-PKG0018",
+        "`oam add` failed while resolving or placing the dependency tree -- a package was resolved but not placed, or the graph could not be expressed as a hoisted tree. The message names the package. Nothing was changed.",
+    ),
+    (
         "OAM-NATIVE0001",
         "Thrown as an Error's `code` at require() time, not an ODIF diagnostic: native .node addons are disabled by default, because a Node-built addon can deadlock the OS loader inside oam. Set OAM_ENABLE_NATIVE_ADDONS=1 to opt in to oam's N-API support (alpha). Catchable, so `try { require(native) } catch { /* JS fallback */ }` keeps working.",
     ),
