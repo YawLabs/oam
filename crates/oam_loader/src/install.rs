@@ -2316,8 +2316,11 @@ mod tests {
         assert!(verify_integrity(b"data", "md5-abc").is_err());
     }
 
+    // A missing lockfile is OAM-PKG0019 since #525 (see
+    // `install_frozen_without_a_lockfile_is_refused`); OAM-PKG0001 is now
+    // only reachable through a lockfile that exists but cannot be parsed.
     #[test]
-    fn install_missing_lockfile_returns_pkg0001() {
+    fn install_unparseable_lockfile_returns_pkg0001() {
         let tmp = std::env::temp_dir().join(format!(
             "oam-install-test-{}-{}",
             std::process::id(),
@@ -2327,6 +2330,7 @@ mod tests {
                 .as_nanos()
         ));
         std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(tmp.join("package-lock.json"), "{ not json").unwrap();
         let result = install(&tmp, true, false);
         assert!(result.is_err());
         let errors = result.unwrap_err();
