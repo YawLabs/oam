@@ -26,13 +26,15 @@
 //!   URL, a path) is, as npm-package-arg classifies it, and npm's
 //!   package-name rules.
 //!
-//! And the two pieces that turn a name into a version:
+//! And the pieces that turn a name into a version and then into an entry:
 //!
 //! * [`registry`] -- fetching a packument over HTTP and decoding it. The one
 //!   part of this crate that does network I/O, and it does no more than that:
 //!   it is handed a client, it fetches, it parses.
 //! * [`pick`] -- choosing which published version a spec names, as
 //!   npm-pick-manifest does.
+//! * [`entry`] -- writing one `packages` entry from a picked manifest, as
+//!   npm's `metaFromNode` does.
 //! * [`remove`] -- dropping a package from both documents: the root edges,
 //!   the now-unreachable nodes, and the recomputed flags.
 //!
@@ -44,6 +46,7 @@
 
 pub mod atomic;
 pub mod collate;
+pub mod entry;
 pub mod json;
 pub mod lockdoc;
 pub mod manifest;
