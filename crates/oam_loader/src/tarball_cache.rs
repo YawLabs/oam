@@ -21,19 +21,21 @@
 //! # Re-verification on EVERY read, not just on write
 //!
 //! A cache file is attacker-adjacent: it lives in a shared cache root and
-//! survives between runs. So a read hashes the bytes AGAINST the name and
-//! treats a mismatch as a miss (delete it, re-download). A cache that trusted
-//! its own names would be a code-execution vector -- the same reason the
-//! transpile cache verifies its artifacts on every read. `verify` is the
-//! caller's own integrity check, so this module does not need to know the
-//! hash algorithms; it only stores and fetches bytes.
+//! survives between runs. So a read hashes the bytes against the `integrity`
+//! STRING the caller passes -- never the file name, which is only an encoding
+//! of it -- and treats a mismatch as a miss (delete it, re-download). A cache
+//! that trusted its own names would be a code-execution vector -- the same
+//! reason the transpile cache verifies its artifacts on every read. `verify`
+//! is the caller's own integrity check, so this module does not need to know
+//! the hash algorithms; it only stores and fetches bytes.
 //!
 //! # What is NOT here
 //!
 //! No eviction by age or size (`oam cache clean` removes the whole root, and
-//! a `.tmp` orphan from an interrupted write is swept on the next store in the
-//! same directory). No packument/ETag cache. No bounded-concurrency fetch: the
-//! install loop is still serial. Each is a named gap, not an approximation.
+//! a `.tmp-<pid>-<seq>` orphan from an interrupted write is swept on the next
+//! store in the same directory). No packument/ETag cache. No
+//! bounded-concurrency fetch: the install loop is still serial. Each is a
+//! named gap, not an approximation.
 
 use std::path::{Path, PathBuf};
 
@@ -220,7 +222,9 @@ pub(crate) fn put_in(
 }
 
 /// A temp sibling name, unique within this process (the counter) and across
-/// processes (the pid). `sweep_orphans` recognises it by the `.tmp` suffix.
+/// processes (the pid). `sweep_orphans` recognises it by the `.tmp-` marker in
+/// the name -- not by an extension, since the suffix after the last dot is
+/// `tmp-<pid>-<seq>`.
 fn tmp_name(name: &str) -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -231,15 +235,15 @@ fn tmp_name(name: &str) -> String {
     )
 }
 
-/// Removes leftover `.tmp` files an interrupted store left behind.
+/// Removes leftover `.tmp-<pid>-<seq>` files an interrupted store left behind.
 ///
 /// Runs at most ONCE PER PROCESS. A `put` happens once per package, and a
 /// `read_dir` of a cache with N entries costs O(N) -- swept on every put that
 /// would be O(N) per package, i.e. quadratic over an install. Once per process
 /// is enough: orphans only appear when a store is interrupted, and the process
 /// that just started is the one that would have to clean them up. A fresh
-/// `.tmp` (a concurrent store in another process) is left alone by the age
-/// check anyway.
+/// `.tmp-<pid>-<seq>` (a concurrent store in another process) is left alone by
+/// the age check anyway.
 fn sweep_orphans(dir: &Path) {
     use std::sync::OnceLock;
     static SWEPT: OnceLock<()> = OnceLock::new();

@@ -26,9 +26,10 @@
 //!
 //! A downloaded tarball is kept in the content-addressed cache
 //! ([`crate::tarball_cache`], keyed by the integrity the lockfile records and
-//! re-hashed on every read), so a second install of the same version across
-//! projects downloads nothing. The fetch loop is still SERIAL: bounded
-//! concurrency is a named gap, not an approximation.
+//! re-hashed against that integrity string on every read), so a second
+//! install of the same version across projects downloads nothing. The fetch
+//! loop is still SERIAL: bounded concurrency is a named gap, not an
+//! approximation.
 
 use std::collections::{HashMap, HashSet};
 use std::io::Read;
@@ -1011,8 +1012,9 @@ fn tarball_bytes_with(
 ) -> Result<Vec<u8>, String> {
     // Cache first, keyed by the integrity -- which IS the tarball's content
     // address, so a hit is provably the bytes the lockfile names (the read
-    // re-hashes against the name; see tarball_cache). Only an entry WITH an
-    // integrity can be cached: without one there is nothing to key it by, and
+    // re-hashes against the integrity string; see tarball_cache). Only an
+    // entry WITH an integrity can be cached: without one there is nothing to
+    // key it by, and
     // an unkeyed cache would serve whatever happened to be there -- which is
     // also why an entry with no integrity never reads the cache at all.
     let data = match (integrity, cache) {
