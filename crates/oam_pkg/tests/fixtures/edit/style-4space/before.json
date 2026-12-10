@@ -1,0 +1,11 @@
+{
+    "name": "fixture-edit-4space",
+    "version": "1.0.0",
+    "dependencies": {
+        "semver": "^7.5.0"
+    },
+    "scripts": {
+        "test": "node test.js"
+    },
+    "license": "MIT"
+}

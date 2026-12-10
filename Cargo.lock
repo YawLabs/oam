@@ -2405,6 +2405,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "oam_pkg"
+version = "0.23.1"
+dependencies = [
+ "serde_json",
+ "thiserror 2.0.18",
+ "url",
+]
+
+[[package]]
+name = "oam_test_registry"
+version = "0.23.1"
+dependencies = [
+ "base64",
+ "flate2",
+ "serde_json",
+ "sha1 0.10.6",
+ "sha2 0.10.9",
+ "tar",
+ "thiserror 2.0.18",
+]
+
+[[package]]
 name = "oam_ts"
 version = "0.23.1"
 dependencies = [

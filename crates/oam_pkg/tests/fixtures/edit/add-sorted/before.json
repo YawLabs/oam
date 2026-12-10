@@ -1,0 +1,12 @@
+{
+  "name": "fixture-add-sorted",
+  "version": "1.0.0",
+  "dependencies": {
+    "semver": "^7.5.0",
+    "is-number": "^7.0.0"
+  },
+  "scripts": {
+    "test": "node test.js"
+  },
+  "license": "MIT"
+}

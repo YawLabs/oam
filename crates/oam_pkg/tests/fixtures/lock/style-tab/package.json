@@ -1,0 +1,8 @@
+{
+	"name": "fixture-style-tab",
+	"version": "1.0.0",
+	"dependencies": {
+		"ms": "2.1.3",
+		"semver": "^7.5.0"
+	}
+}

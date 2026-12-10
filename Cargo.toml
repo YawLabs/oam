@@ -5,11 +5,13 @@ members = [
     "crates/oam_core",
     "crates/oam_diagnostics",
     "crates/oam_loader",
+    "crates/oam_pkg",
     "crates/oam_ts",
     "crates/oam_mcp",
     "crates/oam_cli",
     "crates/oam_napi_test_addon",
     "crates/oam_aliasing_model",
+    "crates/oam_test_registry",
     "xtask",
 ]
 # vendor/ holds patched copies of third-party crates, wired in by

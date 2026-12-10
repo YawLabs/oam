@@ -1,0 +1,14 @@
+{
+  "name": "fixture-prefkeys",
+  "version": "1.0.0",
+  "dependencies": {
+    "dependencies": "*",
+    "integrity": "*",
+    "name": "*",
+    "packages": "*",
+    "requires": "*",
+    "resolved": "*",
+    "version": "*",
+    "ms": "2.1.3"
+  }
+}

@@ -1,0 +1,11 @@
+{
+  "name": "fixture-add-first",
+  "version": "1.0.0",
+  "scripts": {
+    "test": "node test.js"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "ms": "^2.1.3"
+  }
+}

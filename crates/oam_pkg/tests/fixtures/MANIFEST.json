@@ -1,0 +1,50 @@
+{
+  "generator": "generate.mjs",
+  "node": "v26.14.0",
+  "npm": "11.21.3",
+  "icu": "78.3",
+  "cldr": "48.0",
+  "unicode": "17.0",
+  "flags": [
+    "--package-lock-only",
+    "--ignore-scripts",
+    "--no-audit",
+    "--no-fund",
+    "--loglevel=error",
+    "--registry=https://registry.npmjs.org/"
+  ],
+  "lock": {
+    "plain": "npm install",
+    "flags": "npm install",
+    "platform": "npm install",
+    "nested": "npm install",
+    "sort": "npm install",
+    "prefkeys": "npm install",
+    "intkeys": "npm install",
+    "noname": "npm install",
+    "rootmeta": "npm install",
+    "link": "npm install",
+    "style-tab": "npm install",
+    "style-4space": "npm install",
+    "style-3space": "npm install",
+    "style-crlf": "npm install",
+    "style-crlf-tab": "npm install"
+  },
+  "edit": {
+    "add-first": "npm install ms@2.1.3",
+    "add-sorted": "npm install ms@2.1.3 JSONStream@1.3.5 jsonparse@1.3.1",
+    "replace": "npm install ms@2.1.2 --save-exact",
+    "save-dev": "npm install --save-dev left-pad@1.3.0",
+    "save-optional": "npm install --save-optional fsevents@2.3.3",
+    "save-peer": "npm install --save-peer is-number@7.0.0",
+    "move-to-dev": "npm install --save-dev ms@2.1.3",
+    "move-last-to-dev": "npm install --save-dev ms@2.1.3",
+    "move-to-prod": "npm install --save-prod ms@2.1.3",
+    "add-intkeys": "npm install 10@0.0.1 7@0.0.1 --save-exact",
+    "uninstall": "npm uninstall debug",
+    "uninstall-last": "npm uninstall ms",
+    "style-tab": "npm install ms@2.1.3",
+    "style-4space": "npm install ms@2.1.3",
+    "style-crlf": "npm install ms@2.1.3"
+  }
+}
