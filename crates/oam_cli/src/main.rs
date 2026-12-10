@@ -153,13 +153,23 @@ enum Command {
     },
     /// Install packages from the lockfile (npm ci equivalent).
     Install {
-        /// Refuse to modify the lockfile (default and only mode for MVP).
-        #[arg(long, default_value = "true")]
+        /// Require the lockfile to be present and current; refuse to resolve or
+        /// write it. This is the CI mode.
+        ///
+        /// Without it, `oam install` resolves and writes the lockfile when it is
+        /// missing or no longer matches package.json, then installs from it. A
+        /// dependency already pinned in the lockfile that still satisfies its
+        /// range keeps its version, so making a lockfile current does not churn
+        /// what it did not have to.
+        #[arg(long)]
         frozen_lockfile: bool,
         /// Pre-compile TypeScript files in installed packages to .js at install
         /// time. Cached under node_modules/.oam/precompile/ for faster first run.
         #[arg(long, default_value = "false")]
         precompile: bool,
+        /// Use this registry instead of the default, when resolving.
+        #[arg(long)]
+        registry: Option<String>,
     },
     /// Remove packages from package.json and the lockfile (npm uninstall).
     ///
@@ -1645,7 +1655,8 @@ fn dispatch(cli: Cli) -> ExitCode {
         Command::Install {
             frozen_lockfile,
             precompile,
-        } => install_command(*frozen_lockfile, *precompile, cli.json),
+            registry,
+        } => install_command(*frozen_lockfile, *precompile, registry.as_deref(), cli.json),
         Command::Remove {
             packages,
             no_install,
@@ -2509,9 +2520,346 @@ fn drain_loader_warnings_on_hard_exit(json: bool) {
 }
 
 /// `oam install`: frozen-lockfile package install from package-lock.json v3.
-fn install_command(frozen_lockfile: bool, precompile: bool, json: bool) -> ExitCode {
+/// Brings `package-lock.json` up to date with `package.json`, or reports why it
+/// cannot be.
+///
+/// Returns `Some(exit code)` when the install must not proceed: a frozen run
+/// with a stale lockfile, a manifest or lockfile that cannot be read, a refused
+/// project shape, or a resolution failure. `None` means the lockfile now
+/// describes the project and the caller can reify from it.
+///
+/// The check itself is [`oam_pkg::plan::lockfile_is_current`] -- npm's rule,
+/// comparing the four root dependency maps. Resolving only happens when that
+/// says the lockfile is stale, so a warm `oam install` does no network work at
+/// all.
+///
+/// When it does resolve, the pins from the existing lockfile are passed in, so
+/// a version that still satisfies its range keeps its version. That is what
+/// makes an install after a one-line `package.json` edit rewrite one edge
+/// rather than the whole tree.
+fn make_lockfile_current(
+    project_dir: &Path,
+    frozen: bool,
+    registry_url: Option<&str>,
+    json: bool,
+) -> Option<ExitCode> {
+    let manifest_path = project_dir.join("package.json");
+    let lock_path = project_dir.join("package-lock.json");
+
+    // No package.json: there is nothing to be out of date with, so the
+    // lockfile is taken as-is and the reify path below handles it. A project
+    // directory holding only a lockfile is a real shape (a lockfile-only
+    // checkout, and several tests), and refusing it here would be a
+    // regression rather than a safety check. Checked by existence rather than
+    // by matching the read error, so a *corrupt* package.json still fails
+    // loudly below.
+    if !manifest_path.is_file() {
+        return None;
+    }
+    let manifest = match oam_pkg::manifest::Manifest::read(&manifest_path) {
+        Ok(manifest) => manifest,
+        Err(e) => {
+            render(
+                &Diagnostic::new(
+                    "OAM-PKG0010",
+                    Severity::Error,
+                    Origin::Install,
+                    format!("cannot read {}: {e}", manifest_path.display()),
+                ),
+                json,
+            );
+            return Some(ExitCode::FAILURE);
+        }
+    };
+
+    // A frozen run must not touch the lockfile, so a missing one is a failure
+    // rather than something to create.
+    if frozen && !lock_path.is_file() {
+        render(
+            &Diagnostic::new(
+                "OAM-PKG0019",
+                Severity::Error,
+                Origin::Install,
+                format!(
+                    "--frozen-lockfile was given but {} does not exist; run `oam install` \
+                     without it once, or commit a lockfile",
+                    lock_path.display()
+                ),
+            ),
+            json,
+        );
+        return Some(ExitCode::FAILURE);
+    }
+
+    let mut lock = if lock_path.is_file() {
+        match oam_pkg::lockdoc::LockDoc::read(&lock_path) {
+            Ok(lock) => lock,
+            Err(e) => {
+                render(
+                    &Diagnostic::new(
+                        "OAM-PKG0011",
+                        Severity::Error,
+                        Origin::Install,
+                        format!("cannot read {}: {e}", lock_path.display()),
+                    ),
+                    json,
+                );
+                return Some(ExitCode::FAILURE);
+            }
+        }
+    } else {
+        oam_pkg::lockdoc::LockDoc::new(oam_pkg::json::Style::npm_default())
+    };
+
+    // The whole decision: is the lockfile's root still what the manifest asks
+    // for? A current lockfile means no network, no resolve, no write.
+    // The whole decision: is the lockfile's root still what the manifest asks
+    // for? A current lockfile means no network, no resolve, no write -- for
+    // both frozen and non-frozen runs.
+    let stale = match oam_pkg::plan::lockfile_is_current(&manifest, &lock) {
+        Ok(()) => return None,
+        Err(stale) => stale,
+    };
+
+    if frozen {
+        render(
+            &Diagnostic::new(
+                "OAM-PKG0020",
+                Severity::Error,
+                Origin::Install,
+                format!(
+                    "--frozen-lockfile was given but the lockfile is out of date: {}. Run \
+                     `oam install` without it to update the lockfile, then commit it.",
+                    stale.message()
+                ),
+            ),
+            json,
+        );
+        return Some(ExitCode::FAILURE);
+    }
+
+    if !json {
+        eprintln!("oam install: updating the lockfile ({})", stale.message());
+    }
+
+    // Resolve from the manifest, reusing the lockfile's pins.
+    let root = match oam_pkg::plan::root_request(&manifest) {
+        Ok(root) => root,
+        Err(e) => {
+            let code = match &e {
+                oam_pkg::resolve::ResolveError::Unsupported { .. } => "OAM-PKG0012",
+                oam_pkg::resolve::ResolveError::UnsupportedSpec { .. } => "OAM-PKG0015",
+                _ => "OAM-PKG0018",
+            };
+            render(
+                &Diagnostic::new(
+                    code,
+                    Severity::Error,
+                    Origin::Install,
+                    format!("{e}. Nothing was changed."),
+                ),
+                json,
+            );
+            return Some(ExitCode::FAILURE);
+        }
+    };
+
+    // Nothing to resolve: an empty project has an empty tree, and asking the
+    // registry about nothing would be a pointless round trip.
+    if root.dependencies.is_empty()
+        && root.dev_dependencies.is_empty()
+        && root.optional_dependencies.is_empty()
+        && root.peer_dependencies.is_empty()
+    {
+        if let Err(e) = write_lockfile_from_tree(&mut lock, &manifest, &empty_tree(&root)) {
+            render(
+                &Diagnostic::new(
+                    "OAM-PKG0011",
+                    Severity::Error,
+                    Origin::Install,
+                    format!("cannot write the lockfile: {e}"),
+                ),
+                json,
+            );
+            return Some(ExitCode::FAILURE);
+        }
+        if let Err(e) = lock.write_atomic(&lock_path) {
+            render(
+                &Diagnostic::new(
+                    "OAM-PKG0011",
+                    Severity::Error,
+                    Origin::Install,
+                    format!("cannot write {}: {e}", lock_path.display()),
+                ),
+                json,
+            );
+            return Some(ExitCode::FAILURE);
+        }
+        return None;
+    }
+
+    let client = match oam_loader::install::http_client_builder().build() {
+        Ok(client) => client,
+        Err(e) => {
+            render(
+                &Diagnostic::new(
+                    "OAM-PKG0016",
+                    Severity::Error,
+                    Origin::Install,
+                    format!("could not build the HTTP client: {e}"),
+                ),
+                json,
+            );
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    let registry = match oam_pkg::registry::Registry::new(registry_url, client) {
+        Ok(registry) => registry,
+        Err(e) => {
+            render(
+                &Diagnostic::new(
+                    "OAM-PKG0016",
+                    Severity::Error,
+                    Origin::Install,
+                    format!("{e}"),
+                ),
+                json,
+            );
+            return Some(ExitCode::FAILURE);
+        }
+    };
+    let runtime = match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(e) => {
+            render(
+                &Diagnostic::new(
+                    "OAM-PKG0016",
+                    Severity::Error,
+                    Origin::Install,
+                    format!("could not start the async runtime: {e}"),
+                ),
+                json,
+            );
+            return Some(ExitCode::FAILURE);
+        }
+    };
+
+    let pins = oam_pkg::plan::lockfile_pins(&lock);
+    let mut source = oam_pkg::registry::ClientSource::new(&registry, &runtime, 2);
+    // Nothing here is explicit: this is a reconcile, not a user naming a
+    // version, so a satisfying pin wins over a fresh pick.
+    let tree = match oam_pkg::resolve::resolve(
+        &root,
+        &mut source,
+        &oam_pkg::pick::EngineEnv::node(oam_engine::NODE_VERSION),
+        &pins,
+        &[],
+    ) {
+        Ok(tree) => tree,
+        Err(e) => {
+            let code = match &e {
+                oam_pkg::resolve::ResolveError::Unsupported { .. } => "OAM-PKG0012",
+                oam_pkg::resolve::ResolveError::UnsupportedSpec { .. } => "OAM-PKG0015",
+                oam_pkg::resolve::ResolveError::NoMatch { .. } => "OAM-PKG0017",
+                _ => "OAM-PKG0018",
+            };
+            render(
+                &Diagnostic::new(
+                    code,
+                    Severity::Error,
+                    Origin::Install,
+                    format!("{e}. Nothing was changed."),
+                ),
+                json,
+            );
+            return Some(ExitCode::FAILURE);
+        }
+    };
+
+    if let Err(e) = write_lockfile_from_tree(&mut lock, &manifest, &tree) {
+        render(
+            &Diagnostic::new(
+                "OAM-PKG0011",
+                Severity::Error,
+                Origin::Install,
+                format!("cannot rewrite the lockfile: {e}. Nothing was changed."),
+            ),
+            json,
+        );
+        return Some(ExitCode::FAILURE);
+    }
+    if let Err(e) = lock.write_atomic(&lock_path) {
+        render(
+            &Diagnostic::new(
+                "OAM-PKG0011",
+                Severity::Error,
+                Origin::Install,
+                format!("cannot write {}: {e}", lock_path.display()),
+            ),
+            json,
+        );
+        return Some(ExitCode::FAILURE);
+    }
+    if !json {
+        eprintln!(
+            "oam install: wrote {} package(s) to {}",
+            tree.live().len(),
+            lock_path.display()
+        );
+    }
+    None
+}
+
+/// A tree with only a root, for a project that asks for nothing.
+///
+/// `resolve` is not called: with no dependencies there are no edges to satisfy,
+/// and asking a registry about an empty set would be a round trip that cannot
+/// change the answer.
+fn empty_tree(root: &oam_pkg::resolve::RootManifest) -> oam_pkg::resolve::Tree {
+    use oam_pkg::resolve::{Node, Tree};
+    use std::collections::BTreeMap;
+    Tree {
+        nodes: vec![Node {
+            name: root.name.clone().unwrap_or_else(|| "root".to_owned()),
+            version: oam_pkg::semver::Version::parse_loose(
+                root.version.as_deref().unwrap_or("0.0.0"),
+            )
+            .unwrap_or_else(|_| {
+                oam_pkg::semver::Version::parse("0.0.0").expect("a valid version")
+            }),
+            manifest: serde_json::Value::Object(serde_json::Map::new()),
+            resolved: None,
+            integrity: None,
+            parent: None,
+            children: BTreeMap::new(),
+            edges_out: BTreeMap::new(),
+            is_root: true,
+            dev: false,
+            optional: false,
+        }],
+    }
+}
+
+/// `oam install`: reify the lockfile, resolving it first when it is stale.
+fn install_command(
+    frozen_lockfile: bool,
+    precompile: bool,
+    registry: Option<&str>,
+    json: bool,
+) -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let project_dir = project_root(&cwd);
+
+    // Non-frozen: make the lockfile current first, then reify from it. Frozen:
+    // refuse unless it is already current, which is the CI contract -- a lock
+    // that does not describe package.json must fail the build, not be quietly
+    // rewritten.
+    if let Some(code) = make_lockfile_current(&project_dir, frozen_lockfile, registry, json) {
+        return code;
+    }
 
     let result = oam_loader::install::install(&project_dir, frozen_lockfile, precompile);
     // Deferred loader warnings queued during the install (a package tsconfig
@@ -2818,7 +3166,7 @@ fn add_command(packages: &[String], options: AddSaveOptions<'_>, json: bool) -> 
 
     // The root's dependency request, as `resolve` wants it. Read through
     // `oam_pkg`'s own parser so a shape it refuses is refused here too.
-    let root_manifest = match manifest_root_request(&manifest) {
+    let root_manifest = match oam_pkg::plan::root_request(&manifest) {
         Ok(root) => root,
         Err(e) => {
             render(
@@ -2909,7 +3257,7 @@ fn add_command(packages: &[String], options: AddSaveOptions<'_>, json: bool) -> 
     };
 
     // The pins from the lockfile, so a satisfying version is reused.
-    let pins = lockfile_pins(&lock);
+    let pins = oam_pkg::plan::lockfile_pins(&lock);
 
     // The root request plus what the user asked for: an `oam add foo` adds the
     // edge even when the manifest does not list it yet.
@@ -2979,11 +3327,7 @@ fn add_command(packages: &[String], options: AddSaveOptions<'_>, json: bool) -> 
     };
 
     let explicit: Vec<String> = requested.iter().map(|(name, _)| name.clone()).collect();
-    let mut source = RegistrySource {
-        registry: &registry,
-        runtime: &runtime,
-        cache: std::collections::BTreeMap::new(),
-    };
+    let mut source = oam_pkg::registry::ClientSource::new(&registry, &runtime, 2);
     let tree = match oam_pkg::resolve::resolve(
         &root,
         &mut source,
@@ -3203,64 +3547,6 @@ impl AddSaveOptions<'_> {
     }
 }
 
-/// The root's dependency request, read through `oam_pkg` so its refusals
-/// (workspaces) apply here too.
-fn manifest_root_request(
-    manifest: &oam_pkg::manifest::Manifest,
-) -> Result<oam_pkg::resolve::RootManifest, oam_pkg::resolve::ResolveError> {
-    let mut value = serde_json::Map::new();
-    if let Some(name) = manifest.name() {
-        value.insert("name".to_owned(), serde_json::Value::String(name.to_owned()));
-    }
-    if let Some(version) = manifest.version() {
-        value.insert(
-            "version".to_owned(),
-            serde_json::Value::String(version.to_owned()),
-        );
-    }
-    for (kind, key) in [
-        (oam_pkg::manifest::DepKind::Prod, "dependencies"),
-        (oam_pkg::manifest::DepKind::Dev, "devDependencies"),
-        (oam_pkg::manifest::DepKind::Optional, "optionalDependencies"),
-        (oam_pkg::manifest::DepKind::Peer, "peerDependencies"),
-    ] {
-        let mut map = serde_json::Map::new();
-        for (name, spec) in manifest.deps(kind) {
-            map.insert(
-                name.to_owned(),
-                serde_json::Value::String(spec.as_str().unwrap_or_default().to_owned()),
-            );
-        }
-        if !map.is_empty() {
-            value.insert(key.to_owned(), serde_json::Value::Object(map));
-        }
-    }
-    // A `workspaces` field is what `from_manifest` refuses; carry it through
-    // so the refusal happens here rather than being lost.
-    if manifest.field("workspaces").is_some() {
-        value.insert(
-            "workspaces".to_owned(),
-            serde_json::Value::Array(Vec::new()),
-        );
-    }
-    oam_pkg::resolve::RootManifest::from_manifest(&serde_json::Value::Object(value))
-}
-
-/// The `name@version` pins a lockfile holds, for reuse during resolution.
-fn lockfile_pins(lock: &oam_pkg::lockdoc::LockDoc) -> Vec<(String, String)> {
-    let mut pins = Vec::new();
-    for key in lock.keys() {
-        let Some(entry) = lock.get(key) else { continue };
-        let Some(name) = oam_pkg::lockdoc::package_name_of_key(key) else {
-            continue;
-        };
-        if let Some(version) = entry.version() {
-            pins.push((name.to_owned(), version.to_owned()));
-        }
-    }
-    pins
-}
-
 /// Rewrites `lock` from a resolved tree, in place.
 ///
 /// The root entry mirrors the manifest's four maps (which is what npm writes
@@ -3334,35 +3620,6 @@ fn write_lockfile_from_tree(
 /// version oam claims, from the build.
 fn engine_env() -> oam_pkg::pick::EngineEnv {
     oam_pkg::pick::EngineEnv::node(oam_engine::NODE_VERSION)
-}
-
-/// A `ManifestSource` over the registry client: the production seam.
-struct RegistrySource<'a> {
-    registry: &'a oam_pkg::registry::Registry,
-    runtime: &'a tokio::runtime::Runtime,
-    cache: std::collections::BTreeMap<String, serde_json::Value>,
-}
-
-impl oam_pkg::resolve::ManifestSource for RegistrySource<'_> {
-    fn packument(
-        &mut self,
-        name: &str,
-    ) -> Result<serde_json::Value, oam_pkg::resolve::ResolveError> {
-        // One fetch per package: the resolver asks once per edge, and
-        // re-fetching would be a request per edge.
-        if let Some(hit) = self.cache.get(name) {
-            return Ok(hit.clone());
-        }
-        let packument = self
-            .registry
-            .packument(self.runtime, name, 2)
-            .map_err(|e| oam_pkg::resolve::ResolveError::Source {
-                name: name.to_owned(),
-                reason: e.to_string(),
-            })?;
-        self.cache.insert(name.to_owned(), packument.clone());
-        Ok(packument)
-    }
 }
 
 /// `oam trust`: manage the per-project and global lifecycle-script trust list.

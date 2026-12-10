@@ -39,6 +39,7 @@
 //! named gap rather than an approximation: a request that needs any of them
 //! fails loudly at the registry rather than being sent somewhere unintended.
 
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 use serde_json::Value;
@@ -380,6 +381,62 @@ fn escape_name(name: &str) -> Result<String, RegistryClientError> {
         Some(scope) => format!("@{scope}%2f{bare}"),
         None => bare.to_owned(),
     })
+}
+
+/// A [`crate::resolve::ManifestSource`] over a registry: the production seam
+/// between the resolver and the network.
+///
+/// Lives here rather than in either caller because both need it and neither
+/// should own it: `oam install` (resolving a lockfile that is missing or
+/// drifted) and `oam add` (resolving a spec the user typed) must fetch through
+/// the same path, or the two commands could pick different versions for the
+/// same range.
+///
+/// One packument per package, cached: a resolver asks for a name once per edge
+/// that references it, and re-fetching would be a request per edge.
+pub struct ClientSource<'a> {
+    registry: &'a Registry,
+    runtime: &'a tokio::runtime::Runtime,
+    retries: usize,
+    cache: BTreeMap<String, Value>,
+}
+
+impl<'a> ClientSource<'a> {
+    /// A source fetching through `registry`, driven by `runtime`.
+    pub fn new(
+        registry: &'a Registry,
+        runtime: &'a tokio::runtime::Runtime,
+        retries: usize,
+    ) -> ClientSource<'a> {
+        ClientSource {
+            registry,
+            runtime,
+            retries,
+            cache: BTreeMap::new(),
+        }
+    }
+
+    /// How many distinct packuments were fetched (not served from the cache).
+    pub fn fetches(&self) -> usize {
+        self.cache.len()
+    }
+}
+
+impl crate::resolve::ManifestSource for ClientSource<'_> {
+    fn packument(&mut self, name: &str) -> Result<Value, crate::resolve::ResolveError> {
+        if let Some(hit) = self.cache.get(name) {
+            return Ok(hit.clone());
+        }
+        let packument = self
+            .registry
+            .packument(self.runtime, name, self.retries)
+            .map_err(|e| crate::resolve::ResolveError::Source {
+                name: name.to_owned(),
+                reason: e.to_string(),
+            })?;
+        self.cache.insert(name.to_owned(), packument.clone());
+        Ok(packument)
+    }
 }
 
 #[cfg(test)]

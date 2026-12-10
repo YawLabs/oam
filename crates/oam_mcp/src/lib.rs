@@ -906,6 +906,14 @@ const KNOWN_CODES: &[(&str, &str)] = &[
         "`oam add` failed while resolving or placing the dependency tree -- a package was resolved but not placed, or the graph could not be expressed as a hoisted tree. The message names the package. Nothing was changed.",
     ),
     (
+        "OAM-PKG0019",
+        "A lockfile is required but missing: `oam install --frozen-lockfile` was given without one, or a non-frozen `oam install` reached the installer without having created it. Run `oam install` without `--frozen-lockfile` once to create the lockfile, then commit it.",
+    ),
+    (
+        "OAM-PKG0020",
+        "`oam install --frozen-lockfile` was given but the lockfile no longer matches package.json -- a dependency was added, removed, or its range changed. The message names the difference. This is the CI contract: a frozen install must fail rather than rewrite the lockfile. Run `oam install` without the flag, then commit the updated lockfile.",
+    ),
+    (
         "OAM-NATIVE0001",
         "Thrown as an Error's `code` at require() time, not an ODIF diagnostic: native .node addons are disabled by default, because a Node-built addon can deadlock the OS loader inside oam. Set OAM_ENABLE_NATIVE_ADDONS=1 to opt in to oam's N-API support (alpha). Catchable, so `try { require(native) } catch { /* JS fallback */ }` keeps working.",
     ),

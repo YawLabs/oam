@@ -63,6 +63,7 @@ pub mod json;
 pub mod lockdoc;
 pub mod manifest;
 pub mod pick;
+pub mod plan;
 pub mod registry;
 pub mod remove;
 pub mod resolve;

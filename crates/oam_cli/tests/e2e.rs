@@ -38021,16 +38021,18 @@ fn worker_threads_message_port_close_event() {
 
 #[test]
 fn install_missing_lockfile_fails() {
-    // Run `oam install` in a project (a package.json) with no
-    // package-lock.json. The package.json is what makes the dir the project:
-    // without one, the walk for a lockfile-only checkout goes on up, and a
-    // stray package-lock.json in the temp dir (another project's) was
-    // installed instead of this test failing.
+    // `--frozen-lockfile` in a project with no lockfile must fail rather than
+    // create one. (A plain `oam install` here RESOLVES and writes the
+    // lockfile -- that is the non-frozen contract, covered by
+    // `a_non_frozen_install_resolves_a_missing_lockfile`.) The package.json is
+    // what makes the dir the project: without one, the walk for a
+    // lockfile-only checkout goes on up, and a stray package-lock.json in the
+    // temp dir (another project's) was installed instead of this test failing.
     let tmp = write_temp("install-nolock/package.json", r#"{"name":"nolock"}"#);
     let dir = tmp.parent().unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
         .suite_env()
-        .args(["install"])
+        .args(["install", "--frozen-lockfile"])
         .current_dir(dir)
         .env("OAM_CACHE_DIR", dir.join("oam-cache"))
         .output_within_deadline();
@@ -38042,8 +38044,12 @@ fn install_missing_lockfile_fails() {
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("OAM-PKG0001"),
-        "expected OAM-PKG0001 diagnostic; stderr: {stderr}"
+        stderr.contains("OAM-PKG0019"),
+        "expected OAM-PKG0019 diagnostic; stderr: {stderr}"
+    );
+    assert!(
+        !dir.join("package-lock.json").exists(),
+        "a frozen install must not create a lockfile"
     );
 }
 
@@ -38053,6 +38059,11 @@ fn install_stops_at_the_project_and_never_installs_an_ancestor_lockfile() {
     // does hold one. `npm ci` fails in the project; oam used to climb past
     // it, install the outer lockfile and write node_modules OUTSIDE the
     // project.
+    //
+    // Frozen, because the point of the test is that a project with no lockfile
+    // of its own must not adopt an ancestor's. A non-frozen run would instead
+    // resolve the inner project's own (empty) dependency set and write an
+    // inner lockfile, which is also correct but does not test the climb.
     let outer = write_temp(
         "install-ancestor/package-lock.json",
         r#"{"name":"outer","lockfileVersion":3,"requires":true,"packages":{"":{"name":"outer"}}}"#,
@@ -38062,20 +38073,165 @@ fn install_stops_at_the_project_and_never_installs_an_ancestor_lockfile() {
     let inner = inner.parent().unwrap();
     let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
         .suite_env()
-        .args(["install"])
+        .args(["install", "--frozen-lockfile"])
         .current_dir(inner)
         .env("OAM_CACHE_DIR", outer.join("oam-cache"))
         .output_within_deadline();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        !out.status.success() && stderr.contains("OAM-PKG0001"),
-        "a project with no lockfile must fail with OAM-PKG0001, not install its parent's; \
+        !out.status.success() && stderr.contains("OAM-PKG0019"),
+        "a project with no lockfile must fail with OAM-PKG0019, not install its parent's; \
          stdout: {} stderr: {stderr}",
         String::from_utf8_lossy(&out.stdout),
     );
     assert!(
         !outer.join("node_modules").exists() && !inner.join("node_modules").exists(),
         "no node_modules may be written for a project that has no lockfile"
+    );
+    assert!(
+        !inner.join("package-lock.json").exists(),
+        "a frozen run must not create an inner lockfile"
+    );
+}
+
+#[test]
+fn frozen_install_without_a_lockfile_is_refused() {
+    // The CI contract: `--frozen-lockfile` must not create a lockfile.
+    let manifest = write_temp(
+        "install-frozen-nolock/package.json",
+        r#"{"name":"install-frozen-nolock","version":"1.0.0","dependencies":{"ms":"^2.1.3"}}"#,
+    );
+    let dir = manifest.parent().unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["install", "--frozen-lockfile"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "a frozen install must fail: {stderr}");
+    assert!(
+        stderr.contains("OAM-PKG0019"),
+        "the refusal names the code; stderr: {stderr}"
+    );
+    assert!(
+        !dir.join("package-lock.json").exists(),
+        "a frozen install must not create a lockfile"
+    );
+}
+
+#[test]
+fn frozen_install_with_a_stale_lockfile_is_refused_and_writes_nothing() {
+    // The manifest asks for ^2.2.0, the lockfile records ^2.1.3: out of date.
+    let manifest = write_temp(
+        "install-frozen-stale/package.json",
+        r#"{"name":"install-frozen-stale","version":"1.0.0","dependencies":{"ms":"^2.2.0"}}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    let lock_text = r#"{
+  "name": "install-frozen-stale",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "install-frozen-stale", "version": "1.0.0", "dependencies": { "ms": "^2.1.3" } },
+    "node_modules/ms": { "version": "2.1.3" }
+  }
+}"#;
+    write_temp("install-frozen-stale/package-lock.json", lock_text);
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["install", "--frozen-lockfile"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "a stale frozen install must fail: {stderr}");
+    assert!(
+        stderr.contains("OAM-PKG0020"),
+        "the refusal names the code; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("ms"),
+        "the refusal names the differing dependency; stderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package-lock.json")).unwrap(),
+        lock_text,
+        "a frozen refusal must leave the lockfile byte-identical"
+    );
+}
+
+#[test]
+fn a_non_frozen_install_of_a_current_lockfile_needs_no_network() {
+    // The lockfile's root records exactly what the manifest asks for, so
+    // `oam install` reifies without resolving -- which is why this passes with
+    // a registry URL nothing listens on.
+    let manifest = write_temp(
+        "install-current/package.json",
+        r#"{"name":"install-current","version":"1.0.0"}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    let lock_text = r#"{
+  "name": "install-current",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "install-current", "version": "1.0.0" }
+  }
+}"#;
+    write_temp("install-current/package-lock.json", lock_text);
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["install", "--registry", "http://127.0.0.1:9"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    // An empty project installs zero packages; the point is that it did not
+    // try to reach the dead registry.
+    assert!(
+        out.status.success(),
+        "a current lockfile must install without resolving: {stderr}"
+    );
+    assert!(
+        !stderr.contains("updating the lockfile"),
+        "a current lockfile must not be rewritten: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package-lock.json")).unwrap(),
+        lock_text,
+        "a current lockfile must be left byte-identical"
+    );
+}
+
+#[test]
+fn a_non_frozen_install_resolves_a_missing_lockfile() {
+    // No lockfile, and the registry is unreachable: the failure must be the
+    // fetch, not a silent "nothing to do", and no lockfile may be written.
+    let manifest = write_temp(
+        "install-missing/package.json",
+        r#"{"name":"install-missing","version":"1.0.0","dependencies":{"ms":"^2.1.3"}}"#,
+    );
+    let dir = manifest.parent().unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["install", "--registry", "http://127.0.0.1:9"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "an unreachable registry must fail: {stderr}");
+    assert!(
+        stderr.contains("updating the lockfile"),
+        "the run should have decided to resolve; stderr: {stderr}"
+    );
+    assert!(
+        !dir.join("package-lock.json").exists(),
+        "a failed resolve must not leave a partial lockfile"
     );
 }
 

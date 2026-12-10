@@ -202,8 +202,8 @@ pub struct InstallSummary {
 ///   `installed` count and `errors` list together describe what landed.
 /// * `Err(_)` — `OAM-PKG0001` (lockfile read or parse failure),
 ///   `OAM-PKG0002` (unsupported lockfileVersion), `OAM-PKG0003` (async
-///   runtime or HTTP client init failure), `OAM-PKG0006` (non-frozen mode
-///   rejected). No packages were attempted.
+///   runtime or HTTP client init failure), `OAM-PKG0019` (no lockfile).
+///   No packages were attempted.
 #[derive(Debug)]
 pub enum InstallOutcome {
     /// Every package installed cleanly.
@@ -279,16 +279,32 @@ pub enum InstallOutcome {
 ///   non-zero or could not be started).
 /// * `Err(_)` — `OAM-PKG0001` (lockfile read or parse),
 ///   `OAM-PKG0002` (unsupported version), `OAM-PKG0003` (runtime or HTTP
-///   client init), `OAM-PKG0006` (non-frozen mode rejected).
+///   client init), `OAM-PKG0019` (no lockfile).
 pub fn install(
     project_dir: &Path,
     frozen: bool,
     precompile: bool,
 ) -> Result<InstallOutcome, Vec<Diagnostic>> {
-    if !frozen {
+    // `frozen` is the CI contract and nothing more: it says the lockfile must
+    // not be *written*. It does not make this function resolve, and it cannot
+    // -- the resolver lives in `oam_pkg` and this crate does not depend on it.
+    // Bringing a stale lockfile up to date is `oam install`'s job, done before
+    // this call (`make_lockfile_current` in `oam_cli`), so both modes reach
+    // here with a lockfile that already describes the project.
+    //
+    // Keeping resolution out of this crate is deliberate: one implementation of
+    // it, in one crate, so `oam install` and `oam add` cannot disagree about a
+    // version. A mode that needed this function to change the lockfile would
+    // have to grow the resolver here, and that is the boundary being held.
+    let _ = frozen;
+    // The lockfile must exist either way. A caller that got here without one
+    // is a bug in the caller, and saying so is better than an ENOENT from
+    // three frames down.
+    if !project_dir.join("package-lock.json").is_file() {
         return Err(vec![diag(
-            "OAM-PKG0006",
-            "only --frozen-lockfile mode is supported in this release",
+            "OAM-PKG0019",
+            "package-lock.json does not exist; run `oam install` without \
+             --frozen-lockfile to create it",
         )]);
     }
     // Install mutates the project layout (it writes node_modules/, and a
@@ -2839,11 +2855,17 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    // #24: install with `frozen = false` must fail fast with OAM-PKG0006
-    // and a message that names the flag, so users see why the install was
-    // refused rather than getting a generic error.
+    // A non-frozen install with NO lockfile fails with a message that names
+    // the flag, so a caller that skipped `make_lockfile_current` sees why
+    // rather than an ENOENT from deep inside the reify path.
+    //
+    // This used to assert OAM-PKG0006 ("only --frozen-lockfile mode is
+    // supported"), which was the pre-resolver contract: `install` refused
+    // non-frozen outright. Now that `oam install` resolves in `oam_cli` before
+    // calling here, both modes reify, and the only thing left for this
+    // function to refuse is a missing lockfile.
     #[test]
-    fn install_non_frozen_returns_pkg0006() {
+    fn install_non_frozen_without_a_lockfile_names_the_flag() {
         let tmp = std::env::temp_dir().join(format!(
             "oam-install-test-nonfrozen-{}-{}",
             std::process::id(),
@@ -2854,16 +2876,39 @@ mod tests {
         ));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
-        // Lockfile content is irrelevant — the non-frozen check fires first.
+        // No package-lock.json: the missing-lockfile check fires first.
         let result = install(&tmp, false, false);
         assert!(result.is_err());
         let errors = result.unwrap_err();
-        assert_eq!(errors[0].code, "OAM-PKG0006");
+        assert_eq!(errors[0].code, "OAM-PKG0019");
         assert!(
             errors[0].message.contains("frozen-lockfile"),
             "message should mention frozen-lockfile; got: {}",
             errors[0].message
         );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // Frozen mode with no lockfile is refused the same way, and for the same
+    // reason: there is nothing to reify. The difference a frozen run makes is
+    // that it must not *create* one, which is `oam_cli`'s check (it reports
+    // OAM-PKG0019 before ever calling here).
+    #[test]
+    fn install_frozen_without_a_lockfile_is_refused() {
+        let tmp = std::env::temp_dir().join(format!(
+            "oam-install-test-frozen-nolock-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let result = install(&tmp, true, false);
+        assert!(result.is_err());
+        let errors = result.unwrap_err();
+        assert_eq!(errors[0].code, "OAM-PKG0019");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
