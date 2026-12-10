@@ -26,6 +26,15 @@
 //! `tarball_cache::put_in` / `get_in` in that module's tests). What is left
 //! for this file is the wiring end to end: a lockfile, the environment's cache
 //! directory, a real fetch and a real extraction.
+//!
+//! # Why the file is not named `install_*`
+//!
+//! It was, and Windows refused to launch it: UAC's installer detection marks
+//! any unmanifested exe whose name contains `install`, `setup`, `update` or
+//! `patch` as needing elevation, so cargo got os error 740 ("The requested
+//! operation requires elevation") and the test never ran. The guard in
+//! `crates/oam_cli/tests/target_names.rs` keeps every test, bench, example and
+//! bin target clear of those words.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;

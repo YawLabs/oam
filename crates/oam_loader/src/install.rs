@@ -3416,7 +3416,7 @@ mod tests {
     /// per process and this crate forbids `unsafe`, so a test cannot set it.
     /// The wiring underneath -- a lockfile going through `install()`, the
     /// cache directory coming from the environment, the server's fetch count
-    /// -- is covered by tests/install_live_registry.rs, which re-execs the
+    /// -- is covered by tests/tarball_cache_live_registry.rs, which re-execs the
     /// test binary for exactly that reason.
     ///
     /// The dead URL is the point: a port with no listener refuses the
