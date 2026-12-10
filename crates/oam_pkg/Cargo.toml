@@ -18,6 +18,10 @@ url = { workspace = true }
 [dev-dependencies]
 # The differential tests read the checked-in oracle tables (tests/fixtures).
 serde_json = { workspace = true }
+# The integration test proves `pick` reads the packument shape a real registry
+# serves, by picking against a live in-process one instead of a hand-written
+# JSON blob. Test-only: nothing in the oam binary links it.
+oam_test_registry = { path = "../oam_test_registry" }
 
 [lints.clippy]
 # The crate is `#![forbid(unsafe_code)]`, so the coverage lints are moot --

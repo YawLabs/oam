@@ -2409,6 +2409,7 @@ dependencies = [
 name = "oam_pkg"
 version = "0.23.1"
 dependencies = [
+ "oam_test_registry",
  "serde_json",
  "thiserror 2.0.18",
  "url",
