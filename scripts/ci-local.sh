@@ -44,12 +44,6 @@
 #                                            Deno-owned crate, Deno-origin fetch
 #                                            or deno-running build script in
 #                                            the locked build graph)
-#  12. npm/ launcher packaging            (GATING when node is present --
-#                                            manifest drift against
-#                                            [workspace.package], plus the
-#                                            five node --test files under
-#                                            npm/test. Neither ran in ANY
-#                                            gate before this step existed)
 #  13. scripts/test-scripts.sh             (GATING; the shell scripts under
 #                                            scripts/ -- gc-target.sh selection
 #                                            logic, the linux leg's ssh
@@ -82,17 +76,15 @@
 # cross-platform sweep outside a release, use scripts/node-compat-measure.sh.
 #
 # Usage:
-#   ./scripts/ci-local.sh              # full gate (steps 1-14)
+#   ./scripts/ci-local.sh              # full gate (steps 1-13)
 #   ./scripts/ci-local.sh --fast       # skip conformance + node-suite (8-9); attribution
 #                                        (10) is skipped ONLY when Cargo.lock, the
 #                                        manifests, about.toml/about.hbs and the
 #                                        generated file are unchanged vs origin/main
 #   ./scripts/ci-local.sh --no-tests   # skip both cargo test runs (step 4's, and 6).
-#                                        Step 12's node tests are not cargo tests
-#                                        and still run -- they cost about 3s.
 #
-# Neither flag skips steps 1 or 11-14; step 14 skips itself when nightly+miri
-# is absent, and step 12 skips itself with no node on PATH.
+# Neither flag skips steps 1 or 11-13; step 13 skips itself when nightly+miri
+# is absent.
 #
 # Env:
 #   OAM_SKIP_ATTRIBUTION=1   downgrade step 10 to a warning. Step 10 fails CLOSED,
@@ -114,7 +106,7 @@
 #                            tests sharing process-global state cannot race;
 #                            the default stays parallel, which is the daily
 #                            run that surfaces that interference.
-#   OAM_SCRIPT_TESTS_RETRY=0 do not run step 13's script suite a second time
+#   OAM_SCRIPT_TESTS_RETRY=0 do not run step 12's script suite a second time
 #                            when the first run fails (default: one re-run, so
 #                            a case that flakes under load does not end a
 #                            release; a real failure fails both runs). Both
@@ -134,7 +126,7 @@
 #                            files, rustc -V, cargo -V, the cargo environment
 #                            (RUSTFLAGS, CARGO_ENCODED_RUSTFLAGS,
 #                            CARGO_BUILD_RUSTFLAGS, CARGO_TARGET_DIR) and the
-#                            two flags above all unchanged; for step 14 the
+#                            two flags above all unchanged; for step 13 the
 #                            nightly toolchain too -- is skipped with a notice,
 #                            so a re-run after one late step failed goes
 #                            straight back to that step. The ledger is
@@ -142,8 +134,8 @@
 #                            step 5 always runs, see its comment.
 #
 # The step ledger exists because this file is release-local.sh's local gate
-# and takes about seventy minutes: when step 13 failed on a flake on
-# 2026-10-04, the fix was to run all fourteen steps again to reach it. A step
+# and takes about seventy minutes: when step 12 failed on a flake on
+# 2026-10-04, the fix was to run all thirteen steps again to reach it. A step
 # is recorded only when it actually RAN and passed -- never from a warn or
 # self-skip path -- and only when the tree it ran on is still the tree on
 # disk as it finishes: the key is re-read at the mark, so a step whose own
@@ -236,7 +228,7 @@ ko()  { echo -e "${RED}  [fail]${NC} $*" >&2; exit 1; }
 # shellcheck source=lib/deno-free.sh
 . scripts/lib/deno-free.sh
 
-# Step 14's pass/fail decision, extracted so scripts/test-scripts.sh can drive
+# Step 13's pass/fail decision, extracted so scripts/test-scripts.sh can drive
 # it with captured miri output on boxes that have no nightly toolchain (which
 # is most of them). Rationale for every verdict is in the lib's header.
 # shellcheck source=lib/miri-gate.sh
@@ -390,7 +382,7 @@ CI_KEY_FLAGS=""
 [ "$SKIP_TESTS" -eq 0 ] || CI_KEY_FLAGS="$CI_KEY_FLAGS --no-tests"
 # step_key [input]... -- the key for the tree, toolchain and cargo environment
 # as they stand, under this run's flags, plus any input a step measures on its
-# own (step 14 passes the nightly toolchain it runs on). About half a second
+# own (step 13 passes the nightly toolchain it runs on). About half a second
 # warm, so it is read at every step boundary rather than cached.
 step_key() {
   # Unquoted on purpose: the flags are separate arguments to the key.
@@ -545,7 +537,7 @@ if ! v8_seed_verified "$V8_LOCKED" "$V8_HOST_TRIPLE"; then
   ko "the V8 prebuilt for $V8_HOST_TRIPLE could not be verified against .cargo/rusty_v8-assets.sha256 (reason above) -- nothing unverified was kept"
 fi
 
-say "1/14 Control bytes (raw C0 in tracked text)"
+say "1/13 Control bytes (raw C0 in tracked text)"
 # FIRST because it is the cheapest gate in the file (~1s over 859 tracked
 # files) and because a finding here invalidates everything after it: a raw
 # control byte in a source file is a corrupt payload, not a style question,
@@ -565,8 +557,9 @@ say "1/14 Control bytes (raw C0 in tracked text)"
 # the latter -- a scanner that cannot run is the false-clean shape this whole
 # step exists to guard, and mislabelling it sends the reader looking for a
 # control byte that does not exist. It is a WARN rather than a hard fail so
-# that a Rust-only box without node can still run the other thirteen steps;
-# node is already a soft dependency here (step 12 skips itself without it).
+# that a Rust-only box without node can still run the other twelve steps;
+# node is already a soft dependency here (step 12's sidecar self-test skips
+# itself without it).
 if ! step_done_earlier 01-control-bytes; then
   set +e
   bash scripts/check-control-bytes.sh
@@ -581,7 +574,7 @@ if ! step_done_earlier 01-control-bytes; then
   esac
 fi
 
-say "2/14 Format (cargo fmt --check)"
+say "2/13 Format (cargo fmt --check)"
 if ! step_done_earlier 02-fmt; then
   if cargo fmt --all --check; then
     ok "fmt clean"
@@ -591,7 +584,7 @@ if ! step_done_earlier 02-fmt; then
   step_passed 02-fmt
 fi
 
-say "3/14 Clippy (-D warnings, --all-features)"
+say "3/13 Clippy (-D warnings, --all-features)"
 # -D warnings via clippy args, NOT RUSTFLAGS: a global RUSTFLAGS would
 # fingerprint-poison the cargo cache against the plain build/test steps.
 #
@@ -614,7 +607,7 @@ if ! step_done_earlier 03-clippy; then
   step_passed 03-clippy
 fi
 
-say "4/14 Feature-off configuration (--no-default-features)"
+say "4/13 Feature-off configuration (--no-default-features)"
 # GATING. `napi` is a DEFAULT feature of both oam_engine and oam_cli, so every
 # other step in this file compiles exactly one of the two configurations the
 # repo ships. The other one -- napi off, which drops the whole of src/napi.rs
@@ -664,7 +657,7 @@ if ! step_done_earlier 04-feature-off; then
   step_passed 04-feature-off
 fi
 
-say "5/14 Build (cargo build --workspace)"
+say "5/13 Build (cargo build --workspace)"
 # The one step the ledger never skips, and not because it is expensive: on an
 # unchanged tree cargo has nothing to do and this is a sub-second no-op. Running
 # it is what GUARANTEES that target/debug/oam is the default-feature binary
@@ -714,7 +707,7 @@ if ! assert_v8_linked_digests "$V8_LOCKED" "$DEBUG_DIR"; then
 fi
 
 if [ "$SKIP_TESTS" -eq 0 ]; then
-  say "6/14 Tests (cargo test --workspace)"
+  say "6/13 Tests (cargo test --workspace)"
   if ! step_done_earlier 06-tests; then
     # ci.yml installed tsgo per matrix leg (continue-on-error); locally just
     # surface the gap -- the oam-check differential tests self-skip without it.
@@ -740,10 +733,10 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     step_passed 06-tests
   fi
 else
-  say "6/14 Tests SKIPPED (--no-tests)"
+  say "6/13 Tests SKIPPED (--no-tests)"
 fi
 
-say "7/14 Smoke (oam run)"
+say "7/13 Smoke (oam run)"
 # Skippable: it reads $OAM_DEBUG_BIN, which step 5 has just re-checked with
 # cargo on this same tree, and writes nothing a later step reads.
 if ! step_done_earlier 07-smoke; then
@@ -802,7 +795,7 @@ fi
 # scripts/lib/attribution.sh says an input changed. The optional argument is
 # the --fast reason, echoed so the log explains a step the flag used to skip.
 attribution_step() {
-  say "10/14 Attribution (THIRD_PARTY_LICENSES drift)"
+  say "10/13 Attribution (THIRD_PARTY_LICENSES drift)"
   # Skippable: it compares a fresh generate in a temp file against the tracked
   # file and writes nothing into the tree. Recorded only on the real match
   # below -- the two warn paths (no cargo-about, OAM_SKIP_ATTRIBUTION=1) checked
@@ -856,7 +849,7 @@ attribution_step() {
 }
 
 if [ "$FAST" -eq 0 ]; then
-  say "8/14 Conformance (node-differential gate)"
+  say "8/13 Conformance (node-differential gate)"
   # Skippable, with one thing to know: xtask REWRITES the tracked receipts
   # (CONFORMANCE.md, conformance/scorecard.json) when the results moved, and
   # release-local.sh reads them after this gate -- and restores the COMMITTED
@@ -881,7 +874,7 @@ if [ "$FAST" -eq 0 ]; then
     rekey_after "step 8 (conformance receipts)"
   fi
 
-  say "9/14 Node-suite (skip-ratchet + pass-floor gate)"
+  say "9/13 Node-suite (skip-ratchet + pass-floor gate)"
   # Same shape as step 8: CONFORMANCE-NODE.md and
   # conformance/node-suite-scorecard.json are tracked and may be rewritten, so
   # a pass that rewrote them is not recorded, and the key is re-read after.
@@ -897,7 +890,7 @@ if [ "$FAST" -eq 0 ]; then
 
   attribution_step ""
 else
-  say "8/14 + 9/14 Conformance + node-suite SKIPPED (--fast)"
+  say "8/13 + 9/13 Conformance + node-suite SKIPPED (--fast)"
   # --fast used to skip step 10 with these two, and that is how stale attribution
   # reached main: a PR that changed Cargo.lock, gated with --fast, and the first
   # gate to notice was the v0.15.0 RELEASE run. Step 10 costs ~50s, all of it
@@ -914,12 +907,12 @@ else
   attr_decision="$(attribution_fast_decision "$attr_base" "$attr_changed")"
   case "$attr_decision" in
     run:*)  attribution_step "${attr_decision#run:}" ;;
-    skip:*) say "10/14 Attribution SKIPPED (--fast; ${attr_decision#skip:})" ;;
+    skip:*) say "10/13 Attribution SKIPPED (--fast; ${attr_decision#skip:})" ;;
     *)      ko "attribution_fast_decision returned '$attr_decision' -- expected run:<why> or skip:<why>" ;;
   esac
 fi
 
-say "11/14 Unsafe budget (bidirectional ratchet -- AI-POLICY.md gate 5) + vendored crates + deno-free"
+say "11/13 Unsafe budget (bidirectional ratchet -- AI-POLICY.md gate 5) + vendored crates + deno-free"
 # GATING. Replaces the old advisory `grep -c unsafe` loop: xtask lexes out the
 # noise that grep counted (#[unsafe(...)] attributes, // SAFETY: comments, and
 # unsafe extern "C" fn(...) POINTER TYPES) and ratchets the real count. A crate
@@ -967,48 +960,7 @@ if ! step_done_earlier 11-unsafe-budget; then
   step_passed 11-unsafe-budget
 fi
 
-say "12/14 npm launcher packaging (manifest drift + node --test)"
-# GATING, and compiles nothing -- seconds, not minutes.
-#
-# npm/ ships the `oamjs` launcher and its five per-platform binary packages, and
-# until this step NO gate touched the tree. The five test files under npm/test
-# ran nowhere; `sync-packages.mjs --check`, which exists precisely to catch a
-# manifest left behind by a version bump, was called by neither this script nor
-# release-local.sh. `npm/package.json` has declared both as `test` and `check`
-# the whole time. So a green run here said nothing at all about the npm channel,
-# and the invariant it protects held only by hand -- the exact shape of
-# gc-target.sh collecting nothing on Linux while reporting success.
-#
-# The optionalDependency pins are why this gates rather than warns: the launcher
-# pins each binary package EXACTLY (never `^`), because a launcher and its
-# binary are one artifact cut from one commit. A launcher published pinning
-# 0.13.2 while the binaries went out as 0.14.0 resolves nothing, and npm reports
-# that as "optional dependency skipped" -- an error that points at the user's
-# install rather than at ours.
-#
-# `node`, not `npm run`: these ARE npm/package.json's `check` and `test`
-# scripts, spelled without the wrapper, because npm's exit cleanup is unreliable
-# on win-arm64 (a clean script can still exit 139) and this is a pre-push gate
-# whose exit status has to mean something.
-#
-# `--no-tests` does NOT skip these: it is documented as skipping the two CARGO
-# test runs, which are minutes of compilation. This is three seconds.
-if ! step_done_earlier 12-npm; then
-  if ! command -v node >/dev/null 2>&1; then
-    # Not recorded: nothing was checked.
-    warn "npm packaging gate SKIPPED -- no node on PATH (the conformance step needs it too, so a full run cannot get this far)"
-  else
-    ( cd npm && node sync-packages.mjs --check ) \
-      || ko "npm/ manifests do not match Cargo.toml (above) -- regenerate with 'node npm/sync-packages.mjs' and commit the result"
-    ok "npm/ manifests match the workspace version"
-    ( cd npm && node --test "test/*.test.mjs" ) \
-      || ko "npm launcher tests failed (above) -- reproduce with: cd npm && node --test \"test/*.test.mjs\""
-    ok "npm launcher tests passed"
-    step_passed 12-npm
-  fi
-fi
-
-say "13/14 Scripts (release-orchestration shell tests + changelog tooling + sidecar matrix self-test)"
+say "12/13 Scripts (release-orchestration shell tests + changelog tooling + sidecar matrix self-test)"
 # GATING, and compiles nothing -- but NOT the ~2s this comment used to claim.
 # Measured on win-arm64: ~7m30s for 59 assertions (2026-08-30), then ~4m20s for
 # 107 (2026-09-09, after a batch of pure-function cases). The two are not
@@ -1045,7 +997,7 @@ run_script_tests(){  # <run-number>
 # Skippable, and the step this ledger was built for: the suite below is the
 # one that flaked. Its logs live under target/ci-local/, beside the ledger and
 # outside the key. Recorded as one step, after all three suites.
-if ! step_done_earlier 13-scripts; then
+if ! step_done_earlier 12-scripts; then
   if run_script_tests 1; then
     ok "script tests passed (log: $SCRIPTS_LOG_DIR/test-scripts-1.log)"
   elif [ "${OAM_SCRIPT_TESTS_RETRY:-1}" != "1" ]; then
@@ -1059,7 +1011,7 @@ if ! step_done_earlier 13-scripts; then
     fi
   fi
 
-  # Still step 13: the deno-free gate's own fixtures -- every finding kind, the
+  # Still step 12: the deno-free gate's own fixtures -- every finding kind, the
   # comment-vs-command rules, cargo's graph for registry, git and path
   # sources, the unreadable inputs that must fail closed, and the committed
   # mode file. Real `cargo metadata` on throwaway workspaces with their own
@@ -1071,7 +1023,7 @@ if ! step_done_earlier 13-scripts; then
     ko "deno-free gate tests failed (see above) -- './scripts/test-deno-free.sh -v' for per-case detail"
   fi
 
-  # Still step 13: the changelog tooling. release-local.sh's changelog gate had
+  # Still step 12: the changelog tooling. release-local.sh's changelog gate had
   # no test of its own and passed six releases (0.15.1 through 0.16.3) whose
   # notes never left [Unreleased]; the helper that now promotes them shipped
   # claiming a strictness its code did not have. The suite slices the gate block VERBATIM out of
@@ -1092,7 +1044,7 @@ if ! step_done_earlier 13-scripts; then
     ko "changelog tooling tests failed (see above) -- './scripts/test-changelog-tools.sh -v' for per-case detail"
   fi
 
-  # Still step 13: the MCP sidecar matrix's offline self-test. The matrix gates
+  # Still step 12: the MCP sidecar matrix's offline self-test. The matrix gates
   # every release (release-local.sh runs it live against the staged binary), and
   # its self-test is what holds the matrix's own verdicts -- whose fault a failed
   # sidecar is, which arm is pinned to node, what an uncalled row counts as. It
@@ -1105,20 +1057,19 @@ if ! step_done_earlier 13-scripts; then
   # to time out and is killed with everything under it, one more that an
   # interrupt of the run kills, and a node handed npm's arguments the way npm is.
   # About ten seconds on an idle box.
-  # Skips without node, like step 12 -- a full run cannot get this far without
-  # one anyway.
+  # Skips without node -- a full run cannot get this far without one anyway.
   if ! command -v node >/dev/null 2>&1; then
     # Not recorded: two of the three suites ran, the step did not.
     warn "sidecar matrix self-test SKIPPED -- no node on PATH"
   elif node scripts/mcp-sidecar-matrix.mjs --self-test; then
     ok "sidecar matrix self-test passed"
-    step_passed 13-scripts
+    step_passed 12-scripts
   else
     ko "sidecar matrix self-test failed (see above) -- reproduce with: node scripts/mcp-sidecar-matrix.mjs --self-test"
   fi
 fi
 
-say "14/14 Miri aliasing models (Stacked Borrows check on napi.rs's pointer disciplines)"
+say "13/13 Miri aliasing models (Stacked Borrows check on napi.rs's pointer disciplines)"
 # Every aliasing claim in this repo used to be argued, never machine-checked --
 # and one candidate napi wrapper design reviewed in 2026-08-26 would have ADDED
 # UB while passing every other gate here. oam_aliasing_model closes that.
@@ -1172,7 +1123,7 @@ elif ! miri_v="$(cargo +nightly miri --version 2>/dev/null)"; then
   warn "miri models SKIPPED -- nightly present but miri component missing (rustup component add miri --toolchain nightly)"
 elif ! nightly_v="$(rustc +nightly -V 2>/dev/null)"; then
   ko "rustc +nightly -V failed although the toolchain is listed -- the nightly install is broken (rustup toolchain install nightly --component miri)"
-elif ! step_done_earlier 14-miri "nightly=$nightly_v" "miri=$miri_v"; then
+elif ! step_done_earlier 13-miri "nightly=$nightly_v" "miri=$miri_v"; then
   # tee'd rather than captured: a miri run is minutes long, and swallowing its
   # progress to parse the summary afterwards would trade live feedback for a
   # count. Same shape as the build log above -- tee reads to EOF, so there is
@@ -1212,7 +1163,7 @@ elif ! step_done_earlier 14-miri "nightly=$nightly_v" "miri=$miri_v"; then
     esac
   done
   ok "miri: all ${#OAM_MIRI_HELD_CASES[@]} known-UB models still rejected, each on a reported UB diagnosis"
-  step_passed 14-miri "nightly=$nightly_v" "miri=$miri_v"
+  step_passed 13-miri "nightly=$nightly_v" "miri=$miri_v"
 fi
 
 echo ""

@@ -24,6 +24,20 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
 
 ## [Unreleased]
 
+### Removed
+
+- **The unpublished `oamjs` npm channel.** The `npm/` directory (a launcher package and five
+  per-platform binary packages, never published) is gone, and with it `oam self-update`'s
+  refusal to replace a binary inside `node_modules`, which existed only for that package. oam
+  is installed by the install scripts, the Homebrew and Scoop taps, and `oam self-update`.
+
+**Release and CI scripts**
+
+- **`scripts/ci-local.sh` is thirteen steps, not fourteen.** The npm launcher packaging step
+  is removed; the script tests are now step 12 and the Miri aliasing models step 13. The
+  release version bump no longer regenerates npm manifests or needs node, and its footprint
+  guard accepts `Cargo.toml` and `Cargo.lock` only.
+
 ## [0.23.1] - 2026-12-02
 
 ### Fixed

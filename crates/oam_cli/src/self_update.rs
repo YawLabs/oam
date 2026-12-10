@@ -1248,9 +1248,7 @@ fn run_with_deadline(
 /// The binary to replace: `$OAM_INSTALL_DIR/oam[.exe]` when set and not empty (the
 /// installers' knob), else the running binary, through any symlink (a
 /// symlinked oam is updated where the link points, not replaced by a file).
-/// A running binary inside `node_modules` is refused: see
-/// [`npm_managed_message`]. `$OAM_INSTALL_DIR` names its target outright and
-/// is not second-guessed.
+/// `$OAM_INSTALL_DIR` names its target outright and is not second-guessed.
 fn target_path() -> Result<PathBuf, String> {
     if let Some(t) = install_dir_target(std::env::var_os("OAM_INSTALL_DIR")) {
         return Ok(t);
@@ -1260,15 +1258,11 @@ fn target_path() -> Result<PathBuf, String> {
     let is_link = std::fs::symlink_metadata(&exe)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false);
-    let target = if is_link {
-        std::fs::canonicalize(&exe).map_err(|e| format!("cannot resolve {}: {e}", exe.display()))?
+    if is_link {
+        std::fs::canonicalize(&exe).map_err(|e| format!("cannot resolve {}: {e}", exe.display()))
     } else {
-        exe
-    };
-    if in_node_modules(&target) {
-        return Err(npm_managed_message(&target));
+        Ok(exe)
     }
-    Ok(target)
 }
 
 /// The binary `OAM_INSTALL_DIR` names. Set but empty counts as unset, as in
@@ -1277,28 +1271,6 @@ fn target_path() -> Result<PathBuf, String> {
 fn install_dir_target(dir: Option<std::ffi::OsString>) -> Option<PathBuf> {
     dir.filter(|d| !d.is_empty())
         .map(|d| PathBuf::from(d).join(if cfg!(windows) { "oam.exe" } else { "oam" }))
-}
-
-/// Whether `path` lies inside a `node_modules` directory: a binary there
-/// belongs to a package manager (the `oamjs` npm package ships oam inside its
-/// platform package), which records the version and the file's integrity.
-fn in_node_modules(path: &Path) -> bool {
-    path.components()
-        .any(|c| c.as_os_str().eq_ignore_ascii_case("node_modules"))
-}
-
-/// Why a package-managed binary is not replaced in place: the package's
-/// recorded version and the lockfile's integrity would no longer describe the
-/// file, and the next clean install would put the old one back without a word.
-fn npm_managed_message(target: &Path) -> String {
-    format!(
-        "{} was installed by a package manager (it is inside node_modules), so it is not \
-         replaced in place: the package's version and lockfile would no longer match the \
-         binary, and the next install would revert it. Update the package instead \
-         (`npm install -g oamjs@latest`, or bump `oamjs` in the project that depends on it). \
-         To update a separate install, set OAM_INSTALL_DIR to its directory.",
-        target.display()
-    )
 }
 
 /// `oam self-update [--version <tag>] [--dry-run]`.
@@ -1416,30 +1388,6 @@ mod tests {
 
     fn t(s: &str) -> Tag {
         Tag::parse(s).unwrap()
-    }
-
-    /// A binary a package manager installed is recognised by where it is,
-    /// and the refusal says how to update it instead.
-    #[test]
-    fn a_binary_inside_node_modules_is_package_managed() {
-        for managed in [
-            "/usr/lib/node_modules/oamjs-linux-x64/bin/oam",
-            "project/node_modules/oamjs-darwin-arm64/bin/oam",
-            "/srv/app/Node_Modules/oamjs-linux-x64/bin/oam",
-        ] {
-            assert!(in_node_modules(Path::new(managed)), "{managed}");
-        }
-        for own in [
-            "/home/user/.oam/bin/oam",
-            "/opt/node_modules_backup/oam",
-            "/opt/my-node_modules/oam",
-            "oam",
-        ] {
-            assert!(!in_node_modules(Path::new(own)), "{own}");
-        }
-        let message = npm_managed_message(Path::new("/x/node_modules/oamjs-linux-x64/bin/oam"));
-        assert!(message.contains("npm install -g oamjs@latest"), "{message}");
-        assert!(message.contains("OAM_INSTALL_DIR"), "{message}");
     }
 
     #[test]

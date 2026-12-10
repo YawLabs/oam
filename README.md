@@ -153,8 +153,3 @@ inspector](https://oamjs.org/docs/inspector), the [diagnostic code
 reference](https://oamjs.org/docs/errors) that every `--json` diagnostic points
 at, and the [ODIF envelope](https://oamjs.org/docs/odif). Everything else lives
 here, beside the code it describes.
-
-Distribution: the install script is canonical. An npm channel is prepared in
-[npm/](npm/README.md) under the name **oamjs** — a launcher package plus one binary package
-per shipped target, with no postinstall script — but nothing is published to npm yet, so
-install via the script above (bare `oam` on npm belongs to an unrelated project).

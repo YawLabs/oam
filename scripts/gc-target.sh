@@ -236,7 +236,7 @@ TREES=(
   target/x64-host/x86_64-apple-darwin/release
   # Target dirs of their own that ci-local.sh writes: check-vendor.sh's feature
   # probes (--target-dir target/vendor-check, step 11) and `cargo miri`
-  # (target/miri, step 14; it builds for an explicit triple, so its units sit in
+  # (target/miri, step 13; it builds for an explicit triple, so its units sit in
   # target/miri/<triple>/debug, which add_triple_trees picks up from this root).
   target/vendor-check/debug
   target/miri/debug
