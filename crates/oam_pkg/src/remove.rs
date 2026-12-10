@@ -51,6 +51,13 @@
 //! lockfile whose root entry has a `workspaces` field is refused by name
 //! instead of half-handled. A lockfile with no root entry is refused too --
 //! there is nothing to be reachable from.
+//!
+//! # The flag pass is shared
+//!
+//! [`entry_dep_flags`] exposes the same `calc_flags` walk to the lockfile
+//! writer, which cannot compute the flags for itself: `peer` and `extraneous`
+//! are properties of which edges reach a node over the whole graph, not of one
+//! entry. That is why there is one implementation and not two.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::Path;
@@ -491,6 +498,80 @@ impl Graph {
     }
 }
 
+// ── The flag pass, shared with the lockfile writer ──────────────────────
+
+/// The dependency flags npm would write for one entry, after the reachability
+/// pass. The `peer` flag is only knowable from the whole graph, which is why
+/// there is no way to compute it from one entry alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EntryDepFlags {
+    /// `dev`: reachable only through `devDependencies`.
+    pub dev: bool,
+    /// `optional`: reachable only through an optional edge (an
+    /// `optionalDependencies` edge, or an optional peer).
+    pub optional: bool,
+    /// `devOptional`: dev *or* optional, but neither alone.
+    pub dev_optional: bool,
+    /// `peer`: reachable only through peer edges.
+    pub peer: bool,
+    /// `extraneous`: present but reachable from no edge at all (npm writes
+    /// this flag alone).
+    pub extraneous: bool,
+}
+
+/// Computes the `dev`/`optional`/`devOptional`/`peer`/`extraneous` flags for
+/// every entry in `lock`, in `lock.keys()` order.
+///
+/// This is the same `calc_flags` pass that `remove` runs over the surviving
+/// tree, exposed so the lockfile WRITER can reuse it instead of re-deriving
+/// the flags itself. That matters for exactly one flag: `peer` cannot be
+/// computed from an entry in isolation -- it is a property of which edges
+/// reach it over the whole graph -- so a writer that guessed would get it
+/// wrong. Before this, `write_lockfile_from_tree` hardcoded `peer: false`,
+/// which silently dropped the flag from every lockfile oam wrote.
+///
+/// Returns one `EntryDepFlags` per key, aligned with `lock.keys()`. The root
+/// entry's flags are all false (npm never writes them for the project).
+///
+/// # Errors
+///
+/// [`RemoveError::Unsupported`] for a lockfile shape the flag walk does not
+/// model (no root entry, a workspace, a `link` entry, a key that is not a
+/// `node_modules` path) -- the same refusals [`remove`] makes, because it is
+/// the same graph.
+pub fn entry_dep_flags(lock: &LockDoc) -> Result<Vec<EntryDepFlags>, RemoveError> {
+    let graph = Graph::build(lock)?;
+    let live = graph.reachable();
+    let flags = graph.calc_flags(&live);
+    Ok(flags
+        .into_iter()
+        .enumerate()
+        .map(|(index, want)| {
+            if index == graph.root {
+                return EntryDepFlags::default();
+            }
+            // npm's writer rule (`metaFromNode`), exactly: an extraneous node
+            // gets that flag alone; otherwise `dev` and `optional` stand
+            // independently, `devOptional` is written only when neither of
+            // those is set, and `peer` stands on its own.
+            if want.extraneous {
+                EntryDepFlags {
+                    extraneous: true,
+                    ..EntryDepFlags::default()
+                }
+            } else {
+                EntryDepFlags {
+                    dev: want.dev,
+                    optional: want.optional,
+                    dev_optional: want.dev_optional && !want.dev && !want.optional,
+                    peer: want.peer,
+                    extraneous: false,
+                }
+            }
+        })
+        .collect())
+}
+
 // ── The transform ───────────────────────────────────────────────────────
 
 /// Removes `names` from the manifest and the lockfile, in memory.
@@ -801,6 +882,57 @@ mod tests {
         // `keep` is an ordinary production dependency and carries no flags.
         let keep = lock.get("node_modules/keep").unwrap();
         assert!(Flag::ALL.into_iter().all(|flag| !keep.flag(flag)));
+    }
+
+    /// `entry_dep_flags` is the same pass `remove` runs, exposed for the
+    /// lockfile WRITER -- which cannot compute `peer` from one entry alone,
+    /// because it is a property of which edges reach the node over the whole
+    /// graph. Before this existed, `write_lockfile_from_tree` hardcoded
+    /// `peer: false` and dropped the flag from every lockfile oam wrote.
+    #[test]
+    fn entry_dep_flags_names_a_peer_only_node() {
+        let text = r#"{
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "dependencies": { "a": "^1.0.0" },
+      "devDependencies": { "devtool": "^1.0.0" }
+    },
+    "node_modules/a": { "version": "1.0.0", "peerDependencies": { "react": "^19.0.0" } },
+    "node_modules/react": { "version": "19.0.0" },
+    "node_modules/devtool": { "version": "1.0.0" }
+  }
+}
+"#;
+        let lock = LockDoc::parse(text.as_bytes()).unwrap();
+        let flags = entry_dep_flags(&lock).unwrap();
+        let keys: Vec<&str> = lock.keys().collect();
+        let at = |name: &str| {
+            let index = keys
+                .iter()
+                .position(|k| *k == name)
+                .unwrap_or_else(|| panic!("no key {name}"));
+            flags[index]
+        };
+
+        // Only reachable through `a`'s peer edge, so `peer` alone.
+        let react = at("node_modules/react");
+        assert!(react.peer, "a node reached only by a peer edge is a peer");
+        assert!(!react.dev && !react.optional && !react.dev_optional && !react.extraneous);
+
+        // Reached by a production edge: no flags at all.
+        let a = at("node_modules/a");
+        assert_eq!(a, EntryDepFlags::default());
+
+        // Reachable only through `devDependencies`: dev alone.
+        let devtool = at("node_modules/devtool");
+        assert!(devtool.dev, "a dev-only node is dev");
+        assert!(!devtool.peer && !devtool.optional);
+
+        // The root never carries flags.
+        let root = at("");
+        assert_eq!(root, EntryDepFlags::default());
     }
 
     /// A workspace is refused by name, before anything is changed.

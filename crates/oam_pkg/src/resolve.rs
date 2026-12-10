@@ -18,9 +18,9 @@
 //!    satisfy it -- an existing node that already satisfies it, else a freshly
 //!    picked version.
 //! 3. Try to place that node at the **deepest** target it could nest in
-//!    ([`deepest_nesting_target`]), then walk *up* toward the root, taking the
-//!    first target where it can go without conflict
-//!    ([`can_place`]).
+//!    (`deepest_nesting_target`), then walk *up* toward the root, taking the
+//!    first target where it can go without conflict (`can_place`). Both are
+//!    private: the algorithm is the module's, not its API.
 //! 4. Whatever is placed, walk its own dependencies too.
 //!
 //! Walking up and taking the first fit is what hoists: a dependency shared by
@@ -38,8 +38,8 @@
 //! `b@2` plus `a -> b@1`, not the more deduped `root -> (a@1, b@1)` with `b@2`
 //! pushed down to satisfy only the root. That is not a bug to fix; it is the
 //! specified behaviour, and a resolver that "improves" it writes lockfiles npm
-//! would not. [`tests`]'s `a_conflicting_transitive_dependency_is_nested`
-//! asserts exactly this shape.
+//! would not. The `a_conflicting_transitive_dependency_is_nested` test in this
+//! module's `tests` asserts exactly this shape.
 //!
 //! # What is refused
 //!
@@ -47,12 +47,25 @@
 //!   rather than a `node_modules` path, so the tree this module builds cannot
 //!   represent them. Refused by name, before anything is placed.
 //! * **Git and remote-tarball specs**: not registry packages.
-//! * **Peer dependencies are recorded but not placed.** npm's peer handling
-//!   (co-placement of a peer set, conflict detection across dependents) is a
-//!   separate algorithm, and a half of it is worse than none: a peer placed
-//!   without its set is a tree that looks right and resolves wrong. Peer
-//!   *edges* still participate in `can_place`, so a package cannot be hoisted
-//!   past a dependent that peers on a different version.
+//! * **Peer dependencies are placed, as npm places them.** A peer edge is
+//!   resolved like any other -- it is not skipped -- so a package that peers
+//!   on a version gets one in the tree. What is modelled: a peer is placed at
+//!   or ABOVE its dependent (a peer cannot go inside the node that peers on
+//!   it, so the placement walk climbs past any ancestor that peers on the same
+//!   name), and an optional peer
+//!   (`peerDependenciesMeta: {optional: true}`) is a constraint the tree may
+//!   leave unsatisfied rather than a hard requirement.
+//!
+//!   What is NOT modelled, and is the remainder of npm's peer story: the
+//!   co-placement of a whole *peer set* (npm places a dependent together with
+//!   every one of its peers as one unit, which changes the shape on graphs
+//!   where several packages share a peer), and `override`/`--force` conflict
+//!   resolution. A required peer that nothing can satisfy is a named
+//!   [`ResolveError::NoMatch`] rather than npm's `ERESOLVE` classification,
+//!   and the message names the package and range but not every requester.
+//!   Conflict-free peer graphs -- the overwhelming majority -- resolve
+//!   identically; a graph whose peers genuinely disagree is refused rather
+//!   than approximated.
 //! * **`overrides`, `bundleDependencies` placement, `audit`, `preferDedupe`,
 //!   and the `nested`/`shallow` install strategies**: not modelled. The
 //!   hoisted strategy is the only one.
@@ -166,9 +179,35 @@ impl MapSource {
     /// Builds a packument from `(version, dependencies)` pairs, which is what
     /// every test in this module needs and what a registry serves in
     /// miniature.
+    ///
+    /// Dependencies only, so a package with `peerDependencies` -- which is
+    /// most of what the peer tests need -- is built with [`Self::publish_full`]
+    /// instead. This is the convenience wrapper, not the only way in.
     pub fn publish(&mut self, name: &str, versions: &[(&str, &[(&str, &str)])]) -> &mut Self {
+        // No peers: an empty peer slice of the right element type. The
+        // annotation is load-bearing -- `&[]` alone infers the wrong element
+        // type and `publish_full` refuses it.
+        let no_peers: &[(&str, &str, bool)] = &[];
+        let shared: Vec<(&str, &[(&str, &str)], &[(&str, &str, bool)])> = versions
+            .iter()
+            .map(|(version, deps)| (*version, *deps, no_peers))
+            .collect();
+        self.publish_full(name, &shared)
+    }
+
+    /// Builds a packument from full version records: `(version, dependencies,
+    /// peers)`, where each peer is `(name, range, optional)`. `optional` is
+    /// what lands in `peerDependenciesMeta` (`{"^18": optional}` becomes
+    /// `{"react": "^18"}` in `peerDependencies` plus
+    /// `{"react": {"optional": true}}` in `peerDependenciesMeta`), so a test
+    /// can express both peer kinds and the resolver cannot special-case one.
+    pub fn publish_full(
+        &mut self,
+        name: &str,
+        versions: &[(&str, &[(&str, &str)], &[(&str, &str, bool)])],
+    ) -> &mut Self {
         let mut map = serde_json::Map::new();
-        for (version, deps) in versions {
+        for (version, deps, peers) in versions {
             let mut manifest = serde_json::Map::new();
             manifest.insert("name".to_owned(), Value::String(name.to_owned()));
             manifest.insert("version".to_owned(), Value::String((*version).to_owned()));
@@ -178,6 +217,27 @@ impl MapSource {
                     dependencies.insert((*dep).to_owned(), Value::String((*range).to_owned()));
                 }
                 manifest.insert("dependencies".to_owned(), Value::Object(dependencies));
+            }
+            if !peers.is_empty() {
+                let mut peer_dependencies = serde_json::Map::new();
+                let mut meta = serde_json::Map::new();
+                for (peer, range, optional) in *peers {
+                    peer_dependencies.insert((*peer).to_owned(), Value::String((*range).to_owned()));
+                    if *optional {
+                        meta.insert(
+                            (*peer).to_owned(),
+                            serde_json::json!({ "optional": true }),
+                        );
+                    }
+                }
+                manifest.insert(
+                    "peerDependencies".to_owned(),
+                    Value::Object(peer_dependencies),
+                );
+                if !meta.is_empty() {
+                    manifest
+                        .insert("peerDependenciesMeta".to_owned(), Value::Object(meta));
+                }
             }
             manifest.insert(
                 "dist".to_owned(),
@@ -190,7 +250,7 @@ impl MapSource {
         }
         let packument = serde_json::json!({
             "name": name,
-            "dist-tags": { "latest": versions.last().map(|(v, _)| *v).unwrap_or("0.0.0") },
+            "dist-tags": { "latest": versions.last().map(|(v, _, _)| *v).unwrap_or("0.0.0") },
             "versions": Value::Object(map),
         });
         self.insert(name, packument)
@@ -215,14 +275,39 @@ impl ManifestSource for MapSource {
 /// order, where the last kind loaded for a name wins.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum EdgeKind {
-    /// `peerDependencies` (or `peerDependenciesMeta` optional).
+    /// `peerDependencies`, not marked optional in `peerDependenciesMeta`.
+    ///
+    /// A required peer is a hard requirement: if nothing in the tree satisfies
+    /// it, resolution fails rather than producing a tree that resolves wrong
+    /// at runtime.
     Peer,
+    /// `peerDependencies` marked `{ "optional": true }` in
+    /// `peerDependenciesMeta`.
+    ///
+    /// An optional peer is a constraint, not a requirement (npm's
+    /// `Edge#peerOptional`): the resolver places it when the tree can satisfy
+    /// it and leaves it out when it cannot, instead of failing. It still
+    /// constrains placement -- a package is not hoisted past a dependent that
+    /// option-peers on a different version -- and it still counts as a peer
+    /// edge for [`crate::remove`]'s flag computation.
+    PeerOptional,
     /// `dependencies`.
     Prod,
     /// `optionalDependencies`.
     Optional,
     /// `devDependencies`, loaded only for a top node.
     Dev,
+}
+
+impl EdgeKind {
+    /// Whether this is a peer edge, npm's `Edge#peer`: true for both a
+    /// required and an optional peer. Everywhere npm asks "is this a peer
+    /// edge" -- the placement guards, the nesting walk, the flag computation
+    /// -- both kinds answer the same way, which is why the distinction is
+    /// carried here rather than folded into a bool.
+    pub fn is_peer(self) -> bool {
+        matches!(self, EdgeKind::Peer | EdgeKind::PeerOptional)
+    }
 }
 
 /// One dependency edge out of a node.
@@ -517,6 +602,8 @@ pub fn resolve(
         existing: existing.iter().cloned().collect(),
         // The names the user asked for, which decide REPLACE over KEEP.
         explicit: explicit.iter().cloned().collect(),
+        // Nothing given up on yet.
+        given_up: BTreeSet::new(),
     };
 
     resolver.load_root_edges(root)?;
@@ -534,6 +621,12 @@ struct Resolver<'a> {
     /// The dependency names the user asked for by name (`oam add foo`), which
     /// is npm's `explicitRequest`.
     explicit: BTreeSet<String>,
+    /// The `(edge source, name)` pairs that are optional peers this tree
+    /// cannot satisfy, so the fixpoint stops re-offering them. Without this,
+    /// `build` would spin forever: `place` returns `None` for such an edge
+    /// every time, and `next_problem_edge` would keep selecting it because it
+    /// is still unsatisfied.
+    given_up: BTreeSet<(usize, String)>,
 }
 
 impl Resolver<'_> {
@@ -589,13 +682,33 @@ impl Resolver<'_> {
             // always sets the target on both paths, so this cannot happen, but
             // the check turns a future bug into a clear error rather than a
             // hang.
-            if placed.is_none() && !self.satisfied_in_scope(&edge) {
+            //
+            // The one legitimate `None`: an optional peer this tree cannot
+            // place was given up on inside `place` (recorded in `given_up`),
+            // and `next_problem_edge` will not offer it again -- so it must
+            // not be turned into a `NoMatch` here either.
+            if placed.is_none()
+                && !self.satisfied_in_scope(&edge)
+                && !self.given_up.contains(&(edge.from, edge.name.clone()))
+            {
                 return Err(ResolveError::NoMatch {
                     name: edge.name.clone(),
                     spec: edge.spec.clone(),
                 });
             }
         }
+    }
+
+    /// Records that `edge` is an optional peer this tree cannot satisfy, so
+    /// the fixpoint stops offering it. Returns whether it was newly recorded,
+    /// which is what tells a caller that the fixpoint genuinely moved.
+    ///
+    /// Keyed by the edge's source and name, because that pair is exactly what
+    /// `next_problem_edge` and `build` index by: the same node's edge on the
+    /// same name can only be given up on once, and a REPLACE that re-points
+    /// another edge at a different version does not resurrect it.
+    fn give_up_on_optional_peer(&mut self, edge: &Edge) -> bool {
+        self.given_up.insert((edge.from, edge.name.clone()))
     }
 
     /// The shallowest, alphabetically-first node with an edge nothing
@@ -609,6 +722,11 @@ impl Resolver<'_> {
         let mut candidates: Vec<(usize, String)> = Vec::new();
         for &index in &live {
             for (name, edge) in &self.tree.nodes[index].edges_out {
+                // An optional peer this tree could not place is settled: it is
+                // deliberately left out, not still owed.
+                if self.given_up.contains(&(index, name.clone())) {
+                    continue;
+                }
                 if edge.to.is_none_or(|to| !live.contains(&to)) || !self.satisfied_in_scope(edge) {
                     candidates.push((index, name.clone()));
                 }
@@ -661,7 +779,7 @@ impl Resolver<'_> {
                 .nodes[node]
                 .edges_out
                 .get(name)
-                .is_some_and(|e| e.kind == EdgeKind::Peer);
+                .is_some_and(|e| e.kind.is_peer());
             if !peers {
                 return node;
             }
@@ -733,8 +851,11 @@ impl Resolver<'_> {
 
         // A peer edge on the target, when the target is not a top node, blocks
         // placement: a peer cannot go inside the node that peers on it.
+        // Required or optional, both kinds block: an optional peer is still a
+        // peer, and placing one inside its own dependent would hide the
+        // dependent's own version from Node's upward walk.
         if let Some(te) = target_edge
-            && te.kind == EdgeKind::Peer
+            && te.kind.is_peer()
             && !self.tree.nodes[target].is_top()
         {
             return Placement::Conflict;
@@ -813,7 +934,7 @@ impl Resolver<'_> {
         if target != my_deepest {
             return Placement::Conflict;
         }
-        if edge.kind != EdgeKind::Peer && target == edge.from {
+        if !edge.kind.is_peer() && target == edge.from {
             return Placement::Replace;
         }
         Placement::Conflict
@@ -853,7 +974,23 @@ impl Resolver<'_> {
     /// this resolver has no `--force` and no peer-conflict override, so a
     /// conflict is reported rather than papered over.
     fn place(&mut self, edge: &Edge) -> Result<Option<usize>, ResolveError> {
-        let dep = self.node_for_edge(edge)?;
+        // An optional peer whose range nothing on the registry satisfies is
+        // skipped, not fatal: npm treats an optional peer as a constraint the
+        // tree may leave unsatisfied, which is the whole point of
+        // `peerDependenciesMeta`. Only `NoMatch` is swallowed -- a registry
+        // that could not be reached (`Source`) or a spec that cannot be read
+        // (`UnsupportedSpec`) is still reported, because that is an
+        // infrastructure or project problem, not an unsatisfiable constraint,
+        // and hiding it would write a lockfile missing a peer the user
+        // believes is installed.
+        let dep = match self.node_for_edge(edge) {
+            Ok(dep) => dep,
+            Err(ResolveError::NoMatch { .. }) if edge.kind == EdgeKind::PeerOptional => {
+                self.give_up_on_optional_peer(edge);
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
         let start = self.deepest_nesting_target(edge.from, &edge.name);
 
         // npm's `explicitRequest`: the user asked for this name by name. It
@@ -872,10 +1009,19 @@ impl Resolver<'_> {
         }
 
         let Some((target, placement)) = chosen else {
-            // Nothing could be placed. For a peer edge this is npm's
+            // An optional peer that cannot be placed is simply left out: it is
+            // a constraint the tree need not satisfy (npm's `peerOptional`).
+            // The edge stays unresolved, and `given_up` stops the fixpoint
+            // re-offering it.
+            if edge.kind == EdgeKind::PeerOptional {
+                self.give_up_on_optional_peer(edge);
+                return Ok(None);
+            }
+            // Nothing could be placed. For a required peer edge this is npm's
             // ERESOLVE; for a registry dependency it means the tree cannot
             // express the request, which is a real failure and not something
-            // to warn about.
+            // to warn about. Either way the message names the package and the
+            // spec the requester asked for.
             return Err(ResolveError::NoMatch {
                 name: edge.name.clone(),
                 spec: edge.spec.clone(),
@@ -990,8 +1136,39 @@ impl Resolver<'_> {
         let is_top = self.tree.nodes[node].is_top();
         let manifest = self.tree.nodes[node].manifest.clone();
         let mut edges: BTreeMap<String, Edge> = BTreeMap::new();
-        let groups: [(&str, EdgeKind); 3] = [
-            ("peerDependencies", EdgeKind::Peer),
+        // `peerDependenciesMeta` decides which peers are optional, so it is
+        // read once. A peer is OPTIONAL only when the meta entry is an object
+        // with `optional: true`; anything else (absent, an object without the
+        // key, `{optional: false}`, a non-object) leaves it required, which is
+        // npm's own reading and what `remove::dep_kinds` does with the same
+        // field.
+        let optional_peer = |name: &str| {
+            manifest
+                .get("peerDependenciesMeta")
+                .and_then(Value::as_object)
+                .and_then(|meta| meta.get(name))
+                .and_then(Value::as_object)
+                .and_then(|flags| flags.get("optional"))
+                .and_then(Value::as_bool)
+                == Some(true)
+        };
+        // Peer first, then prod and optional: npm's load order, where the last
+        // kind loaded for a name wins. So a name in both `peerDependencies`
+        // and `dependencies` ends up a prod edge, as npm's `#loadDeps` does.
+        if let Some(deps) = manifest.get("peerDependencies").and_then(Value::as_object) {
+            for (name, spec) in deps {
+                let spec = spec.as_str().unwrap_or_default();
+                let kind = if optional_peer(name) {
+                    EdgeKind::PeerOptional
+                } else {
+                    EdgeKind::Peer
+                };
+                if let Ok(edge) = make_edge(node, name, spec, kind) {
+                    edges.insert(name.clone(), edge);
+                }
+            }
+        }
+        let groups: [(&str, EdgeKind); 2] = [
             ("dependencies", EdgeKind::Prod),
             ("optionalDependencies", EdgeKind::Optional),
         ];
@@ -1265,6 +1442,7 @@ mod tests {
             &mut src,
             &EngineEnv::none(),
             &[],
+            &[],
         )
         .unwrap();
         // One c at the top, not two nested copies.
@@ -1293,6 +1471,7 @@ mod tests {
             &root(&[("a", "^1.0.0"), ("b", "^2.0.0")]),
             &mut src,
             &EngineEnv::none(),
+            &[],
             &[],
         )
         .unwrap();
@@ -1326,6 +1505,7 @@ mod tests {
             &root(&[("a", "^1.0.0"), ("d", "^1.0.0")]),
             &mut src,
             &EngineEnv::none(),
+            &[],
             &[],
         )
         .unwrap();
@@ -1461,6 +1641,7 @@ mod tests {
             &mut src,
             &EngineEnv::none(),
             &[],
+            &[],
         ) {
             Err(ResolveError::Source { name, .. }) => assert_eq!(name, "nope"),
             other => panic!("expected a Source error, got {other:?}"),
@@ -1479,6 +1660,7 @@ mod tests {
             &root(&[("a", "^1.0.0"), ("b", "^2.0.0")]),
             &mut src,
             &EngineEnv::none(),
+            &[],
             &[],
         )
         .unwrap();
@@ -1561,6 +1743,7 @@ mod tests {
             &mut src,
             &EngineEnv::none(),
             &[],
+            &[],
         )
         .unwrap();
         assert_eq!(tree.nodes[1].version.normalized(), "2.1.3");
@@ -1574,6 +1757,7 @@ mod tests {
             &root(&[("ms", "2.1.0")]),
             &mut src,
             &EngineEnv::none(),
+            &[],
             &[],
         )
         .unwrap();
@@ -1593,6 +1777,7 @@ mod tests {
             &root(&[("left", "^1.0.0"), ("right", "^1.0.0")]),
             &mut src,
             &EngineEnv::none(),
+            &[],
             &[],
         )
         .unwrap();
@@ -1700,6 +1885,130 @@ mod tests {
             tree.nodes[index].version.normalized(),
             "1.0.0",
             "naming `a` must not move the transitive `c`"
+        );
+    }
+
+    // ── Peers ───────────────────────────────────────────────────────────
+
+    /// A source built from full version records, so a package can declare
+    /// peers (required or optional). The `publish` helper above cannot, which
+    /// is why every peer test uses this one.
+    fn peer_source(packages: &[(&str, &[(&str, &[(&str, &str)], &[(&str, &str, bool)])])]) -> MapSource {
+        let mut source = MapSource::new();
+        for (name, versions) in packages {
+            source.publish_full(name, versions);
+        }
+        source
+    }
+
+    /// A required peer IS placed, at the top level, beside its dependent. The
+    /// crate used to claim peers were "recorded but not placed"; they are in
+    /// fact placed, and this pins that.
+    #[test]
+    fn a_required_peer_is_placed_beside_its_dependent() {
+        let mut src = peer_source(&[
+            ("a", &[("1.0.0", &[], &[("ms", "^2.0.0", false)])]),
+            ("ms", &[("2.1.3", &[], &[])]),
+        ]);
+        let tree = resolve(
+            &root(&[("a", "^1.0.0")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[],
+            &[],
+        )
+        .expect("a required peer resolves");
+        // The peer is hoisted to the top, the same level as `a` -- a peer
+        // cannot go INSIDE the node that peers on it, so it lands at or above.
+        assert_eq!(keys(&tree), ["", "node_modules/a", "node_modules/ms"]);
+        let a = tree.at_key("node_modules/a").expect("a");
+        let ms = tree.at_key("node_modules/ms").expect("ms");
+        // Node's own resolution from `a` finds the peer.
+        assert_eq!(tree.resolve_name(a, "ms"), Some(ms));
+        let edge = &tree.nodes[a].edges_out["ms"];
+        assert_eq!(edge.kind, EdgeKind::Peer);
+        assert_eq!(edge.to, Some(ms), "the peer edge is resolved");
+    }
+
+    /// A required peer nothing can satisfy is refused by name. This is the
+    /// npm `ERESOLVE` case, which oam reports as a `NoMatch` naming the
+    /// package and range.
+    #[test]
+    fn an_unsatisfiable_required_peer_is_refused() {
+        let mut src = peer_source(&[
+            ("a", &[("1.0.0", &[], &[("ms", "^2.0.0", false)])]),
+            ("ms", &[("1.0.0", &[], &[])]), // only 1.x exists
+        ]);
+        match resolve(&root(&[("a", "^1.0.0")]), &mut src, &EngineEnv::none(), &[], &[]) {
+            Err(ResolveError::NoMatch { name, spec }) => {
+                assert_eq!(name, "ms");
+                assert_eq!(spec, "^2.0.0");
+            }
+            other => panic!("expected a NoMatch for the peer, got {other:?}"),
+        }
+    }
+
+    /// An OPTIONAL peer that nothing can satisfy is NOT fatal: it is a
+    /// constraint the tree may leave unsatisfied. Before the optional split
+    /// this hard-failed, which made a real project that optional-peers on an
+    /// absent tool uninstallable.
+    #[test]
+    fn an_unsatisfiable_optional_peer_is_left_out() {
+        let mut src = peer_source(&[
+            ("a", &[("1.0.0", &[], &[("ms", "^2.0.0", true)])]),
+            ("ms", &[("1.0.0", &[], &[])]), // only 1.x, which ^2.0.0 excludes
+        ]);
+        let tree = resolve(&root(&[("a", "^1.0.0")]), &mut src, &EngineEnv::none(), &[], &[])
+            .expect("an optional peer is not a requirement");
+        assert_eq!(keys(&tree), ["", "node_modules/a"]);
+    }
+
+    /// An optional peer IS placed when the tree can satisfy it -- optional
+    /// means "may be absent", not "never installed".
+    #[test]
+    fn a_satisfiable_optional_peer_is_placed() {
+        let mut src = peer_source(&[
+            ("a", &[("1.0.0", &[], &[("ms", "^2.0.0", true)])]),
+            ("ms", &[("2.1.3", &[], &[])]),
+        ]);
+        let tree = resolve(&root(&[("a", "^1.0.0")]), &mut src, &EngineEnv::none(), &[], &[])
+            .expect("a satisfiable optional peer resolves");
+        assert_eq!(keys(&tree), ["", "node_modules/a", "node_modules/ms"]);
+    }
+
+    /// A peer is never nested INSIDE the node that peers on it -- the whole
+    /// point of `deepest_nesting_target` walking up past a peer edge.
+    #[test]
+    fn a_peer_is_never_nested_under_its_dependent() {
+        // root -> b -> a, and a peers on ms: even though a is one level down,
+        // its peer hoists to the TOP rather than under a or under b.
+        let mut src = peer_source(&[
+            ("b", &[("1.0.0", &[("a", "^1.0.0")], &[])]),
+            ("a", &[("1.0.0", &[], &[("ms", "^2.0.0", false)])]),
+            ("ms", &[("2.1.3", &[], &[])]),
+        ]);
+        let tree = resolve(
+            &root(&[("b", "^1.0.0")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[],
+            &[],
+        )
+        .expect("resolves");
+        assert!(
+            tree.at_key("node_modules/ms").is_some(),
+            "the peer lands at the top: {:?}",
+            keys(&tree)
+        );
+        assert!(
+            tree.at_key("node_modules/a/node_modules/ms").is_none(),
+            "and never under its dependent: {:?}",
+            keys(&tree)
+        );
+        assert!(
+            tree.at_key("node_modules/b/node_modules/ms").is_none(),
+            "nor under an ancestor of the dependent: {:?}",
+            keys(&tree)
         );
     }
 }

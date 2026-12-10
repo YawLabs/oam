@@ -4017,6 +4017,20 @@ impl AddSaveOptions<'_> {
 /// The root entry mirrors the manifest's four maps (which is what npm writes
 /// for the project itself), and every placed node becomes one entry written by
 /// [`oam_pkg::entry::entry`], so the field set is the one the corpus pins.
+///
+/// # The flags are computed, not read off the tree
+///
+/// `entry` writes the `dev`/`optional`/`devOptional`/`peer`/`extraneous`
+/// fields into each entry it is handed, and it is handed
+/// [`EntryFlags::default`] here on purpose: the real values are computed
+/// afterwards by [`oam_pkg::remove::entry_dep_flags`], npm's reachability pass
+/// over the WHOLE graph. That is not indirection for its own sake -- `peer`
+/// and `extraneous` are properties of which edges reach a node, so they cannot
+/// be read off one node in isolation. The tree records `dev`/`optional` as
+/// booleans, which happened to be right for the two simplest cases and wrong
+/// for the rest: `peer` was hardcoded false, so every peer-only node oam wrote
+/// lost its flag, and `devOptional` was `dev && optional` rather than npm's
+/// "dev or optional, but neither alone".
 fn write_lockfile_from_tree(
     lock: &mut oam_pkg::lockdoc::LockDoc,
     manifest: &oam_pkg::manifest::Manifest,
@@ -4059,13 +4073,6 @@ fn write_lockfile_from_tree(
             continue;
         };
         let node = &tree.nodes[index];
-        let flags = EntryFlags {
-            dev: node.dev,
-            optional: node.optional,
-            dev_optional: node.dev && node.optional,
-            peer: false,
-            extraneous: false,
-        };
         let written = entry(&EntryInput {
             key: &key,
             manifest: &node.manifest,
@@ -4074,9 +4081,37 @@ fn write_lockfile_from_tree(
             resolved: node.resolved.as_deref(),
             in_bundle: false,
             is_top: false,
-            flags,
+            // Every flag is filled in by the reachability pass below.
+            flags: EntryFlags::default(),
         });
         lock.set_value(&key, &Value::Object(written))?;
+    }
+
+    // Now that every entry exists, compute the flags over the finished graph.
+    // A lockfile this function just wrote cannot hold a shape the pass
+    // refuses (its keys are all `node_modules` paths and it has a root entry),
+    // so a refusal here is a bug rather than something a user did.
+    let flags = oam_pkg::remove::entry_dep_flags(lock).map_err(|e| {
+        oam_pkg::lockdoc::LockError::Unsupported {
+            what: format!("the lockfile oam just wrote is not one oam can read back: {e}"),
+        }
+    })?;
+    // `entry_dep_flags` returns one per key in `lock.keys()` order, so the two
+    // walk together; the keys are collected first because `get_mut` borrows the
+    // lock mutably while the iterator would still hold it.
+    let keys: Vec<String> = lock.keys().map(str::to_owned).collect();
+    for (key, flags) in keys.iter().zip(&flags) {
+        if key.is_empty() {
+            continue;
+        }
+        let Some(mut entry) = lock.get_mut(key) else {
+            continue;
+        };
+        entry.set_flag(oam_pkg::lockdoc::Flag::Extraneous, flags.extraneous)?;
+        entry.set_flag(oam_pkg::lockdoc::Flag::Dev, flags.dev)?;
+        entry.set_flag(oam_pkg::lockdoc::Flag::Optional, flags.optional)?;
+        entry.set_flag(oam_pkg::lockdoc::Flag::DevOptional, flags.dev_optional)?;
+        entry.set_flag(oam_pkg::lockdoc::Flag::Peer, flags.peer)?;
     }
     Ok(())
 }

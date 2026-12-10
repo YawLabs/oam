@@ -175,7 +175,9 @@ fn the_read_path_produces_a_lockfile_that_round_trips() {
     assert!(root_key.is_empty());
 
     // The root entry: the project's own manifest, with its dependencies.
-    let root_index = tree.at_key("").expect("the root node");
+    // (The root node's index is not needed -- the key `""` is what the entry
+    // is written under; asserting it exists is what this line is for.)
+    assert!(tree.at_key("").is_some(), "the tree has a root node");
     let root_entry = entry(&EntryInput {
         key: "",
         manifest: &manifest,
@@ -416,6 +418,7 @@ fn a_file_dependency_is_refused_without_fetching() {
         0,
         "a refused shape must not cost a request"
     );
+}
 
 /// An explicit request through the real client replaces a satisfying pin: the
 /// `oam add foo@2` case, end to end.

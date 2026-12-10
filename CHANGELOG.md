@@ -41,6 +41,13 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
   a missing lockfile is `OAM-PKG0019` and a stale one is `OAM-PKG0020`. A version already
   pinned that still satisfies its range keeps its version, so making a lockfile current does
   not churn what it did not have to.
+- **Peer dependencies resolve.** `resolve` reads `peerDependenciesMeta`, so an optional peer
+  (`{"optional": true}`) is a constraint the tree may leave unsatisfied rather than a hard
+  failure, and a lockfile oam writes records the `peer` flag on a peer-only node. The flag comes
+  from `oam_pkg::remove`'s reachability pass (`remove::entry_dep_flags`), shared with the
+  lockfile writer rather than re-derived, because `peer` is a property of the whole graph. Not
+  modelled yet: npm's peer-*set* co-placement and `override`/`--force` conflict resolution, so a
+  graph whose peers genuinely disagree is refused rather than approximated.
 
 ### Changed
 

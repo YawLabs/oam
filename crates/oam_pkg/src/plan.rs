@@ -462,14 +462,14 @@ mod tests {
     /// The root request carries all four maps, and a workspace is refused.
     #[test]
     fn the_root_request_carries_the_four_maps() {
-        let manifest = manifest(
+        let parsed = manifest(
             r#"{"name":"x","version":"1.0.0",
                 "dependencies":{"a":"^1.0.0"},
                 "devDependencies":{"b":"^2.0.0"},
                 "optionalDependencies":{"c":"^3.0.0"},
                 "peerDependencies":{"d":"^4.0.0"}}"#,
         );
-        let root = root_request(&manifest).expect("a resolvable root");
+        let root = root_request(&parsed).expect("a resolvable root");
         assert_eq!(root.name.as_deref(), Some("x"));
         assert_eq!(root.version.as_deref(), Some("1.0.0"));
         assert_eq!(root.dependencies, vec![("a".to_owned(), "^1.0.0".to_owned())]);

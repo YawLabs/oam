@@ -133,6 +133,17 @@ pub enum LockError {
     /// A name whose place in npm's order cannot be proven.
     #[error(transparent)]
     Unsortable(#[from] Unsortable),
+    /// The lockfile holds a shape this writer does not model -- a workspace, a
+    /// `link` entry, a key that is not a `node_modules` path, or no root
+    /// entry. For a lockfile this crate just wrote itself, which is the one
+    /// caller that uses this, any of those is a bug rather than user input:
+    /// the writer only emits `node_modules` paths under a root entry it writes
+    /// first.
+    #[error("cannot write this lockfile: {what}")]
+    Unsupported {
+        /// What was found, named for a reader who has to act on it.
+        what: String,
+    },
     /// The file could not be read.
     #[error("cannot read {}: {source}", path.display())]
     Read {

@@ -36,7 +36,9 @@
 //! * [`entry`] -- writing one `packages` entry from a picked manifest, as
 //!   npm's `metaFromNode` does.
 //! * [`remove`] -- dropping a package from both documents: the root edges,
-//!   the now-unreachable nodes, and the recomputed flags.
+//!   the now-unreachable nodes, and the recomputed flags. Its flag walk is
+//!   also what the lockfile writer uses ([`remove::entry_dep_flags`]), because
+//!   the `peer` and `extraneous` flags are a property of the whole graph.
 //! * [`update`] -- re-resolving inside the ranges `package.json` already
 //!   declares: which pins to drop, and what moved. No algorithm of its own --
 //!   an update is an install with the pins for the named packages dropped, so
@@ -53,10 +55,18 @@
 //! # What is refused, by name
 //!
 //! Workspaces, `file:`/link dependencies, git and remote-tarball specs, and
-//! peer-dependency *placement* (peer edges constrain placement, but a peer set
-//! is not co-placed). Each is a shape this crate cannot model faithfully, and
-//! a half-handled one would produce a tree that looks right and resolves
-//! wrong.
+//! peer dependencies that genuinely conflict. Each is a shape this crate
+//! cannot model faithfully, and a half-handled one would produce a tree that
+//! looks right and resolves wrong.
+//!
+//! Peers themselves ARE handled: [`resolve`] places a peer edge at or above
+//! its dependent, reads `peerDependenciesMeta` so an optional peer is a
+//! constraint it may leave unsatisfied, and records the `peer` flag through
+//! [`remove`]'s flag computation. What is not modelled is npm's *peer-set*
+//! co-placement -- placing a dependent together with all of its peers as one
+//! unit -- and its `override`/`--force` conflict resolution, so a pair of
+//! peers that genuinely disagree is refused rather than resolved. A
+//! conflict-free peer graph, which is the common case, resolves as npm does.
 
 #![forbid(unsafe_code)]
 

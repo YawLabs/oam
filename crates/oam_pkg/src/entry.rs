@@ -342,26 +342,26 @@ mod tests {
     #[test]
     fn an_alias_entry_writes_the_real_name() {
         let manifest = json!({ "name": "other", "version": "1.0.0" });
-        let entry = entry(&input("node_modules/x", &manifest));
-        assert_eq!(entry.get("name").unwrap(), "other", "the alias's real name");
+        let written = entry(&input("node_modules/x", &manifest));
+        assert_eq!(written.get("name").unwrap(), "other", "the alias's real name");
 
         // And a normal entry does not, because the key already says it.
         let manifest = json!({ "name": "x", "version": "1.0.0" });
-        let entry = entry(&input("node_modules/x", &manifest));
-        assert!(!entry.contains_key("name"));
+        let written = entry(&input("node_modules/x", &manifest));
+        assert!(!written.contains_key("name"));
     }
 
     /// A scoped key keeps its scope whole, so `name` is not written for it.
     #[test]
     fn a_scoped_key_supplies_the_name() {
         let manifest = json!({ "name": "@types/node", "version": "20.0.0" });
-        let entry = entry(&input("node_modules/@types/node", &manifest));
-        assert!(!entry.contains_key("name"), "the scope and name match the key");
-        assert_eq!(entry.get("version").unwrap(), "20.0.0");
+        let written = entry(&input("node_modules/@types/node", &manifest));
+        assert!(!written.contains_key("name"), "the scope and name match the key");
+        assert_eq!(written.get("version").unwrap(), "20.0.0");
 
         // A nested copy's name comes from its own last segment.
-        let entry = entry(&input("node_modules/a/node_modules/@types/node", &manifest));
-        assert!(!entry.contains_key("name"));
+        let written = entry(&input("node_modules/a/node_modules/@types/node", &manifest));
+        assert!(!written.contains_key("name"));
     }
 
     /// `extraneous` is exclusive: npm writes it alone, suppressing the rest.
@@ -462,8 +462,8 @@ mod tests {
             "version": "1.0.0",
             "license": { "type": "ISC", "url": "https://example.test/license" }
         });
-        let entry = entry(&input("node_modules/x", &manifest));
-        assert_eq!(entry.get("license").unwrap(), "ISC");
+        let written = entry(&input("node_modules/x", &manifest));
+        assert_eq!(written.get("license").unwrap(), "ISC");
 
         // A license object with no type passes through as given (npm only
         // reduces when `type` is present and truthy).
@@ -472,8 +472,8 @@ mod tests {
             "version": "1.0.0",
             "license": { "url": "https://example.test/license" }
         });
-        let entry = entry(&input("node_modules/x", &manifest));
-        assert!(entry.get("license").unwrap().is_object());
+        let written = entry(&input("node_modules/x", &manifest));
+        assert!(written.get("license").unwrap().is_object());
     }
 
     /// `_integrity` is written as `integrity`, the underscore stripped.
@@ -539,13 +539,13 @@ mod tests {
         entry_input.in_bundle = true;
         entry_input.integrity = None;
         entry_input.resolved = None;
-        let entry = entry(&entry_input);
-        assert_eq!(entry.get("inBundle").unwrap(), true);
+        let written = entry(&entry_input);
+        assert_eq!(written.get("inBundle").unwrap(), true);
 
         // Not bundled: no field at all (npm writes flags only when true).
         let mut plain = input("node_modules/async", &manifest);
         plain.in_bundle = false;
-        let entry = entry(&plain);
-        assert!(!entry.contains_key("inBundle"));
+        let written = entry(&plain);
+        assert!(!written.contains_key("inBundle"));
     }
 }

@@ -341,7 +341,12 @@ mod tests {
                 "node_modules/ms":{"version":"2.1.3"}}}"#,
         );
         let tree = tree_of(&[("ms", "2.1.3")]);
-        let report = report(&before, &tree, &manifest(r#"{"name":"x","dependencies":{"ms":"^2.1.0"}}"#), &[]);
+        let report = report(
+            &before,
+            &tree,
+            &manifest(r#"{"name":"x","dependencies":{"ms":"^2.1.0"}}"#),
+            &[],
+        );
         assert!(report.is_empty());
         assert!(report.absent.is_empty());
     }
@@ -349,12 +354,15 @@ mod tests {
     /// A requested name that is not a dependency is reported, not resolved.
     #[test]
     fn a_requested_name_that_is_not_a_dependency_is_absent() {
-        let manifest = manifest(r#"{"name":"x","dependencies":{"ms":"^2.1.0"}}"#);
-        assert_eq!(absent(&manifest, &["left-pad".to_owned()]), vec!["left-pad".to_owned()]);
-        assert!(absent(&manifest, &["ms".to_owned()]).is_empty());
+        let parsed = manifest(r#"{"name":"x","dependencies":{"ms":"^2.1.0"}}"#);
+        assert_eq!(
+            absent(&parsed, &["left-pad".to_owned()]),
+            vec!["left-pad".to_owned()]
+        );
+        assert!(absent(&parsed, &["ms".to_owned()]).is_empty());
         // A dev dependency counts as a dependency.
-        let manifest = manifest(r#"{"name":"x","devDependencies":{"typescript":"^5.0.0"}}"#);
-        assert!(absent(&manifest, &["typescript".to_owned()]).is_empty());
+        let parsed = manifest(r#"{"name":"x","devDependencies":{"typescript":"^5.0.0"}}"#);
+        assert!(absent(&parsed, &["typescript".to_owned()]).is_empty());
     }
 
     /// A nested duplicate does not read as a change: the shallowest version

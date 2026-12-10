@@ -503,7 +503,10 @@ mod tests {
         for bad in ["", "registry.npmjs.org", "//host/x", "ftp://host", "file:///tmp"] {
             match Registry::new(Some(bad), client()) {
                 Err(RegistryClientError::BadRegistryUrl { .. }) => {}
-                other => panic!("{bad:?} must be refused, got {other:?}"),
+                Err(other) => panic!("{bad:?} must be refused, got the wrong error: {other}"),
+                // `Registry` is deliberately not `Debug` (it holds a client),
+                // so the success case names the failure instead of printing it.
+                Ok(_) => panic!("{bad:?} must be refused, but it was accepted"),
             }
         }
         // Trailing slashes are normalized away, so the packument URL has one.
