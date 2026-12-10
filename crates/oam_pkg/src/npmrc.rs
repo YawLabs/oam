@@ -8,7 +8,8 @@
 //! * `//host/path/:_authToken` -- a bearer token, keyed by the URL PREFIX it
 //!   may be sent to.
 //! * `//host/path/:_auth` -- a base64 `user:password`, npm's older spelling.
-//! * `${VAR}` / `${VAR-default}` -- environment expansion, npm's own.
+//! * `${VAR}` / `${VAR?}` -- environment expansion, npm's own: set expands,
+//!   unset without `?` stays LITERAL `${VAR}`, unset with `?` becomes empty.
 //!
 //! # Layering, and which value wins
 //!
@@ -168,6 +169,16 @@ impl Npmrc {
                 npmrc.ignored.push(key_lower);
             }
         }
+        // A repeated key in ONE file takes npm's ini rule: the LAST wins. A
+        // `Vec` plus a stable sort would keep the FIRST (a stable sort
+        // preserves input order among equal keys and `credential_for` takes
+        // the first match), which is the opposite of npm -- so collapse to a
+        // map keyed by prefix, where a later insert overwrites an earlier one.
+        let mut by_prefix: BTreeMap<String, Credential> = BTreeMap::new();
+        for credential in npmrc.credentials.drain(..) {
+            by_prefix.insert(credential.prefix.clone(), credential);
+        }
+        npmrc.credentials = by_prefix.into_values().collect();
         // Longest prefix first, so `Credential::get` can take the first match
         // and get npm's rule (a specific key beats a general one).
         npmrc.credentials.sort_by(|a, b| {
@@ -402,36 +413,64 @@ fn unquote(value: &str) -> String {
     value.to_owned()
 }
 
-/// npm's `${VAR}` / `${VAR-default}` expansion.
+/// npm's `${VAR}` / `${VAR?}` expansion, measured against
+/// `@npmcli/config/lib/env-replace.js` (npm 11):
 ///
-/// `${VAR}` is the variable's value, or the empty string when unset.
-/// `${VAR-default}` is the variable's value when set, else `default` (npm
-/// spells this `${VAR:-default}` and `${VAR-default}` alike; both are
-/// accepted here and treated the same, which is npm's behaviour for a config
-/// value). A `$` not followed by `{` is a literal `$`.
+/// * `${VAR}` becomes the variable's value when SET, and the LITERAL text
+///   `${VAR}` when unset -- npm replaces with `$\{name}` (the backslash is
+///   consumed, leaving the literal), it does not blank it out. This is why a
+///   missing token shows up as the literal string in a request rather than as
+///   an empty header: that is npm's behaviour, and reproducing it means a
+///   misconfiguration is visible instead of silently sending nothing.
+/// * `${VAR?}` becomes the value when set, and the EMPTY string when unset --
+///   the `?` modifier is npm's way to ask for a blank fallback.
+/// * A `$` not followed by `{` is a literal `$`.
+///
+/// npm has NO `${VAR-default}` form: starting to support one would diverge
+/// from every lockfile npm writes and every `.npmrc` npm reads.
 fn expand(text: &str, env: &dyn Fn(&str) -> Option<String>) -> String {
     let mut out = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(open) = rest.find("${") {
         out.push_str(&rest[..open]);
         let after = &rest[open + 2..];
-        let Some(close) = after.find('}') else {
-            // No closing brace: the `${` is literal, as npm's parser leaves it.
+        // npm's name class is `[^${}?]+`: a `?` or a brace ends the name, so
+        // the first of either closes the expression.
+        let end = after
+            .find(|c| c == '}' || c == '?' || c == '$' || c == '{');
+        let Some(end) = end else {
+            // No `}` at all: the `${` is literal, as npm's regex (which
+            // requires a closing `}`) leaves it.
             out.push_str(&rest[open..]);
             return out;
         };
-        let inner = &after[..close];
-        // `${VAR-default}` or `${VAR:-default}`: split on the first `-`,
-        // dropping a `:` immediately before it.
-        let (name, default) = match inner.split_once('-') {
-            Some((name, default)) => (name.trim_end_matches(':'), Some(default)),
-            None => (inner, None),
-        };
-        match env(name) {
-            Some(value) => out.push_str(&value),
-            None => out.push_str(default.unwrap_or("")),
+        if after.as_bytes()[end] != b'}' {
+            // The name ended at a `?` (or a stray brace/dollar). Only `?}` is
+            // npm's modifier; anything else is a literal `${` that the regex
+            // would not have matched.
+            if after[end..].starts_with("?}") {
+                let name = &after[..end];
+                match env(name) {
+                    Some(value) => out.push_str(&value),
+                    None => {} // `${VAR?}` blanks an unset variable
+                }
+                rest = &after[end + 2..];
+                continue;
+            }
+            out.push_str(&rest[open..]);
+            return out;
         }
-        rest = &after[close + 1..];
+        let name = &after[..end];
+        match env(name) {
+            // Unset: npm leaves the expression as literal text, not empty.
+            None => {
+                out.push_str("${");
+                out.push_str(name);
+                out.push('}');
+            }
+            Some(value) => out.push_str(&value),
+        }
+        rest = &after[end + 1..];
     }
     out.push_str(rest);
     out
@@ -618,14 +657,35 @@ mod tests {
         assert_eq!(npmrc.registry_for("@other/x"), Some("https://public.example.test"));
     }
 
-    /// `${VAR}` expands, unset becomes empty, and a default is honoured.
+    /// A repeated key in ONE file follows npm's ini rule: the LAST wins. A
+    /// stable sort over a `Vec` would have kept the FIRST, which is the
+    /// opposite and would send a stale token.
+    #[test]
+    fn a_repeated_key_in_one_file_keeps_the_last() {
+        let npmrc = Npmrc::parse(
+            "//host.example.test/:_authToken=first\n\
+             //host.example.test/:_authToken=second\n",
+            &no_env,
+        )
+        .unwrap();
+        assert_eq!(
+            npmrc
+                .credential_for("https://host.example.test/x")
+                .map(Credential::header),
+            Some("Bearer second"),
+            "npm's ini rule is last-wins"
+        );
+    }
+
+    /// `${VAR}` expands when set; when UNSET it stays LITERAL (npm's rule,
+    /// measured against `env-replace.js`), and `${VAR?}` blanks it instead.
     #[test]
     fn environment_expansion() {
         let env = env_of(&[("TOKEN", "s3cret")]);
         let npmrc = Npmrc::parse(
             "//host.example.test/:_authToken=${TOKEN}\n\
-             //other.example.test/:_authToken=${MISSING}\n\
-             registry=https://h-${MISSING-default.example.test}\n",
+             //blank.example.test/:_authToken=${MISSING?}\n\
+             //literal.example.test/:_authToken=${MISSING}\n",
             &env,
         )
         .unwrap();
@@ -634,13 +694,22 @@ mod tests {
             .credential_for("https://host.example.test/lodash")
             .expect("the expanded token applies");
         assert_eq!(credential.header(), "Bearer s3cret");
-        // An unset variable with no default is empty, so there is no
+        // `${VAR?}` (the `?` modifier) is the blank fallback, so there is no
         // credential at all -- not a "Bearer " header.
         assert!(
-            npmrc.credential_for("https://other.example.test/x").is_none(),
-            "an empty token is no token"
+            npmrc.credential_for("https://blank.example.test/x").is_none(),
+            "`${{VAR?}}` blanks an unset variable, so there is no token"
         );
-        assert_eq!(npmrc.registry(), Some("https://h-default.example.test"));
+        // Without the modifier an unset variable stays literal, which is
+        // npm's behaviour: the header carries the literal text, so a
+        // misconfiguration is visible rather than silently empty.
+        assert_eq!(
+            npmrc
+                .credential_for("https://literal.example.test/x")
+                .map(Credential::header),
+            Some("Bearer ${MISSING}"),
+            "an unset variable without `?` stays literal, as npm leaves it"
+        );
     }
 
     /// A credential is sent only to the host it names -- never to a different

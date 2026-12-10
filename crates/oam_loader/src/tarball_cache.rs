@@ -8,12 +8,15 @@
 //!
 //! # Layout, and why the key is the integrity
 //!
-//! `<cache_root>/tarballs/<sha512-...>`, where the file name is the SRI
-//! integrity string the lockfile records, `/`-free and case-preserved. The
-//! tarball bytes are what npm's `integrity` field hashes, so the integrity IS
-//! a content address: if the file exists and hashes to its own name, it is the
-//! bytes the lockfile asked for, with no sidecar, no mtime, no version
-//! string. This mirrors the transpile cache's "existence is freshness" rule.
+//! `<cache_root>/tarballs/<encoded-integrity>`, where the name is the SRI
+//! integrity string the lockfile records, percent-encoded so a base64 `/`
+//! cannot make the name a path (see `file_name_for` -- a PLAIN `/`-containing
+//! integrity rejected outright would make the cache a no-op for 176 of the
+//! 276 integrities in this repo). The tarball bytes are what npm's `integrity`
+//! field hashes, so the integrity is a content address: a hit is the bytes the
+//! lockfile asked for, verified against the integrity STRING the caller
+//! passes, with no sidecar, no mtime, no version string. This mirrors the
+//! transpile cache's "existence is freshness" rule.
 //!
 //! # Re-verification on EVERY read, not just on write
 //!
@@ -65,26 +68,58 @@ pub fn dir() -> Option<PathBuf> {
 }
 
 /// A cache file name for an SRI integrity string, or `None` when it is not
-/// usable as a file name.
+/// usable at all.
 ///
-/// The integrity is used verbatim except for the characters no filesystem
-/// accepts (`:` in a lockfile's `sha512:...` form, if a caller ever passes it;
-/// `/`, `\`, NUL). npm's own cache keys the same way and for the same reason:
-/// the file's name IS its content address, so it must round-trip.
+/// # Why this ENCODES rather than using the integrity verbatim
+///
+/// A base64 hash contains `/`, and `/` is not a legal character in a file
+/// name (it is a path separator). Rejecting such an integrity -- which is
+/// what this did at first -- makes the cache a SILENT NO-OP for 176 of the
+/// 276 integrities checked into this repo, i.e. for most real packages, which
+/// defeats the whole point of the cache. So the unsafe bytes are
+/// percent-encoded instead: `/` becomes `%2F`, `?` becomes `%3F`, a space
+/// becomes `%20`, and so on. The encoding is INJECTIVE (it escapes `%` itself
+/// as `%25`, and none of `%`, uppercase hex digits pair up ambiguously), so
+/// two different integrities never map to one file name.
+///
+/// The name is therefore a filename-safe ENCODING of the content address, not
+/// the address itself. That is still enough for what the cache needs: a read
+/// re-hashes the bytes against the integrity STRING the caller passed, never
+/// against the file name, so the name only has to be a deterministic,
+/// collision-free index.
 fn file_name_for(integrity: &str) -> Option<String> {
     let trimmed = integrity.trim();
     if trimmed.is_empty() || trimmed.len() > 256 {
         return None;
     }
-    // A `/` would make the path a subdirectory (path traversal), `\` would on
-    // Windows, and NUL cannot be in a path at all. Reject rather than rewrite:
-    // a rewritten name would no longer BE the content address, and an
-    // integrity hash never contains these characters.
-    if trimmed.contains(['/', '\\', '\0', ':']) {
-        return None;
+    let mut out = String::with_capacity(trimmed.len() + 8);
+    for byte in trimmed.bytes() {
+        match byte {
+            // The characters an SRI string uses, all legal in a file name on
+            // both platforms: the base64 standard AND url-safe alphabets (`+`,
+            // `-`, `_`; `/` is encoded below), and the `=` padding. `.` is
+            // deliberately NOT here even though a file name allows it: the
+            // orphan sweep recognises its temp siblings by a `.tmp-` marker,
+            // so keeping `.` out of every encoded name means no cache entry
+            // can ever look like one.
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'=' | b'+' => {
+                out.push(byte as char);
+            }
+            // Everything else -- `/` above all -- is percent-encoded. `\`, NUL,
+            // `:` and `.` land here too, so a hostile integrity cannot address
+            // a path outside the cache or masquerade as a temp file.
+            _ => {
+                out.push('%');
+                out.push(HEX[(byte >> 4) as usize] as char);
+                out.push(HEX[(byte & 0x0f) as usize] as char);
+            }
+        }
     }
-    Some(trimmed.to_owned())
+    Some(out)
 }
+
+/// Uppercase hex digits, for [`file_name_for`]'s percent-encoding.
+const HEX: &[u8; 16] = b"0123456789ABCDEF";
 
 /// Reads a cached tarball for `integrity`, re-verifying it against `verify`
 /// before returning it.
@@ -167,9 +202,13 @@ fn put_in(
     }
     // Write through a temp file then rename, so a reader never sees a partial
     // entry under a real name (a same-directory rename is atomic on both
-    // platforms). The temp name is derived from the cache name plus a `.tmp`
-    // suffix, which `sweep_orphans` recognises.
-    let temp_path = dir.join(format!("{name}.tmp"));
+    // platforms). The temp name is UNIQUE PER WRITER -- pid + a process-local
+    // counter -- not just `<name>.tmp`: two `oam install` processes can fetch
+    // the same package at the same time (one machine, two projects), and
+    // `own_files::write` truncates rather than creating exclusively, so a
+    // shared temp name would let them interleave and publish a torn entry.
+    // The transpile cache makes the same argument for its temp names.
+    let temp_path = dir.join(tmp_name(&name));
     if own_files::write(&temp_path, data, Audience::Kept).is_err() {
         let _ = std::fs::remove_file(&temp_path);
         return;
@@ -179,6 +218,18 @@ fn put_in(
         return;
     }
     sweep_orphans(dir);
+}
+
+/// A temp sibling name, unique within this process (the counter) and across
+/// processes (the pid). `sweep_orphans` recognises it by the `.tmp` suffix.
+fn tmp_name(name: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    format!(
+        "{name}.tmp-{}-{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    )
 }
 
 /// Removes leftover `.tmp` files an interrupted store left behind.
@@ -203,7 +254,12 @@ fn sweep_orphans(dir: &Path) {
     let now = std::time::SystemTime::now();
     for entry in entries.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("tmp") {
+        // A temp name is `<encoded-integrity>.tmp-<pid>-<seq>`: the marker is
+        // `.tmp-` IN the name, not an extension (the suffix after the last dot
+        // is `tmp-<pid>-<seq>`, which is why an extension test would miss it).
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if !name.contains(".tmp-") {
             continue;
         }
         let Ok(meta) = entry.metadata() else { continue };
@@ -225,8 +281,13 @@ pub fn stats() -> Option<(usize, u64)> {
     let mut count = 0usize;
     let mut bytes = 0u64;
     for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) == Some("tmp") {
+        // Temp siblings are not cache entries: `.tmp-` in the name, not an
+        // extension (see `sweep_orphans`).
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.contains(".tmp-"))
+        {
             continue;
         }
         if let Ok(meta) = entry.metadata()
@@ -354,15 +415,55 @@ mod tests {
     /// `integrity` in a lockfile cannot address a path outside the cache.
     #[test]
     fn a_traversal_name_is_refused() {
-        assert!(file_name_for("sha512-abc").is_some());
-        assert!(file_name_for("").is_none());
-        assert!(file_name_for("../../etc/passwd").is_none());
-        assert!(file_name_for("a/b").is_none());
+        // A legal base64 integrity is encoded, not rejected: 176 of the 276
+        // integrities in this repo contain `/`, so rejecting it would make the
+        // cache a no-op for most real packages.
+        let with_slash = "sha512-XI5MPzVNApjAyhQzphX8BkmKsKUxD4LdyK24iZeQGinBN9yTQT3bFlCBy/aVx2HrNcqQGsdot8ghrjyrvMCoEA==";
+        let encoded = file_name_for(with_slash).expect("a base64 integrity is storable");
         assert!(
-            file_name_for("sha512:deadbeef").is_none(),
-            "a colon is not a legal file name on Windows"
+            !encoded.contains('/'),
+            "the `/` must not survive into the file name: {encoded}"
         );
+        assert!(
+            encoded.contains("%2F"),
+            "and it is the `/` that is encoded: {encoded}"
+        );
+
+        // Hostile shapes cannot escape the directory: their separators encode
+        // away rather than being refused, so the name is always one path
+        // component.
+        for hostile in ["../../etc/passwd", "a/b", "CON", "NUL", "sha512:deadbeef"] {
+            let name = file_name_for(hostile).unwrap_or_default();
+            assert!(
+                !name.contains('/') && !name.contains('\\') && !name.contains("\0") && !name.contains(':'),
+                "{hostile:?} must encode to one safe component, got {name:?}"
+            );
+        }
+        // The two names that ARE directory entries, not files, encode away
+        // rather than staying legal.
+        assert_eq!(file_name_for(".").as_deref(), Some("%2E"));
+        assert_eq!(file_name_for("..").as_deref(), Some("%2E%2E"));
+        assert!(file_name_for("").is_none());
         assert!(file_name_for(&"x".repeat(300)).is_none());
+    }
+
+    /// The encoding is INJECTIVE, so two different integrities never share a
+    /// cache file (which would serve one package's bytes for another's).
+    #[test]
+    fn the_encoding_is_collision_free() {
+        use std::collections::BTreeSet;
+        let mut seen: BTreeSet<String> = BTreeSet::new();
+        for integrity in [
+            "sha512-abc/def==",
+            "sha512-abc%2Fdef==", // a literal `%2F` must NOT collide with a `/`
+            "sha512-abc%2fdef==", // nor with lowercase hex
+            "sha512-abc def==",
+            "sha512-abc?def==",
+            "sha512-abcdef==",
+        ] {
+            let name = file_name_for(integrity).expect("storable");
+            assert!(seen.insert(name.clone()), "{integrity:?} collided on {name:?}");
+        }
     }
 
     /// `OAM_TARBALL_CACHE=0|off|false|no` asks for the cache off.
