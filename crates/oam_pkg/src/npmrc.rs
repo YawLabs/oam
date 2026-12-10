@@ -158,12 +158,9 @@ impl Npmrc {
                 npmrc.scoped.insert(scope, url);
                 continue;
             }
-            match credential_of(&key, &value)? {
-                Some(credential) => {
-                    npmrc.credentials.push(credential);
-                    continue;
-                }
-                None => {}
+            if let Some(credential) = credential_of(&key, &value)? {
+                npmrc.credentials.push(credential);
+                continue;
             }
             if UNSUPPORTED_KEYS.contains(&key_lower.as_str()) {
                 npmrc.ignored.push(key_lower);
@@ -439,7 +436,7 @@ fn expand(text: &str, env: &dyn Fn(&str) -> Option<String>) -> String {
         let after = &rest[open + 2..];
         // npm's name class is `[^${}?]+`: a `?` or a brace ends the name, so
         // the first of either closes the expression.
-        let end = after.find(|c| c == '}' || c == '?' || c == '$' || c == '{');
+        let end = after.find(['}', '?', '$', '{']);
         let Some(end) = end else {
             // No `}` at all: the `${` is literal, as npm's regex (which
             // requires a closing `}`) leaves it.
@@ -452,9 +449,9 @@ fn expand(text: &str, env: &dyn Fn(&str) -> Option<String>) -> String {
             // would not have matched.
             if after[end..].starts_with("?}") {
                 let name = &after[..end];
-                match env(name) {
-                    Some(value) => out.push_str(&value),
-                    None => {} // `${VAR?}` blanks an unset variable
+                // `${VAR?}` blanks an unset variable.
+                if let Some(value) = env(name) {
+                    out.push_str(&value);
                 }
                 rest = &after[end + 2..];
                 continue;

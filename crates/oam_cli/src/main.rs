@@ -2805,7 +2805,7 @@ fn make_lockfile_current(
             return Some(ExitCode::FAILURE);
         }
     };
-    let registry = match build_registry(registry_url, None, &project_dir, client, json) {
+    let registry = match build_registry(registry_url, None, project_dir, client, json) {
         Ok(registry) => registry,
         Err(e) => {
             render(
