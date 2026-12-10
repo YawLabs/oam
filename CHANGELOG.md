@@ -24,6 +24,8 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
 
 ## [Unreleased]
 
+## [0.24.0] - 2026-12-10
+
 ### Added
 
 - **`oam add`, `oam remove`, `oam update`, and a lockfile-writing `oam install`.** oam's own
@@ -7066,7 +7068,8 @@ releases.
 - The `fork` prewarm pool warms lazily, on first `fork()`.
 - `io_uring` read chunks grow from 64 KiB to 4 MiB, fixing large-file reads.
 
-[Unreleased]: https://github.com/YawLabs/oam/compare/v0.23.1...HEAD
+[Unreleased]: https://github.com/YawLabs/oam/compare/v0.24.0...HEAD
+[0.24.0]: https://github.com/YawLabs/oam/compare/v0.23.1...v0.24.0
 [0.23.1]: https://github.com/YawLabs/oam/compare/v0.23.0...v0.23.1
 [0.23.0]: https://github.com/YawLabs/oam/compare/v0.22.0...v0.23.0
 [0.22.0]: https://github.com/YawLabs/oam/compare/v0.21.1...v0.22.0
