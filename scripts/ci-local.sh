@@ -44,7 +44,7 @@
 #                                            Deno-owned crate, Deno-origin fetch
 #                                            or deno-running build script in
 #                                            the locked build graph)
-#  13. scripts/test-scripts.sh             (GATING; the shell scripts under
+#  12. scripts/test-scripts.sh             (GATING; the shell scripts under
 #                                            scripts/ -- gc-target.sh selection
 #                                            logic, the linux leg's ssh
 #                                            transport choice and process-
@@ -65,7 +65,7 @@
 #                                            whose fault a failed sidecar is,
 #                                            which arm gets the node pin, what
 #                                            an uncalled row counts as)
-#  14. miri aliasing models               (GATING when nightly+miri present,
+#  13. miri aliasing models               (GATING when nightly+miri present,
 #                                            SKIPPED with a notice otherwise --
 #                                            machine-checks the raw-pointer
 #                                            disciplines napi.rs relies on)
