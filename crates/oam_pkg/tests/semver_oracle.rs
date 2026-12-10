@@ -82,7 +82,9 @@ fn option_sets(fixture: &Value) -> Vec<Options> {
         .iter()
         .map(|set| Options {
             loose: set["loose"].as_bool().expect("loose"),
-            include_prerelease: set["includePrerelease"].as_bool().expect("includePrerelease"),
+            include_prerelease: set["includePrerelease"]
+                .as_bool()
+                .expect("includePrerelease"),
         })
         .collect()
 }
@@ -407,7 +409,10 @@ fn max_and_min_satisfying_pick_what_node_semver_picks() {
             }
         }
     }
-    assert!(found >= 5_000, "only {found} of {checked} lookups found a version");
+    assert!(
+        found >= 5_000,
+        "only {found} of {checked} lookups found a version"
+    );
     assert_only_known("maxmin", mismatches, checked);
 }
 

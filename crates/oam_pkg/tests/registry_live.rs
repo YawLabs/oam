@@ -14,9 +14,11 @@
 //! its ring provider and timeouts) lives in `oam_cli`, which is the only crate
 //! that can depend on both.
 
-use oam_pkg::pick::{pick, EngineEnv};
-use oam_pkg::registry::{Registry, RegistryClientError, ABBREVIATED_TYPE, PACKUMENT_ACCEPT};
-use oam_test_registry::{Behaviors, Fault, PackageVersion, Registry as FakeRegistry, Route, Universe};
+use oam_pkg::pick::{EngineEnv, pick};
+use oam_pkg::registry::{ABBREVIATED_TYPE, PACKUMENT_ACCEPT, Registry, RegistryClientError};
+use oam_test_registry::{
+    Behaviors, Fault, PackageVersion, Registry as FakeRegistry, Route, Universe,
+};
 
 /// A client for the loopback server, built in the test rather than taken from
 /// the installer.
@@ -45,7 +47,9 @@ fn universe() -> Universe {
     universe
         .publish(
             "left-pad",
-            PackageVersion::new("1.2.0").license("WTFPL").file("index.js", "1"),
+            PackageVersion::new("1.2.0")
+                .license("WTFPL")
+                .file("index.js", "1"),
         )
         .unwrap()
         .publish(
@@ -75,7 +79,9 @@ fn a_packument_is_fetched_and_picked_from() {
     let registry = Registry::new(Some(&fake.url()), client()).expect("a registry");
     let rt = runtime();
 
-    let packument = registry.packument(&rt, "left-pad", 2).expect("fetch left-pad");
+    let packument = registry
+        .packument(&rt, "left-pad", 2)
+        .expect("fetch left-pad");
     assert_eq!(
         packument.get("name").and_then(|n| n.as_str()),
         Some("left-pad"),
@@ -93,11 +99,15 @@ fn a_packument_is_fetched_and_picked_from() {
     );
 
     // Pick from what came back over the wire.
-    let picked = pick("left-pad", &packument, "^1.2.0", None, &EngineEnv::none())
-        .expect("pick a version");
+    let picked =
+        pick("left-pad", &packument, "^1.2.0", None, &EngineEnv::none()).expect("pick a version");
     assert_eq!(picked.version, "1.3.0");
     assert_eq!(
-        picked.manifest.get("dependencies").and_then(|d| d.get("ms")).and_then(|v| v.as_str()),
+        picked
+            .manifest
+            .get("dependencies")
+            .and_then(|d| d.get("ms"))
+            .and_then(|v| v.as_str()),
         Some("^2.0.0"),
         "the picked manifest carries its dependencies"
     );
@@ -116,8 +126,13 @@ fn a_scoped_package_is_fetched_through_the_escaped_path() {
         format!("{}/@acme%2fcli", fake.url()),
         "the scope slash is escaped"
     );
-    let packument = registry.packument(&rt, "@acme/cli", 2).expect("fetch @acme/cli");
-    assert_eq!(packument.get("name").and_then(|n| n.as_str()), Some("@acme/cli"));
+    let packument = registry
+        .packument(&rt, "@acme/cli", 2)
+        .expect("fetch @acme/cli");
+    assert_eq!(
+        packument.get("name").and_then(|n| n.as_str()),
+        Some("@acme/cli")
+    );
     let picked = pick("@acme/cli", &packument, "*", None, &EngineEnv::none()).expect("pick");
     assert_eq!(picked.version, "2.0.0");
 }
@@ -128,18 +143,23 @@ fn a_scoped_package_is_fetched_through_the_escaped_path() {
 /// reach a reader that did not ask for one.
 #[test]
 fn a_gzip_encoded_packument_is_decoded() {
-    let fake = FakeRegistry::start_with(
-        universe(),
-        Behaviors::new().gzip(Route::Packuments),
-    )
-    .expect("start the registry");
+    let fake = FakeRegistry::start_with(universe(), Behaviors::new().gzip(Route::Packuments))
+        .expect("start the registry");
     let registry = Registry::new(Some(&fake.url()), client()).expect("a registry");
     let rt = runtime();
 
-    let packument = registry.packument(&rt, "left-pad", 2).expect("fetch through gzip");
-    assert_eq!(packument.get("name").and_then(|n| n.as_str()), Some("left-pad"));
+    let packument = registry
+        .packument(&rt, "left-pad", 2)
+        .expect("fetch through gzip");
+    assert_eq!(
+        packument.get("name").and_then(|n| n.as_str()),
+        Some("left-pad")
+    );
     assert!(
-        packument.get("versions").and_then(|v| v.as_object()).is_some(),
+        packument
+            .get("versions")
+            .and_then(|v| v.as_object())
+            .is_some(),
         "the decoded document is the real packument: {packument}"
     );
 
@@ -230,7 +250,10 @@ fn a_transient_failure_is_retried_and_a_client_error_is_not() {
     let packument = registry
         .packument(&rt, "left-pad", 3)
         .expect("a 500 is retried");
-    assert_eq!(packument.get("name").and_then(|n| n.as_str()), Some("left-pad"));
+    assert_eq!(
+        packument.get("name").and_then(|n| n.as_str()),
+        Some("left-pad")
+    );
 
     // The same fault with no retries left is reported, and is marked
     // transient so a caller can tell it from a refusal.
@@ -322,11 +345,8 @@ fn a_token_scoped_to_the_host_reaches_the_wire_and_one_scoped_elsewhere_does_not
     let host = fake.url().replace("http://", "");
 
     // The right token: named for this host, so it is attached and accepted.
-    let npmrc = oam_pkg::npmrc::Npmrc::parse(
-        &format!("//{host}/:_authToken={token}\n"),
-        &|_| None,
-    )
-    .expect("parse the npmrc");
+    let npmrc = oam_pkg::npmrc::Npmrc::parse(&format!("//{host}/:_authToken={token}\n"), &|_| None)
+        .expect("parse the npmrc");
     let credential = npmrc.credential_for(&fake.url());
     assert!(credential.is_some(), "the token is scoped to this host");
     let registry = Registry::new(Some(&fake.url()), client())
@@ -336,7 +356,10 @@ fn a_token_scoped_to_the_host_reaches_the_wire_and_one_scoped_elsewhere_does_not
     let packument = registry
         .packument(&rt, "left-pad", 0)
         .expect("the token is accepted");
-    assert_eq!(packument.get("name").and_then(|n| n.as_str()), Some("left-pad"));
+    assert_eq!(
+        packument.get("name").and_then(|n| n.as_str()),
+        Some("left-pad")
+    );
     // The fake registry records what it saw, so the header is not assumed.
     let requests = fake.requests_matching(&Route::Packuments);
     assert_eq!(
@@ -385,7 +408,10 @@ fn a_guarded_registry_without_a_token_fails_on_status() {
     let rt = runtime();
     match registry.packument(&rt, "left-pad", 0) {
         Err(RegistryClientError::Http { transient, .. }) => {
-            assert!(!transient, "401 is not transient; there is nothing to retry");
+            assert!(
+                !transient,
+                "401 is not transient; there is nothing to retry"
+            );
         }
         other => panic!("expected an HTTP status failure, got {other:?}"),
     }

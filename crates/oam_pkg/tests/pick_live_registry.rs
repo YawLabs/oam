@@ -16,7 +16,7 @@
 use std::io::{Read, Write};
 use std::net::TcpStream;
 
-use oam_pkg::pick::{pick, EngineEnv, PickError};
+use oam_pkg::pick::{EngineEnv, PickError, pick};
 use oam_test_registry::{Behaviors, PackageVersion, Registry, Route, Universe};
 
 /// One GET over a fresh loopback connection, returning the body as text.
@@ -56,7 +56,9 @@ fn universe() -> Universe {
     universe
         .publish(
             "left-pad",
-            PackageVersion::new("1.2.0").license("WTFPL").file("index.js", "1"),
+            PackageVersion::new("1.2.0")
+                .license("WTFPL")
+                .file("index.js", "1"),
         )
         .unwrap()
         .publish(
@@ -92,11 +94,17 @@ fn pick_reads_a_packument_a_registry_actually_serves() {
     // The wire shape is what the parser expects: `versions` keyed by version
     // text, and `dist-tags` carrying `latest`.
     assert!(
-        packument.get("versions").and_then(|v| v.as_object()).is_some(),
+        packument
+            .get("versions")
+            .and_then(|v| v.as_object())
+            .is_some(),
         "a packument has a versions object: {body}"
     );
     assert_eq!(
-        packument.get("dist-tags").and_then(|t| t.get("latest")).and_then(|v| v.as_str()),
+        packument
+            .get("dist-tags")
+            .and_then(|t| t.get("latest"))
+            .and_then(|v| v.as_str()),
         Some("1.3.0"),
         "the highest published version is `latest`"
     );
@@ -117,7 +125,11 @@ fn pick_reads_a_packument_a_registry_actually_serves() {
     // The dependencies the picked manifest carries are the registry's, which
     // is what the resolver places: 1.3.0 depends on ms.
     assert_eq!(
-        picked.manifest.get("dependencies").and_then(|d| d.get("ms")).and_then(|v| v.as_str()),
+        picked
+            .manifest
+            .get("dependencies")
+            .and_then(|d| d.get("ms"))
+            .and_then(|v| v.as_str()),
         Some("^2.0.0"),
         "the picked manifest carries its dependencies: {}",
         picked.manifest
@@ -135,17 +147,28 @@ fn pick_reads_a_packument_a_registry_actually_serves() {
 #[test]
 fn pick_reads_a_scoped_packument() {
     let registry = Registry::start_with(universe(), Behaviors::new()).expect("start registry");
-    let (status, body) = get(registry.url().as_str(), "/@acme%2fcli", &[("Accept", ABBREVIATED)]);
+    let (status, body) = get(
+        registry.url().as_str(),
+        "/@acme%2fcli",
+        &[("Accept", ABBREVIATED)],
+    );
     assert_eq!(status, 200, "a scoped packument is served: {body}");
     let packument: serde_json::Value = serde_json::from_str(&body).expect("JSON");
-    assert_eq!(packument.get("name").and_then(|n| n.as_str()), Some("@acme/cli"));
+    assert_eq!(
+        packument.get("name").and_then(|n| n.as_str()),
+        Some("@acme/cli")
+    );
 
     let picked = pick("@acme/cli", &packument, "*", None, &EngineEnv::none()).expect("scoped pick");
     assert_eq!(picked.version, "2.0.0");
     // The engine field survives into the picked manifest, so the engine check
     // has something to read on a real response.
     assert_eq!(
-        picked.manifest.get("engines").and_then(|e| e.get("node")).and_then(|v| v.as_str()),
+        picked
+            .manifest
+            .get("engines")
+            .and_then(|e| e.get("node"))
+            .and_then(|v| v.as_str()),
         Some(">=18")
     );
 }
@@ -155,7 +178,11 @@ fn pick_reads_a_scoped_packument() {
 #[test]
 fn the_engine_check_reads_a_real_engines_field() {
     let registry = Registry::start_with(universe(), Behaviors::new()).expect("start registry");
-    let (_, body) = get(registry.url().as_str(), "/@acme%2fcli", &[("Accept", ABBREVIATED)]);
+    let (_, body) = get(
+        registry.url().as_str(),
+        "/@acme%2fcli",
+        &[("Accept", ABBREVIATED)],
+    );
     let packument: serde_json::Value = serde_json::from_str(&body).expect("JSON");
 
     // oam claims a node this package accepts.
@@ -187,7 +214,9 @@ fn a_deprecated_version_from_the_registry_still_installs() {
     let (_, body) = get(registry.url().as_str(), "/old", &[("Accept", ABBREVIATED)]);
     let packument: serde_json::Value = serde_json::from_str(&body).expect("JSON");
     assert_eq!(
-        packument["versions"]["1.0.0"].get("deprecated").and_then(|d| d.as_str()),
+        packument["versions"]["1.0.0"]
+            .get("deprecated")
+            .and_then(|d| d.as_str()),
         Some("use new-pkg"),
         "the registry serves the deprecation: {body}"
     );
@@ -209,14 +238,23 @@ fn the_full_packument_parses_too() {
     assert_eq!(status, 200);
     let packument: serde_json::Value = serde_json::from_str(&body).expect("JSON");
     // The full document carries `time`, which the `before` cutoff reads.
-    assert!(packument.get("time").is_some(), "the full document has time: {body}");
+    assert!(
+        packument.get("time").is_some(),
+        "the full document has time: {body}"
+    );
 
     let picked = pick("left-pad", &packument, "^1.2.0", None, &EngineEnv::none()).expect("pick");
     assert_eq!(picked.version, "1.3.0");
 
     // A cutoff before every publish hides every version, which is a NoMatch
     // rather than a panic.
-    match pick("left-pad", &packument, "^1.2.0", Some("1970-01-01T00:00:00Z"), &EngineEnv::none()) {
+    match pick(
+        "left-pad",
+        &packument,
+        "^1.2.0",
+        Some("1970-01-01T00:00:00Z"),
+        &EngineEnv::none(),
+    ) {
         Err(PickError::NoMatch { .. }) => {}
         other => panic!("expected NoMatch under a 1970 cutoff, got {other:?}"),
     }

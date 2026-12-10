@@ -44,7 +44,7 @@
 //! refuses those specs before it gets here. An alias IS handled, since the
 //! resolver picks the aliased package and the manifest records `npm:<real>@<range>`.
 
-use crate::semver::{subset, Options, Range, Version};
+use crate::semver::{Options, Range, Version, subset};
 use crate::spec::{Spec, SpecKind};
 
 /// npm's `save-prefix` config, defaulted as npm defaults it.
@@ -210,11 +210,12 @@ fn range_for(
         spec: spec.to_owned(),
         reason: e.to_string(),
     })?;
-    let prefixed = Range::parse_with(&prefix_range, options).map_err(|e| SaveSpecError::BadRange {
-        name: name.to_owned(),
-        spec: prefix_range.clone(),
-        reason: e.to_string(),
-    })?;
+    let prefixed =
+        Range::parse_with(&prefix_range, options).map_err(|e| SaveSpecError::BadRange {
+            name: name.to_owned(),
+            spec: prefix_range.clone(),
+            reason: e.to_string(),
+        })?;
     if subset(&prefixed, &as_written) {
         Ok(prefix_range)
     } else {
@@ -311,7 +312,10 @@ mod tests {
     #[test]
     fn a_caret_range_is_rewritten_to_the_resolved_version() {
         let spec = save_spec("foo", "^1.2.0", &v("1.2.5"), &SavePrefix::caret()).unwrap();
-        assert_eq!(spec, "^1.2.5", "the prefix wins when it is inside the range");
+        assert_eq!(
+            spec, "^1.2.5",
+            "the prefix wins when it is inside the range"
+        );
     }
 
     /// A range the prefix would WIDEN is kept as written. `1.x <1.2.3` does
@@ -383,7 +387,11 @@ mod tests {
     /// A spec this crate refuses is refused here too, by name.
     #[test]
     fn an_unsupported_spec_is_refused_by_name() {
-        for spec in ["git+https://example.test/a.git", "https://example.test/a.tgz", "file:../a"] {
+        for spec in [
+            "git+https://example.test/a.git",
+            "https://example.test/a.tgz",
+            "file:../a",
+        ] {
             match save_spec("a", spec, &v("1.0.0"), &SavePrefix::caret()) {
                 Err(SaveSpecError::UnsupportedSpec { name, reason, .. }) => {
                     assert_eq!(name, "a");

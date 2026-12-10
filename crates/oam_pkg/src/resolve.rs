@@ -80,7 +80,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::Value;
 
-use crate::pick::{pick, EngineEnv, PickError};
+use crate::pick::{EngineEnv, PickError, pick};
 use crate::semver::{Options, Range, Version};
 use crate::spec::{Spec, SpecKind};
 
@@ -222,12 +222,10 @@ impl MapSource {
                 let mut peer_dependencies = serde_json::Map::new();
                 let mut meta = serde_json::Map::new();
                 for (peer, range, optional) in *peers {
-                    peer_dependencies.insert((*peer).to_owned(), Value::String((*range).to_owned()));
+                    peer_dependencies
+                        .insert((*peer).to_owned(), Value::String((*range).to_owned()));
                     if *optional {
-                        meta.insert(
-                            (*peer).to_owned(),
-                            serde_json::json!({ "optional": true }),
-                        );
+                        meta.insert((*peer).to_owned(), serde_json::json!({ "optional": true }));
                     }
                 }
                 manifest.insert(
@@ -235,8 +233,7 @@ impl MapSource {
                     Value::Object(peer_dependencies),
                 );
                 if !meta.is_empty() {
-                    manifest
-                        .insert("peerDependenciesMeta".to_owned(), Value::Object(meta));
+                    manifest.insert("peerDependenciesMeta".to_owned(), Value::Object(meta));
                 }
             }
             manifest.insert(
@@ -515,9 +512,11 @@ impl RootManifest {
     /// Refuses workspaces and non-registry specs by name: this resolver models
     /// registry dependencies in a hoisted tree, and nothing else.
     pub fn from_manifest(manifest: &Value) -> Result<RootManifest, ResolveError> {
-        let map = manifest.as_object().ok_or_else(|| ResolveError::Unsupported {
-            what: "package.json is not a JSON object".to_owned(),
-        })?;
+        let map = manifest
+            .as_object()
+            .ok_or_else(|| ResolveError::Unsupported {
+                what: "package.json is not a JSON object".to_owned(),
+            })?;
         if map.get("workspaces").is_some() {
             return Err(ResolveError::Unsupported {
                 what: "package.json declares workspaces, which this resolver does not model \
@@ -539,7 +538,10 @@ impl RootManifest {
         };
         Ok(RootManifest {
             name: map.get("name").and_then(Value::as_str).map(str::to_owned),
-            version: map.get("version").and_then(Value::as_str).map(str::to_owned),
+            version: map
+                .get("version")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
             dependencies: deps("dependencies"),
             dev_dependencies: deps("devDependencies"),
             optional_dependencies: deps("optionalDependencies"),
@@ -739,7 +741,11 @@ impl Resolver<'_> {
         // shallower dep first, because it constrains what the deeper ones can
         // do. The tie-break on name is what makes the shape reproducible.
         let depth_of = |index: usize| self.tree.nodes[index].depth(&self.tree.nodes);
-        candidates.sort_by(|a, b| depth_of(a.0).cmp(&depth_of(b.0)).then_with(|| a.1.cmp(&b.1)));
+        candidates.sort_by(|a, b| {
+            depth_of(a.0)
+                .cmp(&depth_of(b.0))
+                .then_with(|| a.1.cmp(&b.1))
+        });
         let (from, name) = candidates.remove(0);
         let depth = depth_of(from);
         if depth > MAX_DEPTH {
@@ -774,9 +780,7 @@ impl Resolver<'_> {
             if is_root || !has_parent {
                 return node;
             }
-            let peers = self
-                .tree
-                .nodes[node]
+            let peers = self.tree.nodes[node]
                 .edges_out
                 .get(name)
                 .is_some_and(|e| e.kind.is_peer());
@@ -1095,8 +1099,8 @@ impl Resolver<'_> {
             spec if spec.is_empty() => String::new(),
             spec => spec.clone(),
         };
-        let picked = pick(&edge.name, &packument, &wanted, None, &self.env).map_err(|e| {
-            match e {
+        let picked =
+            pick(&edge.name, &packument, &wanted, None, &self.env).map_err(|e| match e {
                 PickError::NoMatch { .. } | PickError::UnknownTag { .. } => ResolveError::NoMatch {
                     name: edge.name.clone(),
                     spec: edge.spec.clone(),
@@ -1105,8 +1109,7 @@ impl Resolver<'_> {
                     name: edge.name.clone(),
                     reason: other.to_string(),
                 },
-            }
-        })?;
+            })?;
         Ok(node_from_manifest(
             &edge.name,
             &picked.version,
@@ -1189,9 +1192,7 @@ impl Resolver<'_> {
                 edges.insert(name.clone(), edge);
             }
         }
-        if is_top
-            && let Some(deps) = manifest.get("devDependencies").and_then(Value::as_object)
-        {
+        if is_top && let Some(deps) = manifest.get("devDependencies").and_then(Value::as_object) {
             for (name, spec) in deps {
                 let spec = spec.as_str().unwrap_or_default();
                 if let Ok(edge) = make_edge(node, name, spec, EdgeKind::Dev) {
@@ -1273,20 +1274,14 @@ fn dep_matches_edge(dep: &Node, edge: &Edge) -> bool {
 /// A free function rather than a method: [`Resolver::load_edges`] holds a
 /// `&mut self` while building the edges, and a `&self` method call there would
 /// be a second borrow.
-fn make_edge(
-    from: usize,
-    name: &str,
-    spec: &str,
-    kind: EdgeKind,
-) -> Result<Edge, ResolveError> {
-    let parsed =
-        Spec::resolve(name, spec, crate::spec::Platform::HOST).map_err(|e| {
-            ResolveError::UnsupportedSpec {
-                name: name.to_owned(),
-                spec: spec.to_owned(),
-                reason: e.to_string(),
-            }
-        })?;
+fn make_edge(from: usize, name: &str, spec: &str, kind: EdgeKind) -> Result<Edge, ResolveError> {
+    let parsed = Spec::resolve(name, spec, crate::spec::Platform::HOST).map_err(|e| {
+        ResolveError::UnsupportedSpec {
+            name: name.to_owned(),
+            spec: spec.to_owned(),
+            reason: e.to_string(),
+        }
+    })?;
     let range = match parsed.kind() {
         SpecKind::Version(version) => {
             // An exact version is a range of one, so `satisfied_by` works the
@@ -1340,8 +1335,7 @@ fn matches(current: &Node, dep: &Node) -> bool {
     if let (Some(a), Some(b)) = (&current.resolved, &dep.resolved) {
         return a == b;
     }
-    package_name(&current.manifest) == package_name(&dep.manifest)
-        && current.version == dep.version
+    package_name(&current.manifest) == package_name(&dep.manifest) && current.version == dep.version
 }
 
 /// The manifest's own `name`, which differs from the installed name for an
@@ -1422,7 +1416,14 @@ mod tests {
     #[test]
     fn a_simple_dependency_is_hoisted_to_the_top() {
         let mut src = source(&[("ms", &[("2.1.3", &[])])]);
-        let tree = resolve(&root(&[("ms", "^2.1.3")]), &mut src, &EngineEnv::none(), &[], &[]).unwrap();
+        let tree = resolve(
+            &root(&[("ms", "^2.1.3")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[],
+            &[],
+        )
+        .unwrap();
         assert_eq!(keys(&tree), ["", "node_modules/ms"]);
         assert_eq!(tree.nodes[1].version.normalized(), "2.1.3");
     }
@@ -1571,7 +1572,14 @@ mod tests {
             ("a", &[("1.0.0", &[("c", "^1.0.0")])]),
             ("c", &[("1.0.0", &[])]),
         ]);
-        let tree = resolve(&root(&[("a", "^1.0.0")]), &mut src, &EngineEnv::none(), &[], &[]).unwrap();
+        let tree = resolve(
+            &root(&[("a", "^1.0.0")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[],
+            &[],
+        )
+        .unwrap();
         let c = tree.at_key("node_modules/c").expect("c is resolved");
         assert!(
             tree.nodes[c].resolved.is_some(),
@@ -1589,10 +1597,7 @@ mod tests {
     fn a_non_registry_root_spec_is_refused_by_name() {
         let mut src = source(&[("a", &[("1.0.0", &[])])]);
         let mut manifest = root(&[]);
-        manifest.dependencies = vec![(
-            "a".to_owned(),
-            "git+https://example.test/a.git".to_owned(),
-        )];
+        manifest.dependencies = vec![("a".to_owned(), "git+https://example.test/a.git".to_owned())];
         match resolve(&manifest, &mut src, &EngineEnv::none(), &[], &[]) {
             Err(ResolveError::UnsupportedSpec { name, reason, .. }) => {
                 assert_eq!(name, "a");
@@ -1623,7 +1628,13 @@ mod tests {
     #[test]
     fn an_unsatisfiable_range_is_a_named_failure() {
         let mut src = source(&[("ms", &[("1.0.0", &[])])]);
-        match resolve(&root(&[("ms", "^2.0.0")]), &mut src, &EngineEnv::none(), &[], &[]) {
+        match resolve(
+            &root(&[("ms", "^2.0.0")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[],
+            &[],
+        ) {
             Err(ResolveError::NoMatch { name, spec }) => {
                 assert_eq!(name, "ms");
                 assert_eq!(spec, "^2.0.0");
@@ -1685,7 +1696,14 @@ mod tests {
     #[test]
     fn a_package_that_depends_on_an_older_self_terminates() {
         let mut src = source(&[("a", &[("2.0.0", &[("a", "^1.0.0")]), ("1.0.0", &[])])]);
-        let tree = resolve(&root(&[("a", "^2.0.0")]), &mut src, &EngineEnv::none(), &[], &[]).unwrap();
+        let tree = resolve(
+            &root(&[("a", "^2.0.0")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[],
+            &[],
+        )
+        .unwrap();
         let top = tree.at_key("node_modules/a").expect("a@2 at the top");
         assert_eq!(tree.nodes[top].version.normalized(), "2.0.0");
         let nested = tree
@@ -1747,7 +1765,11 @@ mod tests {
 
         // One node, one edge -- not two entries for the same name.
         let index = tree.at_key("node_modules/ms").expect("resolved");
-        assert_eq!(tree.nodes[index].edges_out.len(), 1, "one edge for one name");
+        assert_eq!(
+            tree.nodes[index].edges_out.len(),
+            1,
+            "one edge for one name"
+        );
         assert_eq!(
             tree.nodes[index].edges_out["ms"].kind,
             EdgeKind::Optional,
@@ -1915,7 +1937,9 @@ mod tests {
     /// A source built from full version records, so a package can declare
     /// peers (required or optional). The `publish` helper above cannot, which
     /// is why every peer test uses this one.
-    fn peer_source(packages: &[(&str, &[(&str, &[(&str, &str)], &[(&str, &str, bool)])])]) -> MapSource {
+    fn peer_source(
+        packages: &[(&str, &[(&str, &[(&str, &str)], &[(&str, &str, bool)])])],
+    ) -> MapSource {
         let mut source = MapSource::new();
         for (name, versions) in packages {
             source.publish_full(name, versions);
@@ -1961,7 +1985,13 @@ mod tests {
             ("a", &[("1.0.0", &[], &[("ms", "^2.0.0", false)])]),
             ("ms", &[("1.0.0", &[], &[])]), // only 1.x exists
         ]);
-        match resolve(&root(&[("a", "^1.0.0")]), &mut src, &EngineEnv::none(), &[], &[]) {
+        match resolve(
+            &root(&[("a", "^1.0.0")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[],
+            &[],
+        ) {
             Err(ResolveError::NoMatch { name, spec }) => {
                 assert_eq!(name, "ms");
                 assert_eq!(spec, "^2.0.0");
@@ -1980,8 +2010,14 @@ mod tests {
             ("a", &[("1.0.0", &[], &[("ms", "^2.0.0", true)])]),
             ("ms", &[("1.0.0", &[], &[])]), // only 1.x, which ^2.0.0 excludes
         ]);
-        let tree = resolve(&root(&[("a", "^1.0.0")]), &mut src, &EngineEnv::none(), &[], &[])
-            .expect("an optional peer is not a requirement");
+        let tree = resolve(
+            &root(&[("a", "^1.0.0")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[],
+            &[],
+        )
+        .expect("an optional peer is not a requirement");
         assert_eq!(keys(&tree), ["", "node_modules/a"]);
     }
 
@@ -1993,8 +2029,14 @@ mod tests {
             ("a", &[("1.0.0", &[], &[("ms", "^2.0.0", true)])]),
             ("ms", &[("2.1.3", &[], &[])]),
         ]);
-        let tree = resolve(&root(&[("a", "^1.0.0")]), &mut src, &EngineEnv::none(), &[], &[])
-            .expect("a satisfiable optional peer resolves");
+        let tree = resolve(
+            &root(&[("a", "^1.0.0")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[],
+            &[],
+        )
+        .expect("a satisfiable optional peer resolves");
         assert_eq!(keys(&tree), ["", "node_modules/a", "node_modules/ms"]);
     }
 

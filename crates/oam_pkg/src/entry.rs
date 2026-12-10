@@ -343,7 +343,11 @@ mod tests {
     fn an_alias_entry_writes_the_real_name() {
         let manifest = json!({ "name": "other", "version": "1.0.0" });
         let written = entry(&input("node_modules/x", &manifest));
-        assert_eq!(written.get("name").unwrap(), "other", "the alias's real name");
+        assert_eq!(
+            written.get("name").unwrap(),
+            "other",
+            "the alias's real name"
+        );
 
         // And a normal entry does not, because the key already says it.
         let manifest = json!({ "name": "x", "version": "1.0.0" });
@@ -356,7 +360,10 @@ mod tests {
     fn a_scoped_key_supplies_the_name() {
         let manifest = json!({ "name": "@types/node", "version": "20.0.0" });
         let written = entry(&input("node_modules/@types/node", &manifest));
-        assert!(!written.contains_key("name"), "the scope and name match the key");
+        assert!(
+            !written.contains_key("name"),
+            "the scope and name match the key"
+        );
         assert_eq!(written.get("version").unwrap(), "20.0.0");
 
         // A nested copy's name comes from its own last segment.
@@ -446,8 +453,19 @@ mod tests {
             "dependencies": { "ms": "^2.1.3" }
         });
         let entry = entry(&input("node_modules/x", &manifest));
-        for absent in ["engines", "os", "cpu", "bin", "deprecated", "funding", "hasInstallScript"] {
-            assert!(!entry.contains_key(absent), "{absent} must be dropped when empty/falsey");
+        for absent in [
+            "engines",
+            "os",
+            "cpu",
+            "bin",
+            "deprecated",
+            "funding",
+            "hasInstallScript",
+        ] {
+            assert!(
+                !entry.contains_key(absent),
+                "{absent} must be dropped when empty/falsey"
+            );
         }
         // A non-empty map survives.
         assert!(entry.contains_key("dependencies"));
@@ -489,7 +507,10 @@ mod tests {
         entry_input.integrity = None;
         let entry = entry(&entry_input);
         assert_eq!(entry.get("integrity").unwrap(), "sha512-from-manifest");
-        assert!(!entry.contains_key("_integrity"), "the underscore must be stripped");
+        assert!(
+            !entry.contains_key("_integrity"),
+            "the underscore must be stripped"
+        );
     }
 
     /// The node-level `integrity` wins over the manifest's, as npm's

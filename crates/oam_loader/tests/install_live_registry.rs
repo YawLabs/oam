@@ -56,7 +56,7 @@ fn universe() -> Universe {
 /// listens on) and the integrity to record. The parent drives the rounds, so
 /// the two tests differ only in which URLs they ask for.
 mod child {
-    use super::{expect_a_clean_install, NAME};
+    use super::{NAME, expect_a_clean_install};
     use oam_loader::install::install;
     use std::path::PathBuf;
 

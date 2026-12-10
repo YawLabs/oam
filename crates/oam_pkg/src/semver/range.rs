@@ -328,13 +328,9 @@ impl Range {
     /// `major.minor.patch`: `^1.2.3-rc.1` admits `1.2.3-rc.2` but not
     /// `1.3.0-beta`.
     pub fn satisfied_by(&self, version: &Version) -> bool {
-        self.set.iter().any(|set| {
-            test_set(
-                &set.comparators,
-                version,
-                self.options.include_prerelease,
-            )
-        })
+        self.set
+            .iter()
+            .any(|set| test_set(&set.comparators, version, self.options.include_prerelease))
     }
 
     /// The highest version in `versions` that satisfies the range, by
@@ -579,11 +575,7 @@ fn map_pieces(comp: &str, f: impl Fn(&str) -> String) -> String {
 
 /// The major, minor, patch and prerelease groups of an x-range match that
 /// start at group `first`.
-fn xrange_groups(
-    input: &[char],
-    found: &super::re::Found,
-    first: usize,
-) -> [Option<String>; 4] {
+fn xrange_groups(input: &[char], found: &super::re::Found, first: usize) -> [Option<String>; 4] {
     [
         found.group(input, first),
         found.group(input, first + 1),
@@ -680,10 +672,7 @@ fn replace_caret(comp: &str, options: Options) -> String {
         } else if minor_text != "0" {
             format!("<{major_text}.{}.0-0", js_increment(minor_text))
         } else {
-            format!(
-                "<{major_text}.{minor_text}.{}-0",
-                js_increment(patch_text)
-            )
+            format!("<{major_text}.{minor_text}.{}-0", js_increment(patch_text))
         };
         format!("{lower} {upper}")
     })
@@ -803,7 +792,11 @@ mod tests {
             (">*", "<0.0.0-0"),
             ("1.2.3+build", "1.2.3"),
         ] {
-            assert_eq!(normalized(input, strict).as_deref(), Ok(expected), "{input}");
+            assert_eq!(
+                normalized(input, strict).as_deref(),
+                Ok(expected),
+                "{input}"
+            );
         }
     }
 
@@ -880,13 +873,24 @@ mod tests {
             .collect();
         let range = Range::parse("1.x").expect("valid");
         assert_eq!(
-            range.max_satisfying(&versions).map(Version::to_string).as_deref(),
+            range
+                .max_satisfying(&versions)
+                .map(Version::to_string)
+                .as_deref(),
             Some("1.2.0+x")
         );
         assert_eq!(
-            range.min_satisfying(&versions).map(Version::to_string).as_deref(),
+            range
+                .min_satisfying(&versions)
+                .map(Version::to_string)
+                .as_deref(),
             Some("1.0.0+a")
         );
-        assert!(Range::parse("3.x").expect("valid").max_satisfying(&versions).is_none());
+        assert!(
+            Range::parse("3.x")
+                .expect("valid")
+                .max_satisfying(&versions)
+                .is_none()
+        );
     }
 }

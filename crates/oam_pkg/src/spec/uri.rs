@@ -8,7 +8,10 @@ use url::Url;
 pub(super) fn is_uri_component(s: &str) -> bool {
     s.bytes().all(|b| {
         b.is_ascii_alphanumeric()
-            || matches!(b, b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')')
+            || matches!(
+                b,
+                b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'\'' | b'(' | b')'
+            )
     })
 }
 
@@ -77,7 +80,10 @@ mod tests {
     #[test]
     fn decoding_fails_where_javascript_throws() {
         assert_eq!(decode_uri_component("a%20b").as_deref(), Some("a b"));
-        assert_eq!(decode_uri_component("%E2%9C%93").as_deref(), Some("\u{2713}"));
+        assert_eq!(
+            decode_uri_component("%E2%9C%93").as_deref(),
+            Some("\u{2713}")
+        );
         assert_eq!(decode_uri_component("%"), None);
         assert_eq!(decode_uri_component("%zz"), None);
         assert_eq!(decode_uri_component("%E2%9C"), None);

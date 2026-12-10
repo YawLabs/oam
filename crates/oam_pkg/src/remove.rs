@@ -450,7 +450,8 @@ impl Graph {
                 let to = edge.to;
                 let mut target = flags[to];
                 let mut changed = false;
-                let (dev, optional, peer) = (edge.kind.dev(), edge.kind.optional(), edge.kind.peer());
+                let (dev, optional, peer) =
+                    (edge.kind.dev(), edge.kind.optional(), edge.kind.peer());
                 // Only an optional *peer* edge leaves its target extraneous.
                 if target.extraneous && !from.extraneous && !(peer && optional) {
                     target.extraneous = false;
@@ -773,10 +774,7 @@ mod tests {
         assert_eq!(removal.removed, ["debug"]);
         assert_eq!(
             removal.pruned,
-            [
-                "node_modules/debug",
-                "node_modules/debug/node_modules/ms"
-            ]
+            ["node_modules/debug", "node_modules/debug/node_modules/ms"]
         );
         assert!(removal.absent.is_empty());
     }
@@ -825,7 +823,10 @@ mod tests {
   }
 }
 "#;
-        let mut manifest = Manifest::parse(br#"{"name":"x","devDependencies":{"a":"^1.0.0"},"dependencies":{"b":"^1.0.0"}}"#).unwrap();
+        let mut manifest = Manifest::parse(
+            br#"{"name":"x","devDependencies":{"a":"^1.0.0"},"dependencies":{"b":"^1.0.0"}}"#,
+        )
+        .unwrap();
         let mut lock = LockDoc::parse(text.as_bytes()).unwrap();
 
         // While `b` (a production dependent) is present, `c` is neither dev
@@ -835,7 +836,10 @@ mod tests {
         let c = lock.get("node_modules/c").unwrap();
         assert!(c.flag(Flag::Dev), "c is now reachable only through dev");
         assert!(!c.flag(Flag::Optional));
-        assert!(!c.flag(Flag::DevOptional), "devOptional means dev OR optional, not both");
+        assert!(
+            !c.flag(Flag::DevOptional),
+            "devOptional means dev OR optional, not both"
+        );
         assert!(!c.flag(Flag::Peer));
         // `a` is a dev dep of the root and keeps dev.
         assert!(lock.get("node_modules/a").unwrap().flag(Flag::Dev));
@@ -874,7 +878,10 @@ mod tests {
         // The optional peer target stays extraneous, and npm writes that
         // flag alone -- so it carries none of dev / optional / peer.
         let react = lock.get("node_modules/react").unwrap();
-        assert!(react.flag(Flag::Extraneous), "an optional peer target stays extraneous");
+        assert!(
+            react.flag(Flag::Extraneous),
+            "an optional peer target stays extraneous"
+        );
         assert!(!react.flag(Flag::Dev));
         assert!(!react.flag(Flag::Optional));
         assert!(!react.flag(Flag::Peer));
@@ -946,7 +953,8 @@ mod tests {
   }
 }
 "#;
-        let mut manifest = Manifest::parse(br#"{"name":"x","dependencies":{"a":"^1.0.0"}}"#).unwrap();
+        let mut manifest =
+            Manifest::parse(br#"{"name":"x","dependencies":{"a":"^1.0.0"}}"#).unwrap();
         let mut lock = LockDoc::parse(text.as_bytes()).unwrap();
         let before = String::from_utf8(lock.to_bytes()).unwrap();
         let names = vec!["a".to_string()];
@@ -1019,11 +1027,8 @@ mod tests {
     /// writes both when something was.
     #[test]
     fn writing_only_happens_when_something_changed() {
-        let dir = std::env::temp_dir().join(format!(
-            "oam-pkg-remove-{}-{}",
-            std::process::id(),
-            line!()
-        ));
+        let dir =
+            std::env::temp_dir().join(format!("oam-pkg-remove-{}-{}", std::process::id(), line!()));
         std::fs::create_dir_all(&dir).unwrap();
         let manifest_path = dir.join("package.json");
         let lock_path = dir.join("package-lock.json");
@@ -1034,10 +1039,19 @@ mod tests {
         let mut manifest = Manifest::read(&manifest_path).unwrap();
         let mut lock = LockDoc::read(&lock_path).unwrap();
         let absent = vec!["nope".to_string()];
-        let removal =
-            remove_and_write(&mut manifest, &mut lock, &absent, &manifest_path, &lock_path).unwrap();
+        let removal = remove_and_write(
+            &mut manifest,
+            &mut lock,
+            &absent,
+            &manifest_path,
+            &lock_path,
+        )
+        .unwrap();
         assert_eq!(removal.absent, ["nope"]);
-        assert_eq!(std::fs::read_to_string(&manifest_path).unwrap(), case.before);
+        assert_eq!(
+            std::fs::read_to_string(&manifest_path).unwrap(),
+            case.before
+        );
         assert_eq!(
             std::fs::read_to_string(&lock_path).unwrap(),
             case.before_lock

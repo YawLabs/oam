@@ -145,7 +145,10 @@ impl Registry {
     /// absolute `http`/`https` URL: a relative one would silently resolve
     /// against nothing, and `oam add` would report a confusing 404 instead of
     /// a misconfiguration.
-    pub fn new(base: Option<&str>, client: reqwest::Client) -> Result<Registry, RegistryClientError> {
+    pub fn new(
+        base: Option<&str>,
+        client: reqwest::Client,
+    ) -> Result<Registry, RegistryClientError> {
         let base = base.unwrap_or(DEFAULT_REGISTRY);
         let trimmed = base.trim_end_matches('/');
         if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
@@ -181,14 +184,9 @@ impl Registry {
     /// dropped rather than refused: the same `.npmrc` legitimately holds
     /// tokens for several hosts, and the caller resolving one of them is not
     /// an error.
-    pub fn with_credential(
-        mut self,
-        credential: Option<&crate::npmrc::Credential>,
-    ) -> Registry {
+    pub fn with_credential(mut self, credential: Option<&crate::npmrc::Credential>) -> Registry {
         self.credential = credential
-            .filter(|credential| {
-                crate::npmrc::url_matches_prefix(&self.base, credential.prefix())
-            })
+            .filter(|credential| crate::npmrc::url_matches_prefix(&self.base, credential.prefix()))
             .cloned();
         self
     }
@@ -276,18 +274,15 @@ impl Registry {
                 if let Some(credential) = &self.credential {
                     request = request.header(reqwest::header::AUTHORIZATION, credential.header());
                 }
-                let resp = request
-                    .send()
-                    .await
-                    .map_err(|e| {
-                        (
-                            RegistryClientError::Http {
-                                message: format!("request to {url}: {e}"),
-                                transient: true,
-                            },
-                            true,
-                        )
-                    })?;
+                let resp = request.send().await.map_err(|e| {
+                    (
+                        RegistryClientError::Http {
+                            message: format!("request to {url}: {e}"),
+                            transient: true,
+                        },
+                        true,
+                    )
+                })?;
                 let status = resp.status();
                 if status == reqwest::StatusCode::NOT_FOUND {
                     return Err((
@@ -332,8 +327,8 @@ impl Registry {
                 // above -- usually a truncated or mis-encoded response from a
                 // proxy, which a second request can clear, and at worst it
                 // costs the configured retries before the real error surfaces.
-                let decoded = decode_body(name, &bytes, encoding.as_deref())
-                    .map_err(|e| (e, true))?;
+                let decoded =
+                    decode_body(name, &bytes, encoding.as_deref()).map_err(|e| (e, true))?;
                 Ok(decoded)
             });
             match outcome {
@@ -380,7 +375,9 @@ fn decode_body(
         Some(other) => {
             return Err(RegistryClientError::Decode {
                 name: name.to_owned(),
-                reason: format!("the registry sent content-encoding {other:?}, which oam does not decode"),
+                reason: format!(
+                    "the registry sent content-encoding {other:?}, which oam does not decode"
+                ),
             });
         }
     };
@@ -517,32 +514,9 @@ mod tests {
     #[test]
     fn a_name_that_would_change_the_url_is_refused() {
         for bad in [
-            "",
-            "a/b",
-            "@scope",
-            "@/name",
-            "@scope/",
-            "a b",
-            "a?b",
-            "a#b",
-            "a%b",
-            "a&b",
-            "a=b",
-            "a+b",
-            "a,b",
-            "a;b",
-            "a:b",
-            "a@b",
-            "a[b]",
-            "a{b}",
-            "a|b",
-            "a\\b",
-            "a\"b",
-            "a<b",
-            "a>b",
-            "a^b",
-            "a`b",
-            "a$b",
+            "", "a/b", "@scope", "@/name", "@scope/", "a b", "a?b", "a#b", "a%b", "a&b", "a=b",
+            "a+b", "a,b", "a;b", "a:b", "a@b", "a[b]", "a{b}", "a|b", "a\\b", "a\"b", "a<b", "a>b",
+            "a^b", "a`b", "a$b",
         ] {
             assert!(
                 escape_name(bad).is_err(),
@@ -554,7 +528,13 @@ mod tests {
     #[test]
     fn a_registry_url_must_be_absolute() {
         let client = || reqwest::Client::new();
-        for bad in ["", "registry.npmjs.org", "//host/x", "ftp://host", "file:///tmp"] {
+        for bad in [
+            "",
+            "registry.npmjs.org",
+            "//host/x",
+            "ftp://host",
+            "file:///tmp",
+        ] {
             match Registry::new(Some(bad), client()) {
                 Err(RegistryClientError::BadRegistryUrl { .. }) => {}
                 Err(other) => panic!("{bad:?} must be refused, got the wrong error: {other}"),
@@ -620,10 +600,20 @@ mod tests {
     #[test]
     fn transient_statuses_are_the_ones_worth_retrying() {
         use reqwest::StatusCode;
-        for status in [StatusCode::INTERNAL_SERVER_ERROR, StatusCode::BAD_GATEWAY, StatusCode::REQUEST_TIMEOUT, StatusCode::TOO_MANY_REQUESTS] {
+        for status in [
+            StatusCode::INTERNAL_SERVER_ERROR,
+            StatusCode::BAD_GATEWAY,
+            StatusCode::REQUEST_TIMEOUT,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
             assert!(status_is_transient(status), "{status} should retry");
         }
-        for status in [StatusCode::NOT_FOUND, StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN, StatusCode::BAD_REQUEST] {
+        for status in [
+            StatusCode::NOT_FOUND,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+            StatusCode::BAD_REQUEST,
+        ] {
             assert!(!status_is_transient(status), "{status} is final");
         }
     }

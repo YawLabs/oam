@@ -57,7 +57,10 @@ fn space_one() -> Node {
 fn numeric_identifier() -> Node {
     alt(vec![
         lit('0'),
-        seq(vec![Node::Set(nonzero_digit), Node::Rep(digit, 0, MAX_LENGTH)]),
+        seq(vec![
+            Node::Set(nonzero_digit),
+            Node::Rep(digit, 0, MAX_LENGTH),
+        ]),
     ])
 }
 

@@ -18,9 +18,9 @@
 
 use std::collections::BTreeSet;
 
-use serde_json::{json, Map, Value};
+use serde_json::{Map, Value, json};
 
-use oam_pkg::entry::{entry, EntryFlags, EntryInput, NODE_META_KEYS, PKG_META_KEYS};
+use oam_pkg::entry::{EntryFlags, EntryInput, NODE_META_KEYS, PKG_META_KEYS, entry};
 
 /// Every `lock/<case>/package-lock.json` in the fixture corpus.
 fn corpus() -> Vec<(String, Value)> {
@@ -37,10 +37,7 @@ fn corpus() -> Vec<(String, Value)> {
         let text = std::fs::read_to_string(&path).expect("a readable fixture");
         let doc: Value = serde_json::from_str(&text)
             .unwrap_or_else(|e| panic!("{} is JSON: {e}", path.display()));
-        out.push((
-            case.file_name().to_string_lossy().into_owned(),
-            doc,
-        ));
+        out.push((case.file_name().to_string_lossy().into_owned(), doc));
     }
     assert!(!out.is_empty(), "the corpus is not empty");
     out

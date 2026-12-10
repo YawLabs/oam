@@ -585,8 +585,10 @@ impl Object {
         for member in &self.members {
             keys.push(key_of(&member.key, &member.value)?);
         }
-        let mut paired: Vec<(K, Member)> =
-            keys.into_iter().zip(std::mem::take(&mut self.members)).collect();
+        let mut paired: Vec<(K, Member)> = keys
+            .into_iter()
+            .zip(std::mem::take(&mut self.members))
+            .collect();
         paired.sort_by(|a, b| a.0.cmp(&b.0));
         self.members = paired.into_iter().map(|(_, member)| member).collect();
         Ok(())
@@ -1247,8 +1249,9 @@ mod tests {
 
     #[test]
     fn strings_decode() {
-        let doc = Document::parse(br#"["\"\\\/\b\f\n\r\t", "\u00e9\u0041", "\ud83d\ude00", "\u0000"]"#)
-            .unwrap();
+        let doc =
+            Document::parse(br#"["\"\\\/\b\f\n\r\t", "\u00e9\u0041", "\ud83d\ude00", "\u0000"]"#)
+                .unwrap();
         let items: Vec<&str> = doc
             .root()
             .as_array()
@@ -1341,11 +1344,20 @@ mod tests {
     fn style_is_detected_as_npm_detects_it() {
         let style = |text: &str| Document::parse(text.as_bytes()).unwrap().style().clone();
         let s = style("{\n  \"a\": 1\n}\n");
-        assert_eq!((s.indent.as_str(), s.newline, s.trailing_newline), ("  ", Newline::Lf, true));
+        assert_eq!(
+            (s.indent.as_str(), s.newline, s.trailing_newline),
+            ("  ", Newline::Lf, true)
+        );
         let s = style("{\n    \"a\": 1\n}");
-        assert_eq!((s.indent.as_str(), s.newline, s.trailing_newline), ("    ", Newline::Lf, false));
+        assert_eq!(
+            (s.indent.as_str(), s.newline, s.trailing_newline),
+            ("    ", Newline::Lf, false)
+        );
         let s = style("{\r\n\t\"a\": 1\r\n}\r\n");
-        assert_eq!((s.indent.as_str(), s.newline, s.trailing_newline), ("\t", Newline::CrLf, true));
+        assert_eq!(
+            (s.indent.as_str(), s.newline, s.trailing_newline),
+            ("\t", Newline::CrLf, true)
+        );
         let s = style("[\n   1\n]\n");
         assert_eq!(s.indent, "   ");
         // One line: no indent, and new content is written without blanks.
@@ -1354,9 +1366,15 @@ mod tests {
         // Empty containers show no style: npm's defaults, but the trailing
         // line ending is still evidence.
         let s = style("{}\r\n");
-        assert_eq!((s.indent.as_str(), s.newline, s.trailing_newline), ("  ", Newline::CrLf, true));
+        assert_eq!(
+            (s.indent.as_str(), s.newline, s.trailing_newline),
+            ("  ", Newline::CrLf, true)
+        );
         let s = style("{}");
-        assert_eq!((s.indent.as_str(), s.newline, s.trailing_newline), ("  ", Newline::Lf, false));
+        assert_eq!(
+            (s.indent.as_str(), s.newline, s.trailing_newline),
+            ("  ", Newline::Lf, false)
+        );
     }
 
     fn edited(text: &str, edit: impl FnOnce(&mut Object)) -> String {
@@ -1372,7 +1390,10 @@ mod tests {
         let src = "{\n\t\"a\": [1,2],\n\t\"z\":   {\"k\": 1}\n}\n";
         assert_eq!(
             edited(src, |o| {
-                o.set("n", Node::from_value(&serde_json::json!({"x": [true, null], "y": {}})));
+                o.set(
+                    "n",
+                    Node::from_value(&serde_json::json!({"x": [true, null], "y": {}})),
+                );
             }),
             "{\n\t\"a\": [1,2],\n\t\"z\":   {\"k\": 1},\n\t\"n\": {\n\t\t\"x\": [\n\t\t\ttrue,\n\t\t\tnull\n\t\t],\n\t\t\"y\": {}\n\t}\n}\n"
         );
@@ -1446,11 +1467,17 @@ mod tests {
     fn insert_at_moves_an_existing_key() {
         let out = edited("{\n  \"a\": 1,\n  \"b\": 2,\n  \"c\": 3\n}", |o| {
             let old = o.insert_at(0, "c", Node::unsigned(9));
-            assert_eq!(old.and_then(|n| n.as_number().and_then(Number::as_u64)), Some(3));
+            assert_eq!(
+                old.and_then(|n| n.as_number().and_then(Number::as_u64)),
+                Some(3)
+            );
             // Past the end clamps.
             assert!(o.insert_at(99, "d", Node::unsigned(4)).is_none());
         });
-        assert_eq!(out, "{\n  \"c\": 9,\n  \"a\": 1,\n  \"b\": 2,\n  \"d\": 4\n}");
+        assert_eq!(
+            out,
+            "{\n  \"c\": 9,\n  \"a\": 1,\n  \"b\": 2,\n  \"d\": 4\n}"
+        );
     }
 
     #[test]
@@ -1458,13 +1485,21 @@ mod tests {
         let src = "{\n  \"b\": 1,\n  \"a\": 2,\n  \"c\": 3\n}";
         let mut doc = Document::parse(src.as_bytes()).unwrap();
         let object = doc.root_mut().as_object_mut().unwrap();
-        let failed: Result<(), &str> =
-            object.try_sort_by_key(|key, _| if key == "c" { Err("no") } else { Ok(key.to_string()) });
+        let failed: Result<(), &str> = object.try_sort_by_key(|key, _| {
+            if key == "c" {
+                Err("no")
+            } else {
+                Ok(key.to_string())
+            }
+        });
         assert_eq!(failed, Err("no"));
         assert_eq!(object.keys().collect::<Vec<_>>(), ["b", "a", "c"]);
         let sorted: Result<(), ()> = object.try_sort_by_key(|key, _| Ok(key.to_string()));
         assert_eq!(sorted, Ok(()));
-        assert_eq!(doc.to_string(), "{\n  \"a\": 2,\n  \"b\": 1,\n  \"c\": 3\n}");
+        assert_eq!(
+            doc.to_string(),
+            "{\n  \"a\": 2,\n  \"b\": 1,\n  \"c\": 3\n}"
+        );
     }
 
     #[test]
@@ -1474,9 +1509,16 @@ mod tests {
         // the compact one; the nested values keep their own text.
         assert_eq!(out, "{\"b\":[1,2],\"a\":{\"x\":1}}");
         let out = edited("{\n  \"m\": { \"b\" : 1,\"a\":[ 2 ] }\n}", |o| {
-            o.get_mut("m").unwrap().as_object_mut().unwrap().reset_layout();
+            o.get_mut("m")
+                .unwrap()
+                .as_object_mut()
+                .unwrap()
+                .reset_layout();
         });
-        assert_eq!(out, "{\n  \"m\": {\n    \"b\": 1,\n    \"a\": [ 2 ]\n  }\n}");
+        assert_eq!(
+            out,
+            "{\n  \"m\": {\n    \"b\": 1,\n    \"a\": [ 2 ]\n  }\n}"
+        );
     }
 
     #[test]
@@ -1529,7 +1571,10 @@ mod tests {
     fn value_view_keeps_order_and_meaning() {
         let doc = Document::parse(br#"{"b": [1, 2.5, "x"], "a": {"n": null, "t": true}}"#).unwrap();
         let value = doc.root().to_value();
-        assert_eq!(value, serde_json::json!({"b": [1, 2.5, "x"], "a": {"n": null, "t": true}}));
+        assert_eq!(
+            value,
+            serde_json::json!({"b": [1, 2.5, "x"], "a": {"n": null, "t": true}})
+        );
         assert_eq!(
             value.as_object().unwrap().keys().collect::<Vec<_>>(),
             ["b", "a"]

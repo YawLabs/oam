@@ -244,7 +244,11 @@ impl Manifest {
             return Err(ManifestError::EmptyName);
         }
         name_key(name)?;
-        match self.top().ok_or(ManifestError::NotAnObject)?.get(kind.key()) {
+        match self
+            .top()
+            .ok_or(ManifestError::NotAnObject)?
+            .get(kind.key())
+        {
             None => Ok(()),
             Some(Node::Object(map)) => {
                 for existing in map.keys() {
@@ -261,7 +265,12 @@ impl Manifest {
     /// Puts `value` under `name` in `kind`'s map (created at the end of the
     /// file if absent), then sorts the map and lays it out one name per
     /// line. Callers have run [`Self::check_editable`].
-    fn put(&mut self, kind: DepKind, name: &str, value: Node) -> Result<Option<Node>, ManifestError> {
+    fn put(
+        &mut self,
+        kind: DepKind,
+        name: &str,
+        value: Node,
+    ) -> Result<Option<Node>, ManifestError> {
         let top = self.top_mut()?;
         if !top.contains_key(kind.key()) {
             top.set(kind.key(), Node::Object(Object::new()));
@@ -408,7 +417,10 @@ mod tests {
         assert_eq!(manifest.dep(DepKind::Prod, "ms"), Some("2.1.3"));
         assert_eq!(manifest.dep(DepKind::Dev, "ms"), None);
         assert_eq!(
-            manifest.deps(DepKind::Prod).map(|(name, _)| name).collect::<Vec<_>>(),
+            manifest
+                .deps(DepKind::Prod)
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>(),
             ["zod", "ms"]
         );
         assert_eq!(manifest.deps(DepKind::Peer).count(), 0);
@@ -426,7 +438,10 @@ mod tests {
     #[test]
     fn an_edit_rewrites_one_map_and_nothing_else() {
         let mut manifest = hand();
-        assert_eq!(manifest.set_dep(DepKind::Prod, "Abc", "^1.0.0").unwrap(), None);
+        assert_eq!(
+            manifest.set_dep(DepKind::Prod, "Abc", "^1.0.0").unwrap(),
+            None
+        );
         assert_eq!(
             text(&manifest),
             HAND.replace(
@@ -489,25 +504,36 @@ mod tests {
             manifest.remove_dep_everywhere("x").unwrap(),
             [DepKind::Prod, DepKind::Peer]
         );
-        assert_eq!(text(&manifest), "{\n  \"dependencies\": {\n    \"a\": \"1\"\n  }\n}\n");
+        assert_eq!(
+            text(&manifest),
+            "{\n  \"dependencies\": {\n    \"a\": \"1\"\n  }\n}\n"
+        );
 
         // A move without a new range carries the token over as written.
         let mut manifest = Manifest::parse(source.as_bytes()).unwrap();
-        manifest.move_dep("x", DepKind::Prod, DepKind::Dev, None).unwrap();
+        manifest
+            .move_dep("x", DepKind::Prod, DepKind::Dev, None)
+            .unwrap();
         assert_eq!(
             text(&manifest),
             "{\n  \"dependencies\": {\n    \"a\": \"1\"\n  },\n  \"peerDependencies\": {\n    \"x\": \">=2\"\n  },\n  \"devDependencies\": {\n    \"x\": \"\\u005e2\"\n  }\n}\n"
         );
         assert_eq!(manifest.dep(DepKind::Dev, "x"), Some("^2"));
         // ... with one, it replaces it; an existing target is overwritten.
-        manifest.move_dep("x", DepKind::Dev, DepKind::Peer, Some("^3")).unwrap();
+        manifest
+            .move_dep("x", DepKind::Dev, DepKind::Peer, Some("^3"))
+            .unwrap();
         assert_eq!(
             text(&manifest),
             "{\n  \"dependencies\": {\n    \"a\": \"1\"\n  },\n  \"peerDependencies\": {\n    \"x\": \"^3\"\n  }\n}\n"
         );
         // Moving onto itself only applies the range.
-        manifest.move_dep("x", DepKind::Peer, DepKind::Peer, Some("^4")).unwrap();
-        manifest.move_dep("x", DepKind::Peer, DepKind::Peer, None).unwrap();
+        manifest
+            .move_dep("x", DepKind::Peer, DepKind::Peer, Some("^4"))
+            .unwrap();
+        manifest
+            .move_dep("x", DepKind::Peer, DepKind::Peer, None)
+            .unwrap();
         assert_eq!(manifest.dep(DepKind::Peer, "x"), Some("^4"));
         assert_eq!(manifest.kinds_of("x"), [DepKind::Peer]);
         let before = text(&manifest);
@@ -526,7 +552,9 @@ mod tests {
         let mut manifest = Manifest::parse(source.as_bytes()).unwrap();
         assert!(matches!(
             manifest.set_dep(DepKind::Prod, "ms", "1"),
-            Err(ManifestError::SectionNotAnObject { section: "dependencies" })
+            Err(ManifestError::SectionNotAnObject {
+                section: "dependencies"
+            })
         ));
         assert!(matches!(
             manifest.remove_dep(DepKind::Prod, "ms"),
@@ -580,7 +608,8 @@ mod tests {
             "{\n  \"dependencies\": {\n    \"ms\": \"^2.1.3\"\n  }\n}"
         );
         // A one-line file stays one line, as npm re-serialises it.
-        let mut manifest = Manifest::parse(b"{\"name\":\"x\",\"dependencies\":{\"b\":\"1\"}}").unwrap();
+        let mut manifest =
+            Manifest::parse(b"{\"name\":\"x\",\"dependencies\":{\"b\":\"1\"}}").unwrap();
         manifest.set_dep(DepKind::Prod, "a", "2").unwrap();
         assert_eq!(
             text(&manifest),
@@ -590,12 +619,16 @@ mod tests {
 
     #[test]
     fn array_index_names_sort_first_numerically() {
-        let mut manifest = Manifest::parse(b"{\n  \"dependencies\": {\n    \"ms\": \"1\"\n  }\n}\n").unwrap();
+        let mut manifest =
+            Manifest::parse(b"{\n  \"dependencies\": {\n    \"ms\": \"1\"\n  }\n}\n").unwrap();
         for name in ["10", "7zip-bin", "7", "@s/x", "0", "007"] {
             manifest.set_dep(DepKind::Prod, name, "*").unwrap();
         }
         assert_eq!(
-            manifest.deps(DepKind::Prod).map(|(name, _)| name).collect::<Vec<_>>(),
+            manifest
+                .deps(DepKind::Prod)
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>(),
             ["0", "7", "10", "@s/x", "007", "7zip-bin", "ms"]
         );
     }
@@ -608,7 +641,9 @@ mod tests {
         let mut manifest = hand();
         manifest.write_atomic(&path).unwrap();
         assert_eq!(std::fs::read(&path).unwrap(), HAND.as_bytes());
-        manifest.set_dep(DepKind::Prod, "left-pad", "1.3.0").unwrap();
+        manifest
+            .set_dep(DepKind::Prod, "left-pad", "1.3.0")
+            .unwrap();
         manifest.write_atomic(&path).unwrap();
         let reread = Manifest::read(&path).unwrap();
         assert_eq!(reread.dep(DepKind::Prod, "left-pad"), Some("1.3.0"));

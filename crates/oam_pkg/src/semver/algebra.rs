@@ -253,8 +253,7 @@ fn simple_subset(
     let bounds_differ = bounds_order != Some(Ordering::Equal);
 
     if let Some(eq) = exact.first().and_then(|c| c.version()) {
-        let satisfies =
-            |c: &Comparator| test_set(std::slice::from_ref(c), eq, include_prerelease);
+        let satisfies = |c: &Comparator| test_set(std::slice::from_ref(c), eq, include_prerelease);
         if gt.is_some_and(|gt| !satisfies(gt)) {
             return None;
         }

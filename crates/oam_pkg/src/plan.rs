@@ -76,9 +76,7 @@ impl Stale {
     pub fn message(&self) -> String {
         match self {
             Stale::Missing => "there is no package-lock.json".to_owned(),
-            Stale::NoRootEntry => {
-                "package-lock.json has no root entry (packages[\"\"])".to_owned()
-            }
+            Stale::NoRootEntry => "package-lock.json has no root entry (packages[\"\"])".to_owned(),
             Stale::NotInLockfile { kind, name } => format!(
                 "{name} is in package.json's {} but not in the lockfile's root",
                 kind.key()
@@ -156,10 +154,7 @@ pub fn lockfile_is_current(manifest: &Manifest, lock: &LockDoc) -> Result<(), St
         }
 
         // And the root entry must not record a name the manifest dropped.
-        let mut recorded: Vec<String> = root
-            .deps(kind)
-            .map(|(name, _)| name.to_owned())
-            .collect();
+        let mut recorded: Vec<String> = root.deps(kind).map(|(name, _)| name.to_owned()).collect();
         recorded.sort();
         for name in recorded {
             if manifest.dep(kind, &name).is_none() {
@@ -298,8 +293,7 @@ mod tests {
     /// A specifier that changed makes it stale, and the message names both.
     #[test]
     fn a_changed_specifier_is_stale() {
-        let manifest =
-            manifest(r#"{"name":"x","dependencies":{"ms":"^2.2.0"}}"#);
+        let manifest = manifest(r#"{"name":"x","dependencies":{"ms":"^2.2.0"}}"#);
         let lock = lock(
             r#"{"lockfileVersion":3,"packages":{
                 "":{"name":"x","dependencies":{"ms":"^2.1.3"}},
@@ -323,7 +317,8 @@ mod tests {
     /// A dependency added to the manifest is stale.
     #[test]
     fn a_new_manifest_dependency_is_stale() {
-        let manifest = manifest(r#"{"name":"x","dependencies":{"ms":"^2.1.3","left-pad":"^1.3.0"}}"#);
+        let manifest =
+            manifest(r#"{"name":"x","dependencies":{"ms":"^2.1.3","left-pad":"^1.3.0"}}"#);
         let lock = lock(
             r#"{"lockfileVersion":3,"packages":{
                 "":{"name":"x","dependencies":{"ms":"^2.1.3"}},
@@ -364,7 +359,8 @@ mod tests {
     #[test]
     fn a_lockfile_without_a_root_entry_is_stale() {
         let manifest = manifest(r#"{"name":"x","dependencies":{"ms":"^2.1.3"}}"#);
-        let lock = lock(r#"{"lockfileVersion":3,"packages":{"node_modules/ms":{"version":"2.1.3"}}}"#);
+        let lock =
+            lock(r#"{"lockfileVersion":3,"packages":{"node_modules/ms":{"version":"2.1.3"}}}"#);
         assert_eq!(
             lockfile_is_current(&manifest, &lock),
             Err(Stale::NoRootEntry)
@@ -385,8 +381,7 @@ mod tests {
     /// difference, not a match.
     #[test]
     fn a_dependency_moving_between_maps_is_stale() {
-        let manifest =
-            manifest(r#"{"name":"x","devDependencies":{"ms":"^2.1.3"}}"#);
+        let manifest = manifest(r#"{"name":"x","devDependencies":{"ms":"^2.1.3"}}"#);
         let lock = lock(
             r#"{"lockfileVersion":3,"packages":{
                 "":{"name":"x","dependencies":{"ms":"^2.1.3"}},
@@ -472,7 +467,10 @@ mod tests {
         let root = root_request(&parsed).expect("a resolvable root");
         assert_eq!(root.name.as_deref(), Some("x"));
         assert_eq!(root.version.as_deref(), Some("1.0.0"));
-        assert_eq!(root.dependencies, vec![("a".to_owned(), "^1.0.0".to_owned())]);
+        assert_eq!(
+            root.dependencies,
+            vec![("a".to_owned(), "^1.0.0".to_owned())]
+        );
         assert_eq!(
             root.dev_dependencies,
             vec![("b".to_owned(), "^2.0.0".to_owned())]

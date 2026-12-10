@@ -144,7 +144,10 @@ mod tests {
         less("is_number", "is-number");
         less("is-number", "is.number");
         less("jsonparse", "JSONStream");
-        less("node_modules/debug-log", "node_modules/debug/node_modules/ms");
+        less(
+            "node_modules/debug-log",
+            "node_modules/debug/node_modules/ms",
+        );
         less("node_modules/@types/q", "node_modules/2-thenable");
         less("a", "a-b");
         less("", "a");
@@ -157,7 +160,12 @@ mod tests {
 
     #[test]
     fn out_of_range_names_are_refused() {
-        for (name, bad) in [("café", 'é'), ("a\tb", '\t'), ("x\u{7f}", '\u{7f}'), ("日本", '日')] {
+        for (name, bad) in [
+            ("café", 'é'),
+            ("a\tb", '\t'),
+            ("x\u{7f}", '\u{7f}'),
+            ("日本", '日'),
+        ] {
             let err = en_key(name).unwrap_err();
             assert_eq!(err.character, bad);
             assert_eq!(err.name, name);
@@ -175,7 +183,19 @@ mod tests {
         assert_eq!(array_index("0"), Some(0));
         assert_eq!(array_index("7"), Some(7));
         assert_eq!(array_index("4294967294"), Some(4_294_967_294));
-        for not_an_index in ["", "00", "07", "-1", "+1", "1.0", "1e3", " 1", "7zip", "4294967295", "99999999999"] {
+        for not_an_index in [
+            "",
+            "00",
+            "07",
+            "-1",
+            "+1",
+            "1.0",
+            "1e3",
+            " 1",
+            "7zip",
+            "4294967295",
+            "99999999999",
+        ] {
             assert_eq!(array_index(not_an_index), None, "{not_an_index:?}");
         }
     }

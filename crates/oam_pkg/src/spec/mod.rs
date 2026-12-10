@@ -362,8 +362,9 @@ fn is_url(s: &str) -> bool {
         letters > 0 && s.as_bytes().get(letters) == Some(&b':')
     };
     letters_then_colon(s)
-        || s.get(..4)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("git+") && letters_then_colon(&s[4..]))
+        || s.get(..4).is_some_and(|prefix| {
+            prefix.eq_ignore_ascii_case("git+") && letters_then_colon(&s[4..])
+        })
 }
 
 /// A JavaScript line terminator: what `.` does not match.
@@ -707,7 +708,10 @@ mod tests {
         assert_eq!(kind("user/repo"), "git");
         assert_eq!(kind("github:user/repo#v1"), "git");
         assert_eq!(kind("git+https://example.com/repo.git"), "git");
-        assert_eq!(kind("git+ssh://git@example.com:user/repo.git#semver:^1"), "git");
+        assert_eq!(
+            kind("git+ssh://git@example.com:user/repo.git#semver:^1"),
+            "git"
+        );
         assert_eq!(kind("git@example.com:user/repo.git"), "git");
         assert_eq!(kind("https://example.com/pkg-1.0.0.tgz"), "remote");
         assert_eq!(kind("./pkg.tgz"), "file");

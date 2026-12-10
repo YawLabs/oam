@@ -20,12 +20,12 @@
 
 use std::collections::BTreeMap;
 
-use oam_pkg::entry::{entry, EntryFlags, EntryInput};
+use oam_pkg::entry::{EntryFlags, EntryInput, entry};
 use oam_pkg::json::Style;
 use oam_pkg::lockdoc::LockDoc;
 use oam_pkg::pick::EngineEnv;
 use oam_pkg::registry::Registry;
-use oam_pkg::resolve::{resolve, ManifestSource, ResolveError, RootManifest};
+use oam_pkg::resolve::{ManifestSource, ResolveError, RootManifest, resolve};
 use oam_test_registry::{PackageVersion, Registry as FakeRegistry, Route, Universe};
 
 /// A `ManifestSource` over the registry client: the production seam.
@@ -54,13 +54,13 @@ impl ManifestSource for RegistrySource<'_> {
         if let Some(hit) = self.cache.get(name) {
             return Ok(hit.clone());
         }
-        let packument = self
-            .registry
-            .packument(self.rt, name, 2)
-            .map_err(|e| ResolveError::Source {
-                name: name.to_owned(),
-                reason: e.to_string(),
-            })?;
+        let packument =
+            self.registry
+                .packument(self.rt, name, 2)
+                .map_err(|e| ResolveError::Source {
+                    name: name.to_owned(),
+                    reason: e.to_string(),
+                })?;
         self.fetches += 1;
         self.cache.insert(name.to_owned(), packument.clone());
         Ok(packument)
@@ -146,7 +146,9 @@ fn the_read_path_produces_a_lockfile_that_round_trips() {
     // One shared left-pad at the top, not two nested copies.
     let keys = tree.keys();
     assert_eq!(
-        keys.iter().filter(|k| k.as_str() == "node_modules/left-pad").count(),
+        keys.iter()
+            .filter(|k| k.as_str() == "node_modules/left-pad")
+            .count(),
         1,
         "one hoisted left-pad: {keys:?}"
     );
@@ -168,10 +170,7 @@ fn the_read_path_produces_a_lockfile_that_round_trips() {
     // Every key the tree produces is one LockDoc accepts, and the entries
     // written from the tree round-trip through the lossless layer.
     let mut lock = LockDoc::new(Style::npm_default());
-    let root_key = keys
-        .iter()
-        .find(|k| k.is_empty())
-        .expect("the root key");
+    let root_key = keys.iter().find(|k| k.is_empty()).expect("the root key");
     assert!(root_key.is_empty());
 
     // The root entry: the project's own manifest, with its dependencies.
@@ -234,7 +233,11 @@ fn the_read_path_produces_a_lockfile_that_round_trips() {
         "the hoisted package is written"
     );
     let reparsed = LockDoc::parse(&bytes).expect("re-parse");
-    assert_eq!(reparsed.to_bytes(), bytes, "read-then-write is byte-identical");
+    assert_eq!(
+        reparsed.to_bytes(),
+        bytes,
+        "read-then-write is byte-identical"
+    );
 }
 
 /// A version pinned in the lockfile that still satisfies the range is reused,
@@ -319,20 +322,25 @@ fn update_re_picks_only_the_named_package_and_reports_it() {
         "left-pad's pin is dropped: {pins:?}"
     );
     assert!(
-        pins.iter().any(|(name, v)| name == "@acme/cli" && v == "2.0.0"),
+        pins.iter()
+            .any(|(name, v)| name == "@acme/cli" && v == "2.0.0"),
         "@acme/cli's pin survives: {pins:?}"
     );
 
     let mut source = RegistrySource::new(&registry, &rt);
     let tree = resolve(&root, &mut source, &EngineEnv::none(), &pins, &[]).expect("update resolve");
 
-    let index = tree.at_key("node_modules/left-pad").expect("left-pad placed");
+    let index = tree
+        .at_key("node_modules/left-pad")
+        .expect("left-pad placed");
     assert_eq!(
         tree.nodes[index].version.normalized(),
         "1.3.0",
         "the newest version the ^1.2.0 range allows"
     );
-    let index = tree.at_key("node_modules/@acme/cli").expect("@acme/cli placed");
+    let index = tree
+        .at_key("node_modules/@acme/cli")
+        .expect("@acme/cli placed");
     assert_eq!(
         tree.nodes[index].version.normalized(),
         "2.0.0",
@@ -471,4 +479,3 @@ fn an_explicit_request_replaces_a_pin_through_the_client() {
     assert_eq!(sorted.len(), keys.len(), "no duplicate keys: {keys:?}");
     assert_eq!(replaced.live().len(), keys.len());
 }
-

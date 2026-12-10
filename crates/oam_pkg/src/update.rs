@@ -137,7 +137,8 @@ pub fn absent(manifest: &crate::manifest::Manifest, names: &[String]) -> Vec<Str
 /// one. Comparing every entry would read a duplicate appearing as a change,
 /// which it is not -- and the update that produced it did not move anything.
 fn versions_by_name(lock: &LockDoc) -> std::collections::BTreeMap<String, String> {
-    let mut versions: std::collections::BTreeMap<String, String> = std::collections::BTreeMap::new();
+    let mut versions: std::collections::BTreeMap<String, String> =
+        std::collections::BTreeMap::new();
     for key in lock.keys() {
         let Some(entry) = lock.get(key) else { continue };
         let Some(name) = package_name_of_key(key) else {

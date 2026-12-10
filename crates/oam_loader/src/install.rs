@@ -3159,7 +3159,10 @@ mod tests {
     fn sri_of(data: &[u8]) -> String {
         use sha2::{Digest, Sha512};
         let engine = &base64::engine::general_purpose::STANDARD;
-        format!("sha512-{}", base64::Engine::encode(engine, Sha512::digest(data)))
+        format!(
+            "sha512-{}",
+            base64::Engine::encode(engine, Sha512::digest(data))
+        )
     }
 
     // A lockfile key is only ever a package path inside the project.
@@ -3290,8 +3293,14 @@ mod tests {
         // handling lives for all three fields.
         assert!(platform_list_allows(Some(&json!(["!musl"])), "glibc"));
         assert!(!platform_list_allows(Some(&json!(["!musl"])), "musl"));
-        assert!(platform_list_allows(Some(&json!(["musl", "!glibc"])), "musl"));
-        assert!(!platform_list_allows(Some(&json!(["musl", "!glibc"])), "glibc"));
+        assert!(platform_list_allows(
+            Some(&json!(["musl", "!glibc"])),
+            "musl"
+        ));
+        assert!(!platform_list_allows(
+            Some(&json!(["musl", "!glibc"])),
+            "glibc"
+        ));
     }
 
     /// The `libc` arm against a host named by the test, so every branch of it
@@ -3794,12 +3803,14 @@ mod tests {
                 ..Default::default()
             },
         )];
-        let packages: Vec<(&str, &LockfileEntry)> =
-            entries.iter().map(|(k, e)| (*k, e)).collect();
+        let packages: Vec<(&str, &LockfileEntry)> = entries.iter().map(|(k, e)| (*k, e)).collect();
 
         let removed = prune_stale_bin_shims(&nm, &packages);
         assert_eq!(removed, ["stale"], "only the broken, unclaimed shim goes");
-        assert!(bin.join("keeper").exists(), "a declared command keeps its shim");
+        assert!(
+            bin.join("keeper").exists(),
+            "a declared command keeps its shim"
+        );
         assert!(bin.join("foreign").exists(), "a live shim is left alone");
         assert!(!bin.join("stale").exists(), "a broken shim is removed");
         let _ = std::fs::remove_dir_all(&tmp);
@@ -3807,7 +3818,8 @@ mod tests {
 
     // npm strips the tarball's first path component whatever it is called.
     #[test]
-    fn extract_tarball_strips_any_root_directory() {        let gz = tarball_of(&[
+    fn extract_tarball_strips_any_root_directory() {
+        let gz = tarball_of(&[
             ("pkg-root/package.json", r#"{"name":"t","version":"1.0.0"}"#),
             ("pkg-root/lib/index.js", "module.exports = 1;\n"),
             ("stray-file-beside-the-root", "ignored"),
@@ -4331,7 +4343,10 @@ mod tests {
             required_dir.join("ran.txt").is_file(),
             "a failure in an optional package must not skip the packages after it"
         );
-        assert!(required_stamp.is_file(), "and its run-once stamp is written");
+        assert!(
+            required_stamp.is_file(),
+            "and its run-once stamp is written"
+        );
         assert!(
             !optional_stamp.exists(),
             "the optional package gets no stamp, so a warm install re-attempts it"

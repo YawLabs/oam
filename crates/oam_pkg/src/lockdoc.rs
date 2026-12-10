@@ -243,7 +243,11 @@ pub fn canonical_node(value: &serde_json::Value) -> Result<Node, Unsortable> {
         Value::Object(map) => {
             let mut members = Vec::with_capacity(map.len());
             for (key, item) in map {
-                members.push((canon_key(key, item.is_object())?, key, canonical_node(item)?));
+                members.push((
+                    canon_key(key, item.is_object())?,
+                    key,
+                    canonical_node(item)?,
+                ));
             }
             members.sort_by(|a, b| a.0.cmp(&b.0));
             let mut object = Object::new();
@@ -850,7 +854,14 @@ impl LockDoc {
         self.packages()
             .into_iter()
             .flat_map(Object::iter)
-            .filter_map(|(key, value)| Some((key, EntryRef { object: value.as_object()? })))
+            .filter_map(|(key, value)| {
+                Some((
+                    key,
+                    EntryRef {
+                        object: value.as_object()?,
+                    },
+                ))
+            })
     }
 
     /// Whether `packages` has an entry under `key`.
@@ -982,11 +993,7 @@ impl LockDoc {
     ///
     /// `entry` must be a JSON object, and the key must be one the lockfile
     /// can hold. Nothing is written on any error.
-    pub fn set_value(
-        &mut self,
-        key: &str,
-        entry: &serde_json::Value,
-    ) -> Result<(), LockError> {
+    pub fn set_value(&mut self, key: &str, entry: &serde_json::Value) -> Result<(), LockError> {
         // `check_settable`, not `check_insertable`: this method replaces, so
         // an existing entry is fine, and the root key is a legal target.
         self.check_settable(key)?;
@@ -1095,7 +1102,9 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(
-            parse("{\n  \"a\": 1,\n  \"a\": 2\n}").unwrap_err().to_string(),
+            parse("{\n  \"a\": 1,\n  \"a\": 2\n}")
+                .unwrap_err()
+                .to_string(),
             "package-lock.json is not valid JSON: duplicate key \"a\" in one object at line 3, column 3"
         );
     }
@@ -1144,7 +1153,13 @@ mod tests {
     #[test]
     fn insert_refuses_bad_and_taken_keys_and_changes_nothing() {
         let mut lock = small();
-        for key in ["", "local", "node_modules/.bin", "node_modules/../x", "C:/node_modules/a"] {
+        for key in [
+            "",
+            "local",
+            "node_modules/.bin",
+            "node_modules/../x",
+            "C:/node_modules/a",
+        ] {
             assert!(
                 matches!(lock.insert(key), Err(LockError::InvalidKey { key: k }) if k == key),
                 "{key:?}"
@@ -1202,7 +1217,10 @@ mod tests {
             .expect("a new package entry");
         lock.set_value("node_modules/ms", &json!({"version": "2.1.3"}))
             .expect("an existing entry is replaced, not refused");
-        assert_eq!(lock.get("node_modules/ms").and_then(|e| e.version()), Some("2.1.3"));
+        assert_eq!(
+            lock.get("node_modules/ms").and_then(|e| e.version()),
+            Some("2.1.3")
+        );
 
         // The strict refusals still stand, so this is not a hole in the key
         // rule -- only the root and the already-there case are relaxed.
@@ -1249,7 +1267,10 @@ mod tests {
         assert_eq!(entry.cpu().unwrap().to_value(), json!(["arm64"]));
         assert_eq!(entry.libc().unwrap().to_value(), json!(["musl"]));
         assert_eq!(entry.bin().unwrap().to_value(), json!({"x": "cli.js"}));
-        assert_eq!(entry.engines().unwrap().to_value(), json!({"node": ">= 4.11"}));
+        assert_eq!(
+            entry.engines().unwrap().to_value(),
+            json!({"node": ">= 4.11"})
+        );
         assert_eq!(entry.funding().unwrap().to_value(), json!(["https://f"]));
         assert_eq!(
             entry.peer_dependencies_meta().unwrap().to_value(),
@@ -1259,7 +1280,13 @@ mod tests {
         assert_eq!(entry.dep(DepKind::Prod, "a"), Some("^1"));
         // A non-string range is visible to `deps`, and not a string to `dep`.
         assert_eq!(entry.dep(DepKind::Prod, "b"), None);
-        assert_eq!(entry.deps(DepKind::Prod).map(|(name, _)| name).collect::<Vec<_>>(), ["a", "b"]);
+        assert_eq!(
+            entry
+                .deps(DepKind::Prod)
+                .map(|(name, _)| name)
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
         assert_eq!(entry.deps(DepKind::Peer).count(), 0);
         assert_eq!(entry.field_names().count(), 19);
         assert_eq!(entry.to_value()["engines"]["node"], ">= 4.11");
@@ -1278,7 +1305,10 @@ mod tests {
             .unwrap();
         assert_eq!(
             text(&lock),
-            SMALL.replace("\"version\": \"2.1.3\",\n      \"resolved\"", "\"version\": \"2.1.4\",\n      \"resolved\"")
+            SMALL.replace(
+                "\"version\": \"2.1.3\",\n      \"resolved\"",
+                "\"version\": \"2.1.4\",\n      \"resolved\""
+            )
         );
     }
 
@@ -1294,10 +1324,12 @@ mod tests {
         entry.set_flag(Flag::Dev, false).unwrap();
         let mut root = lock.root_mut().unwrap();
         root.set_dep(DepKind::Prod, "ms", "2.1.3").unwrap();
-        root.set_field("dependencies", &json!({"ms": "2.1.3"})).unwrap();
+        root.set_field("dependencies", &json!({"ms": "2.1.3"}))
+            .unwrap();
         assert!(!root.remove_dep(DepKind::Prod, "absent").unwrap());
         assert!(!root.remove_dep(DepKind::Dev, "ms").unwrap());
-        lock.sync_root_identity(Some("demo"), Some("1.0.0"), "ignored").unwrap();
+        lock.sync_root_identity(Some("demo"), Some("1.0.0"), "ignored")
+            .unwrap();
         assert_eq!(text(&lock), source);
     }
 
@@ -1306,7 +1338,9 @@ mod tests {
         let mut lock = small();
         let mut entry = lock.insert("node_modules/@scope/pkg").unwrap();
         // Deliberately not in output order.
-        entry.set_field("engines", &json!({"npm": ">=6", "node": ">= 4.11"})).unwrap();
+        entry
+            .set_field("engines", &json!({"npm": ">=6", "node": ">= 4.11"}))
+            .unwrap();
         entry.set_flag(Flag::Optional, true).unwrap();
         entry.set_field("os", &json!(["linux"])).unwrap();
         entry.set_dep(DepKind::Peer, "react", ">=16").unwrap();
@@ -1378,12 +1412,28 @@ mod tests {
         entry.set_field("bin", &json!({"ms": "cli.js"})).unwrap();
         assert_eq!(
             entry.view().field_names().collect::<Vec<_>>(),
-            ["version", "resolved", "integrity", "funding", "license", "bin"]
+            [
+                "version",
+                "resolved",
+                "integrity",
+                "funding",
+                "license",
+                "bin"
+            ]
         );
-        entry.set_field("funding", &json!({"url": "https://fund", "type": "x"})).unwrap();
+        entry
+            .set_field("funding", &json!({"url": "https://fund", "type": "x"}))
+            .unwrap();
         assert_eq!(
             entry.view().field_names().collect::<Vec<_>>(),
-            ["version", "resolved", "integrity", "license", "bin", "funding"]
+            [
+                "version",
+                "resolved",
+                "integrity",
+                "license",
+                "bin",
+                "funding"
+            ]
         );
         assert_eq!(
             entry.view().funding().unwrap().to_value().to_string(),
@@ -1405,8 +1455,18 @@ mod tests {
         assert_eq!(
             entry.view().field_names().collect::<Vec<_>>(),
             [
-                "version", "resolved", "integrity", "dev", "devOptional", "extraneous",
-                "hasInstallScript", "inBundle", "license", "link", "optional", "peer"
+                "version",
+                "resolved",
+                "integrity",
+                "dev",
+                "devOptional",
+                "extraneous",
+                "hasInstallScript",
+                "inBundle",
+                "license",
+                "link",
+                "optional",
+                "peer"
             ]
         );
         for flag in Flag::ALL {
@@ -1433,29 +1493,48 @@ mod tests {
     fn set_meta_follows_npm_and_skips_empty_values() {
         let mut lock = small();
         let mut entry = lock.get_mut("node_modules/ms").unwrap();
-        for empty in [json!(null), json!(false), json!(0), json!(""), json!({}), json!([])] {
+        for empty in [
+            json!(null),
+            json!(false),
+            json!(0),
+            json!(""),
+            json!({}),
+            json!([]),
+        ] {
             entry.set_meta("engines", &empty).unwrap();
             assert!(entry.view().engines().is_none(), "{empty}");
         }
         entry.set_meta("engines", &json!({"node": ">=10"})).unwrap();
-        assert_eq!(entry.view().engines().unwrap().to_value(), json!({"node": ">=10"}));
+        assert_eq!(
+            entry.view().engines().unwrap().to_value(),
+            json!({"node": ">=10"})
+        );
         // An empty value removes what was there.
         entry.set_meta("engines", &json!({})).unwrap();
         assert!(entry.view().engines().is_none());
         entry.set_meta("hasInstallScript", &json!(true)).unwrap();
         assert!(entry.view().flag(Flag::HasInstallScript));
         // license: {type} is reduced to the type; other shapes pass through.
-        entry.set_meta("license", &json!({"type": "ISC", "url": "u"})).unwrap();
+        entry
+            .set_meta("license", &json!({"type": "ISC", "url": "u"}))
+            .unwrap();
         assert_eq!(entry.view().license(), Some("ISC"));
         entry.set_meta("license", &json!({"url": "u"})).unwrap();
-        assert_eq!(entry.view().field("license").unwrap().to_value(), json!({"url": "u"}));
-        entry.set_meta("license", &json!({"type": "", "url": "u"})).unwrap();
+        assert_eq!(
+            entry.view().field("license").unwrap().to_value(),
+            json!({"url": "u"})
+        );
+        entry
+            .set_meta("license", &json!({"type": "", "url": "u"}))
+            .unwrap();
         assert_eq!(
             entry.view().field("license").unwrap().to_value(),
             json!({"type": "", "url": "u"})
         );
         // Only `license` gets that treatment.
-        entry.set_meta("funding", &json!({"type": "github", "url": "u"})).unwrap();
+        entry
+            .set_meta("funding", &json!({"type": "github", "url": "u"}))
+            .unwrap();
         assert_eq!(
             entry.view().funding().unwrap().to_value(),
             json!({"type": "github", "url": "u"})
@@ -1482,7 +1561,10 @@ mod tests {
         let mut root = lock.root_mut().unwrap();
         assert!(root.remove_dep(DepKind::Prod, "ms").unwrap());
         assert!(root.remove_dep(DepKind::Prod, "is-number").unwrap());
-        assert_eq!(root.view().field_names().collect::<Vec<_>>(), ["name", "version"]);
+        assert_eq!(
+            root.view().field_names().collect::<Vec<_>>(),
+            ["name", "version"]
+        );
         // A map that is not a map is refused, not replaced.
         root.set_field("dependencies", &json!(["ms"])).unwrap();
         assert!(matches!(
@@ -1510,7 +1592,10 @@ mod tests {
         );
         assert!(lock.is_empty());
         lock.sync_root_identity(None, None, "my-dir").unwrap();
-        lock.root_mut().unwrap().set_dep(DepKind::Prod, "ms", "2.1.3").unwrap();
+        lock.root_mut()
+            .unwrap()
+            .set_dep(DepKind::Prod, "ms", "2.1.3")
+            .unwrap();
         lock.insert_value(
             "node_modules/ms",
             &json!({"license": "MIT", "integrity": "sha512-x", "version": "2.1.3", "resolved": "https://r/ms.tgz"}),
@@ -1540,22 +1625,37 @@ mod tests {
         );
         assert_eq!((lock.name(), lock.version()), (Some("my-dir"), None));
         // A manifest that gains a name and version: both copies follow.
-        lock.sync_root_identity(Some("@me/app"), Some("0.1.0"), "my-dir").unwrap();
-        assert_eq!((lock.name(), lock.version()), (Some("@me/app"), Some("0.1.0")));
+        lock.sync_root_identity(Some("@me/app"), Some("0.1.0"), "my-dir")
+            .unwrap();
+        assert_eq!(
+            (lock.name(), lock.version()),
+            (Some("@me/app"), Some("0.1.0"))
+        );
         let root = lock.root().unwrap();
-        assert_eq!((root.name(), root.version()), (Some("@me/app"), Some("0.1.0")));
+        assert_eq!(
+            (root.name(), root.version()),
+            (Some("@me/app"), Some("0.1.0"))
+        );
         assert_eq!(
             root.field_names().collect::<Vec<_>>(),
             ["name", "version", "dependencies"]
         );
         assert_eq!(
-            lock.document().root().as_object().unwrap().keys().collect::<Vec<_>>(),
+            lock.document()
+                .root()
+                .as_object()
+                .unwrap()
+                .keys()
+                .collect::<Vec<_>>(),
             ["name", "version", "lockfileVersion", "requires", "packages"]
         );
         // ... and losing them again removes them from both.
         lock.sync_root_identity(None, None, "my-dir").unwrap();
         assert_eq!((lock.name(), lock.version()), (Some("my-dir"), None));
-        assert_eq!(lock.root().unwrap().field_names().collect::<Vec<_>>(), ["dependencies"]);
+        assert_eq!(
+            lock.root().unwrap().field_names().collect::<Vec<_>>(),
+            ["dependencies"]
+        );
         // Tabs and CRLF, no trailing newline.
         let style = Style {
             indent: "\t".to_string(),
@@ -1570,11 +1670,15 @@ mod tests {
 
     #[test]
     fn a_file_without_packages_gets_one_on_first_insert() {
-        let mut lock = LockDoc::parse(b"{\n  \"name\": \"x\",\n  \"lockfileVersion\": 3\n}\n").unwrap();
+        let mut lock =
+            LockDoc::parse(b"{\n  \"name\": \"x\",\n  \"lockfileVersion\": 3\n}\n").unwrap();
         assert!(lock.is_empty());
         assert!(lock.get("node_modules/a").is_none());
         assert!(!lock.remove("node_modules/a"));
-        lock.insert("node_modules/a").unwrap().set_version(Some("1.0.0")).unwrap();
+        lock.insert("node_modules/a")
+            .unwrap()
+            .set_version(Some("1.0.0"))
+            .unwrap();
         assert_eq!(
             text(&lock),
             "{\n  \"name\": \"x\",\n  \"lockfileVersion\": 3,\n  \"packages\": {\n    \"node_modules/a\": {\n      \"version\": \"1.0.0\"\n    }\n  }\n}\n"

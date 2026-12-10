@@ -243,7 +243,10 @@ impl Npmrc {
     ///
     /// `env` supplies both the expansion variables and the paths, so a test
     /// can build a whole config world without touching the process.
-    pub fn layered(project_dir: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<Npmrc, NpmrcError> {
+    pub fn layered(
+        project_dir: &Path,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Npmrc, NpmrcError> {
         let user = match user_npmrc_path(env) {
             Some(path) => read_npmrc(&path, env)?,
             None => Npmrc::default(),
@@ -436,8 +439,7 @@ fn expand(text: &str, env: &dyn Fn(&str) -> Option<String>) -> String {
         let after = &rest[open + 2..];
         // npm's name class is `[^${}?]+`: a `?` or a brace ends the name, so
         // the first of either closes the expression.
-        let end = after
-            .find(|c| c == '}' || c == '?' || c == '$' || c == '{');
+        let end = after.find(|c| c == '}' || c == '?' || c == '$' || c == '{');
         let Some(end) = end else {
             // No `}` at all: the `${` is literal, as npm's regex (which
             // requires a closing `}`) leaves it.
@@ -629,7 +631,11 @@ mod tests {
     /// misconfiguration is not a confusing 404 later.
     #[test]
     fn a_relative_registry_is_refused() {
-        for bad in ["registry=registry.example.test", "registry=/npm", "registry=https://"] {
+        for bad in [
+            "registry=registry.example.test",
+            "registry=/npm",
+            "registry=https://",
+        ] {
             match Npmrc::parse(bad, &no_env) {
                 Err(NpmrcError::BadRegistryUrl { .. }) => {}
                 other => panic!("{bad:?} must be refused, got {other:?}"),
@@ -654,7 +660,10 @@ mod tests {
             Some("https://public.example.test"),
             "an unscoped package keeps the default"
         );
-        assert_eq!(npmrc.registry_for("@other/x"), Some("https://public.example.test"));
+        assert_eq!(
+            npmrc.registry_for("@other/x"),
+            Some("https://public.example.test")
+        );
     }
 
     /// A repeated key in ONE file follows npm's ini rule: the LAST wins. A
@@ -697,7 +706,9 @@ mod tests {
         // `${VAR?}` (the `?` modifier) is the blank fallback, so there is no
         // credential at all -- not a "Bearer " header.
         assert!(
-            npmrc.credential_for("https://blank.example.test/x").is_none(),
+            npmrc
+                .credential_for("https://blank.example.test/x")
+                .is_none(),
             "`${{VAR?}}` blanks an unset variable, so there is no token"
         );
         // Without the modifier an unset variable stays literal, which is
@@ -929,15 +940,15 @@ mod tests {
 
         // XDG when absolute, else home.
         let xdg = env_of(&[("XDG_CONFIG_HOME", "/xdg"), ("HOME", "/home")]);
-        assert_eq!(
-            user_npmrc_path(&xdg),
-            Some(PathBuf::from("/xdg/npm/npmrc"))
-        );
+        assert_eq!(user_npmrc_path(&xdg), Some(PathBuf::from("/xdg/npm/npmrc")));
         let home = env_of(&[("HOME", "/home")]);
         assert_eq!(user_npmrc_path(&home), Some(PathBuf::from("/home/.npmrc")));
         // A relative XDG is ignored, as the spec says.
         let relative = env_of(&[("XDG_CONFIG_HOME", "xdg"), ("HOME", "/home")]);
-        assert_eq!(user_npmrc_path(&relative), Some(PathBuf::from("/home/.npmrc")));
+        assert_eq!(
+            user_npmrc_path(&relative),
+            Some(PathBuf::from("/home/.npmrc"))
+        );
         assert_eq!(user_npmrc_path(&no_env), None);
     }
 

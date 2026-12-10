@@ -183,7 +183,10 @@ pub(super) fn from_url(giturl: &str) -> Option<Hosted> {
 
     if let Some(host) = GitHost::by_shortcut(&parsed.protocol) {
         // `github:user/repo#committish`. Any auth before an `@` is ignored.
-        let mut pathname = parsed.pathname.strip_prefix('/').unwrap_or(&parsed.pathname);
+        let mut pathname = parsed
+            .pathname
+            .strip_prefix('/')
+            .unwrap_or(&parsed.pathname);
         if let Some(at) = pathname.find('@') {
             pathname = &pathname[at + 1..];
         }
@@ -373,7 +376,10 @@ mod tests {
 
     #[test]
     fn urls_on_known_hosts() {
-        assert_eq!(host("https://github.com/user/repo.git"), Some(GitHost::Github));
+        assert_eq!(
+            host("https://github.com/user/repo.git"),
+            Some(GitHost::Github)
+        );
         assert_eq!(host("git@github.com:user/repo.git"), Some(GitHost::Github));
         assert_eq!(
             host("git+ssh://git@bitbucket.org/user/repo"),

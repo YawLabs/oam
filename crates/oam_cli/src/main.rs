@@ -768,7 +768,10 @@ fn self_update_flag_redirect(argv: &[String]) -> Option<ExitCode> {
         .map(|(index, _)| index)?;
     let rest = &argv[sub_at + 1..];
     // Stop at `--`: everything after it is a positional, never a flag.
-    let flags_end = rest.iter().position(|arg| arg == "--").unwrap_or(rest.len());
+    let flags_end = rest
+        .iter()
+        .position(|arg| arg == "--")
+        .unwrap_or(rest.len());
     let arg = rest[..flags_end]
         .iter()
         .find(|arg| *arg == "--version" || arg.starts_with("--version="))?;
@@ -1766,7 +1769,13 @@ fn dispatch(cli: Cli) -> ExitCode {
             registry,
             no_install,
             dry_run,
-        } => update_command(packages, registry.as_deref(), *no_install, *dry_run, cli.json),
+        } => update_command(
+            packages,
+            registry.as_deref(),
+            *no_install,
+            *dry_run,
+            cli.json,
+        ),
         Command::Trust { action } => {
             let code = trust_command(action);
             // A malformed trust file is a queued loader warning (the loader
@@ -2910,9 +2919,7 @@ fn empty_tree(root: &oam_pkg::resolve::RootManifest) -> oam_pkg::resolve::Tree {
             version: oam_pkg::semver::Version::parse_loose(
                 root.version.as_deref().unwrap_or("0.0.0"),
             )
-            .unwrap_or_else(|_| {
-                oam_pkg::semver::Version::parse("0.0.0").expect("a valid version")
-            }),
+            .unwrap_or_else(|_| oam_pkg::semver::Version::parse("0.0.0").expect("a valid version")),
             manifest: serde_json::Value::Object(serde_json::Map::new()),
             resolved: None,
             integrity: None,
@@ -3064,12 +3071,7 @@ fn install_command(
 /// lockfile and manifest disagree with the disk is recoverable with one
 /// `oam install`; the reverse (a pruned tree with the old lockfile) is not.
 /// A refusal from the transform happens before either write.
-fn remove_command(
-    packages: &[String],
-    no_install: bool,
-    dry_run: bool,
-    json: bool,
-) -> ExitCode {
+fn remove_command(packages: &[String], no_install: bool, dry_run: bool, json: bool) -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let project_dir = project_root(&cwd);
     let manifest_path = project_dir.join("package.json");
@@ -3154,9 +3156,7 @@ fn remove_command(
                     (summary.packages_installed, Vec::new())
                 }
                 oam_loader::install::InstallOutcome::Partial {
-                    installed,
-                    errors,
-                    ..
+                    installed, errors, ..
                 } => (installed, errors),
             };
             for d in &errors {
@@ -3426,13 +3426,7 @@ fn add_command(packages: &[String], options: AddSaveOptions<'_>, json: bool) -> 
     // `.npmrc` decides the base when `--registry` is absent, and a spec for a
     // scoped package picks up that scope's registry.
     let scoped_name = packages.first().map(String::as_str);
-    let registry = match build_registry(
-        options.registry,
-        scoped_name,
-        &project_dir,
-        client,
-        json,
-    ) {
+    let registry = match build_registry(options.registry, scoped_name, &project_dir, client, json) {
         Ok(registry) => registry,
         Err(e) => {
             render(
@@ -3468,17 +3462,14 @@ fn add_command(packages: &[String], options: AddSaveOptions<'_>, json: bool) -> 
 
     let explicit: Vec<String> = requested.iter().map(|(name, _)| name.clone()).collect();
     let mut source = oam_pkg::registry::ClientSource::new(&registry, &runtime, 2);
-    let tree = match oam_pkg::resolve::resolve(
-        &root,
-        &mut source,
-        &engine_env(),
-        &pins,
-        &explicit,
-    ) {
+    let tree = match oam_pkg::resolve::resolve(&root, &mut source, &engine_env(), &pins, &explicit)
+    {
         Ok(tree) => tree,
         Err(e) => {
             let (code, message) = match &e {
-                oam_pkg::resolve::ResolveError::Unsupported { .. } => ("OAM-PKG0012", e.to_string()),
+                oam_pkg::resolve::ResolveError::Unsupported { .. } => {
+                    ("OAM-PKG0012", e.to_string())
+                }
                 oam_pkg::resolve::ResolveError::UnsupportedSpec { .. } => {
                     ("OAM-PKG0015", e.to_string())
                 }
@@ -3631,9 +3622,7 @@ fn add_command(packages: &[String], options: AddSaveOptions<'_>, json: bool) -> 
                     (summary.packages_installed, Vec::new())
                 }
                 oam_loader::install::InstallOutcome::Partial {
-                    installed,
-                    errors,
-                    ..
+                    installed, errors, ..
                 } => (installed, errors),
             };
             for d in &errors {
@@ -3938,9 +3927,7 @@ fn update_command(
                     (summary.packages_installed, Vec::new())
                 }
                 oam_loader::install::InstallOutcome::Partial {
-                    installed,
-                    errors,
-                    ..
+                    installed, errors, ..
                 } => (installed, errors),
             };
             for d in &errors {
@@ -4010,11 +3997,7 @@ fn report_update(report: &oam_pkg::update::Update, json: bool, dry_run: bool) {
 /// the design rejected (see the note in `docs/cli-reference.md`). A warning
 /// is what lets a reader decide before the scripts run, which is all the
 /// signature the by-name trust model can honestly offer.
-fn warn_trusted_changes(
-    project_dir: &Path,
-    report: &oam_pkg::update::Update,
-    json: bool,
-) {
+fn warn_trusted_changes(project_dir: &Path, report: &oam_pkg::update::Update, json: bool) {
     use oam_loader::trust::TrustConfig;
     let trusted = TrustConfig::load(project_dir);
     for change in &report.changes {
@@ -4053,7 +4036,11 @@ struct AddSaveOptions<'a> {
 impl AddSaveOptions<'_> {
     /// Which map a name goes into: the flag if one was given, else wherever
     /// the name already is, else `dependencies`.
-    fn save_type(&self, manifest: &oam_pkg::manifest::Manifest, name: &str) -> oam_pkg::save::SaveType {
+    fn save_type(
+        &self,
+        manifest: &oam_pkg::manifest::Manifest,
+        name: &str,
+    ) -> oam_pkg::save::SaveType {
         use oam_pkg::save::SaveType;
         // A flag wins; two flags is a usage error npm also refuses, so the
         // first one wins here rather than guessing.
@@ -4093,7 +4080,7 @@ fn write_lockfile_from_tree(
     manifest: &oam_pkg::manifest::Manifest,
     tree: &oam_pkg::resolve::Tree,
 ) -> Result<(), oam_pkg::lockdoc::LockError> {
-    use oam_pkg::entry::{entry, EntryFlags, EntryInput};
+    use oam_pkg::entry::{EntryFlags, EntryInput, entry};
     use serde_json::Value;
 
     // Drop every entry the tree no longer holds, so a version that was
@@ -4180,7 +4167,8 @@ fn engine_env() -> oam_pkg::pick::EngineEnv {
 }
 
 /// `oam trust`: manage the per-project and global lifecycle-script trust list.
-fn trust_command(action: &TrustAction) -> ExitCode {    use oam_loader::trust::TrustConfig;
+fn trust_command(action: &TrustAction) -> ExitCode {
+    use oam_loader::trust::TrustConfig;
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let project_dir = project_root(&cwd);
 

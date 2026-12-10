@@ -12,8 +12,7 @@
 
 use oam_pkg::semver::{Range, Version};
 use oam_pkg::spec::{
-    GitFragmentProblem, Platform, Spec, SpecError, SpecKind, registry_path, scope_of,
-    validate_name,
+    GitFragmentProblem, Platform, Spec, SpecError, SpecKind, registry_path, scope_of, validate_name,
 };
 use serde_json::{Value, json};
 
@@ -103,7 +102,10 @@ fn names_validate_as_npm_validates_them() {
             "errors": messages(validation.errors()),
             "warnings": messages(validation.warnings()),
         });
-        match (validation.valid_as_new_name(), validation.valid_for_install()) {
+        match (
+            validation.valid_as_new_name(),
+            validation.valid_for_install(),
+        ) {
             (true, _) => new_names += 1,
             (false, true) => legacy_names += 1,
             (false, false) => invalid_names += 1,

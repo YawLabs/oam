@@ -38110,7 +38110,10 @@ fn frozen_install_without_a_lockfile_is_refused() {
         .env("OAM_CACHE_DIR", dir.join("oam-cache"))
         .output_within_deadline();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "a frozen install must fail: {stderr}");
+    assert!(
+        !out.status.success(),
+        "a frozen install must fail: {stderr}"
+    );
     assert!(
         stderr.contains("OAM-PKG0019"),
         "the refusal names the code; stderr: {stderr}"
@@ -38147,7 +38150,10 @@ fn frozen_install_with_a_stale_lockfile_is_refused_and_writes_nothing() {
         .env("OAM_CACHE_DIR", dir.join("oam-cache"))
         .output_within_deadline();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "a stale frozen install must fail: {stderr}");
+    assert!(
+        !out.status.success(),
+        "a stale frozen install must fail: {stderr}"
+    );
     assert!(
         stderr.contains("OAM-PKG0020"),
         "the refusal names the code; stderr: {stderr}"
@@ -38224,7 +38230,10 @@ fn a_non_frozen_install_resolves_a_missing_lockfile() {
         .env("OAM_CACHE_DIR", dir.join("oam-cache"))
         .output_within_deadline();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "an unreachable registry must fail: {stderr}");
+    assert!(
+        !out.status.success(),
+        "an unreachable registry must fail: {stderr}"
+    );
     assert!(
         stderr.contains("updating the lockfile"),
         "the run should have decided to resolve; stderr: {stderr}"
@@ -38252,7 +38261,10 @@ fn add_refuses_a_non_registry_spec_and_changes_nothing() {
         .env("OAM_CACHE_DIR", dir.join("oam-cache"))
         .output_within_deadline();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "a git spec must be refused: {stderr}");
+    assert!(
+        !out.status.success(),
+        "a git spec must be refused: {stderr}"
+    );
     assert!(
         stderr.contains("OAM-PKG0015") && stderr.contains("git"),
         "the refusal names the kind; stderr: {stderr}"
@@ -38283,7 +38295,10 @@ fn add_refuses_a_file_dependency_by_name() {
         .env("OAM_CACHE_DIR", dir.join("oam-cache"))
         .output_within_deadline();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "a file spec must be refused: {stderr}");
+    assert!(
+        !out.status.success(),
+        "a file spec must be refused: {stderr}"
+    );
     assert!(
         stderr.contains("OAM-PKG0015"),
         "the refusal names the code; stderr: {stderr}"
@@ -38333,7 +38348,10 @@ fn add_refuses_a_workspace_project() {
         .env("OAM_CACHE_DIR", dir.join("oam-cache"))
         .output_within_deadline();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "a workspace must be refused: {stderr}");
+    assert!(
+        !out.status.success(),
+        "a workspace must be refused: {stderr}"
+    );
     assert!(
         stderr.contains("OAM-PKG0012") && stderr.contains("workspace"),
         "the refusal names the shape; stderr: {stderr}"
@@ -38534,7 +38552,10 @@ fn remove_refuses_a_workspace_and_changes_nothing() {
         .env("OAM_CACHE_DIR", dir.join("oam-cache"))
         .output_within_deadline();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "a workspace must be refused; stderr: {stderr}");
+    assert!(
+        !out.status.success(),
+        "a workspace must be refused; stderr: {stderr}"
+    );
     assert!(
         stderr.contains("OAM-PKG0012") && stderr.contains("workspace"),
         "the refusal must name the shape; stderr: {stderr}"
@@ -38605,7 +38626,10 @@ fn update_without_a_lockfile_names_install() {
         .env("OAM_CACHE_DIR", dir.join("oam-cache"))
         .output_within_deadline();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "a missing lockfile must fail: {stderr}");
+    assert!(
+        !out.status.success(),
+        "a missing lockfile must fail: {stderr}"
+    );
     assert!(
         stderr.contains("OAM-PKG0021") && stderr.contains("oam install"),
         "the refusal names the fix; stderr: {stderr}"
@@ -38647,7 +38671,10 @@ fn update_reports_an_absent_name_and_changes_nothing() {
         .env("OAM_CACHE_DIR", dir.join("oam-cache"))
         .output_within_deadline();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(out.status.success(), "an absent name is not fatal: {stderr}");
+    assert!(
+        out.status.success(),
+        "an absent name is not fatal: {stderr}"
+    );
     assert!(
         stderr.contains("OAM-PKG0013") && stderr.contains("left-pad"),
         "the warning names the name; stderr: {stderr}"
@@ -52406,7 +52433,9 @@ fn npmrc_supplies_the_registry_and_the_token() {
     // The read path really used the fake: the package is in the tree, and
     // the tree came from this registry (no real network was available).
     assert!(
-        project_dir.join("node_modules/left-pad/package.json").is_file(),
+        project_dir
+            .join("node_modules/left-pad/package.json")
+            .is_file(),
         "the resolved package must be reified under node_modules"
     );
 
@@ -52444,10 +52473,7 @@ fn npmrc_token_scoped_to_another_host_is_not_sent() {
 
     let project_dir = npmrc_project(
         "npmrc-foreign-token",
-        &format!(
-            "registry={}\n//other.invalid/:_authToken=tok\n",
-            fake.url()
-        ),
+        &format!("registry={}\n//other.invalid/:_authToken=tok\n", fake.url()),
         r#"{"name":"npmrc-foreign-token","version":"1.0.0"}"#,
     );
 

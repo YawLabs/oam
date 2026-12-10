@@ -266,7 +266,9 @@ fn sweep_orphans(dir: &Path) {
             continue;
         }
         let Ok(meta) = entry.metadata() else { continue };
-        let Ok(modified) = meta.modified() else { continue };
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
         let Ok(age) = now.duration_since(modified) else {
             continue;
         };
@@ -454,7 +456,10 @@ mod tests {
         for hostile in ["../../etc/passwd", "a/b", "CON", "NUL", "sha512:deadbeef"] {
             let name = file_name_for(hostile).unwrap_or_default();
             assert!(
-                !name.contains('/') && !name.contains('\\') && !name.contains("\0") && !name.contains(':'),
+                !name.contains('/')
+                    && !name.contains('\\')
+                    && !name.contains("\0")
+                    && !name.contains(':'),
                 "{hostile:?} must encode to one safe component, got {name:?}"
             );
         }
@@ -481,7 +486,10 @@ mod tests {
             "sha512-abcdef==",
         ] {
             let name = file_name_for(integrity).expect("storable");
-            assert!(seen.insert(name.clone()), "{integrity:?} collided on {name:?}");
+            assert!(
+                seen.insert(name.clone()),
+                "{integrity:?} collided on {name:?}"
+            );
         }
     }
 

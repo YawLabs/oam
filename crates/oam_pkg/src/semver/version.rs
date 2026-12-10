@@ -433,14 +433,25 @@ mod tests {
         for pair in order.windows(2) {
             let low = Version::parse(pair[0]).expect("valid");
             let high = Version::parse(pair[1]).expect("valid");
-            assert_eq!(low.compare(&high), Ordering::Less, "{} < {}", pair[0], pair[1]);
+            assert_eq!(
+                low.compare(&high),
+                Ordering::Less,
+                "{} < {}",
+                pair[0],
+                pair[1]
+            );
             assert_eq!(high.compare(&low), Ordering::Greater);
         }
     }
 
     #[test]
     fn display_round_trips() {
-        for text in ["1.2.3", "1.2.3-alpha.1", "1.2.3+build.5", "1.2.3-rc.0+sha.abc"] {
+        for text in [
+            "1.2.3",
+            "1.2.3-alpha.1",
+            "1.2.3+build.5",
+            "1.2.3-rc.0+sha.abc",
+        ] {
             let v = Version::parse(text).expect("valid");
             assert_eq!(v.to_string(), text);
             assert_eq!(text.parse::<Version>(), Ok(v));

@@ -62,7 +62,9 @@ pub enum PickError {
         wanted: String,
     },
     /// The tag's version is missing from `versions` (a broken packument).
-    #[error("{name}@{wanted}: dist-tag {wanted:?} points at {version}, which the packument does not carry")]
+    #[error(
+        "{name}@{wanted}: dist-tag {wanted:?} points at {version}, which the packument does not carry"
+    )]
     TagVersionMissing {
         /// The package name.
         name: String,
@@ -227,9 +229,7 @@ fn dist_tags(packument: &Value) -> BTreeMap<String, String> {
         .and_then(Value::as_object)
         .map(|tags| {
             tags.iter()
-                .filter_map(|(tag, version)| {
-                    Some((tag.clone(), version.as_str()?.to_owned()))
-                })
+                .filter_map(|(tag, version)| Some((tag.clone(), version.as_str()?.to_owned())))
                 .collect()
         })
         .unwrap_or_default()
@@ -270,7 +270,11 @@ pub fn pick(
     // version or a range. Our `spec` module already did that classification
     // before calling; re-deriving it here from the text keeps this function
     // usable on its own, and matches npm's `npa.resolve(name, wanted || 'latest')`.
-    let text = if wanted.is_empty() { DEFAULT_TAG } else { wanted };
+    let text = if wanted.is_empty() {
+        DEFAULT_TAG
+    } else {
+        wanted
+    };
 
     // A tag that is not the implicit default must be that exact tag.
     if !wanted.is_empty() && is_tag(text) && tags.contains_key(text) {
@@ -499,7 +503,7 @@ fn parse_iso_seconds(text: &str) -> Option<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::{json, Map};
+    use serde_json::{Map, json};
 
     fn packument(versions: &[(&str, Value)], tags: &[(&str, &str)]) -> Value {
         let mut map = Map::new();
@@ -527,10 +531,7 @@ mod tests {
     #[test]
     fn the_latest_tag_wins_over_a_higher_version_when_it_satisfies() {
         let doc = packument(
-            &[
-                ("1.9.0", manifest("1.9.0")),
-                ("2.0.0", manifest("2.0.0")),
-            ],
+            &[("1.9.0", manifest("1.9.0")), ("2.0.0", manifest("2.0.0"))],
             &[("latest", "1.9.0")],
         );
         let picked = pick("demo", &doc, "^1.0.0", None, &EngineEnv::none()).unwrap();
@@ -571,7 +572,10 @@ mod tests {
         );
         // `1.2` is a range: the highest 1.2.x.
         let picked = pick("demo", &doc, "1.2", None, &EngineEnv::none()).unwrap();
-        assert_eq!(picked.version, "1.2.5", "`1.2` is a range, not an exact version");
+        assert_eq!(
+            picked.version, "1.2.5",
+            "`1.2` is a range, not an exact version"
+        );
 
         // `1.2.3+b` is a version, and its build metadata does not stop the
         // lookup finding the `1.2.3` entry.
@@ -650,11 +654,14 @@ mod tests {
         // With no satisfying latest, the live version beats the higher
         // deprecated one -- deprecation is a tie-break, not a filter.
         let doc = packument(
-            &[("1.0.0", manifest("1.0.0")), ("2.0.0", {
-                let mut d = manifest("2.0.0");
-                d["deprecated"] = json!("old");
-                d
-            })],
+            &[
+                ("1.0.0", manifest("1.0.0")),
+                ("2.0.0", {
+                    let mut d = manifest("2.0.0");
+                    d["deprecated"] = json!("old");
+                    d
+                }),
+            ],
             &[("latest", "3.0.0")],
         );
         let picked = pick("demo", &doc, "*", None, &EngineEnv::none()).unwrap();
@@ -721,7 +728,14 @@ mod tests {
                 "2.0.0": { "name": "demo", "version": "2.0.0" }
             }
         });
-        let picked = pick("demo", &doc, "*", Some("2020-06-01T00:00:00Z"), &EngineEnv::none()).unwrap();
+        let picked = pick(
+            "demo",
+            &doc,
+            "*",
+            Some("2020-06-01T00:00:00Z"),
+            &EngineEnv::none(),
+        )
+        .unwrap();
         assert_eq!(picked.version, "1.0.0", "2.0.0 is after the cutoff");
 
         // No cutoff at all: the newest wins.
@@ -732,7 +746,14 @@ mod tests {
     /// A packument with no `versions` is not a packument, and says so.
     #[test]
     fn a_response_without_versions_is_refused() {
-        let err = pick("demo", &json!({"name": "demo"}), "*", None, &EngineEnv::none()).unwrap_err();
+        let err = pick(
+            "demo",
+            &json!({"name": "demo"}),
+            "*",
+            None,
+            &EngineEnv::none(),
+        )
+        .unwrap_err();
         assert!(matches!(err, PickError::NotAPackument { .. }), "{err:?}");
     }
 
