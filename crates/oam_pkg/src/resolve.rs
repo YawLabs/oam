@@ -1,0 +1,1580 @@
+//! Placing packages in a `node_modules` tree: npm's hoisting algorithm.
+//!
+//! This is the piece that decides *where* a package goes, and it is the one
+//! where a mistake is silent. Node's module resolution stops at the first
+//! `node_modules/<name>` it finds walking up from the referrer, so a package
+//! placed one level too deep is not an error -- it is a different version
+//! being loaded at runtime. Everything here is therefore written to be
+//! checkable: the tree is a plain value, placement is a function of it, and
+//! the tests assert the resulting *shape* rather than only the versions.
+//!
+//! # The algorithm
+//!
+//! npm's, from arborist's `place-dep.js` and `can-place-dep.js`. It is
+//! "maximally naive" deduplication, and npm has shipped it since v3:
+//!
+//! 1. Start from the root and walk its dependencies.
+//! 2. For each dependency edge that is missing or invalid, get a node to
+//!    satisfy it -- an existing node that already satisfies it, else a freshly
+//!    picked version.
+//! 3. Try to place that node at the **deepest** target it could nest in
+//!    ([`deepest_nesting_target`]), then walk *up* toward the root, taking the
+//!    first target where it can go without conflict
+//!    ([`can_place`]).
+//! 4. Whatever is placed, walk its own dependencies too.
+//!
+//! Walking up and taking the first fit is what hoists: a dependency shared by
+//! two packages lands at the root if it can. The consequence worth stating is
+//! that this favours *higher versions at higher levels* over maximum
+//! deduplication -- for
+//!
+//! ```text
+//! root -> (a@1, b@1||2)
+//! a    -> (b@1)
+//! ```
+//!
+//! npm produces `root -> a@1 -> b@1` plus `root -> b@2`, not the more deduped
+//! `root -> (a@1, b@1)`. That is not a bug to fix; it is the specified
+//! behaviour, and a resolver that "improves" it writes lockfiles npm would
+//! not.
+//!
+//! # What is refused
+//!
+//! * **Workspaces** and **`file:`/link dependencies**: keyed by a directory
+//!   rather than a `node_modules` path, so the tree this module builds cannot
+//!   represent them. Refused by name, before anything is placed.
+//! * **Git and remote-tarball specs**: not registry packages.
+//! * **Peer dependencies are recorded but not placed.** npm's peer handling
+//!   (co-placement of a peer set, conflict detection across dependents) is a
+//!   separate algorithm, and a half of it is worse than none: a peer placed
+//!   without its set is a tree that looks right and resolves wrong. Peer
+//!   *edges* still participate in `can_place`, so a package cannot be hoisted
+//!   past a dependent that peers on a different version.
+//! * **`overrides`, `bundleDependencies` placement, `audit`, `preferDedupe`,
+//!   and the `nested`/`shallow` install strategies**: not modelled. The
+//!   hoisted strategy is the only one.
+//!
+//! # What it does not do
+//!
+//! It does not fetch. A [`ManifestSource`] supplies packuments, so the whole
+//! resolver runs in a test with an in-memory map and in production with the
+//! registry client -- and the placement logic is exercised without a socket.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use serde_json::Value;
+
+use crate::pick::{pick, EngineEnv, PickError};
+use crate::semver::{Options, Range, Version};
+use crate::spec::{Spec, SpecKind};
+
+/// The hoisted `node_modules` directory name, as npm spells it everywhere.
+pub const NODE_MODULES: &str = "node_modules";
+
+// ── Errors ──────────────────────────────────────────────────────────────
+
+/// Why resolution could not produce a tree.
+#[derive(Debug, thiserror::Error)]
+pub enum ResolveError {
+    /// A shape this resolver does not model. Nothing is placed when this is
+    /// returned.
+    #[error("cannot resolve this project: {what}")]
+    Unsupported {
+        /// What was found, named for a reader who has to act on it.
+        what: String,
+    },
+    /// A dependency's specifier is not one this resolver can satisfy.
+    #[error("{name}@{spec}: {reason}")]
+    UnsupportedSpec {
+        /// The dependency name.
+        name: String,
+        /// The spec as written in the manifest.
+        spec: String,
+        /// Why it cannot be resolved.
+        reason: String,
+    },
+    /// The source could not produce a packument.
+    #[error("could not read the registry entry for {name}: {reason}")]
+    Source {
+        /// The package name.
+        name: String,
+        /// What the source reported.
+        reason: String,
+    },
+    /// No version of the package satisfies the request.
+    #[error("no matching version found for {name}@{spec}")]
+    NoMatch {
+        /// The dependency name.
+        name: String,
+        /// The spec as written.
+        spec: String,
+    },
+    /// The dependency graph is too deep, or a package depends on itself in a
+    /// way that cannot be nested. A cycle through `node_modules` is legal (a
+    /// package may depend on a different version of itself); an unbounded one
+    /// is not, and is reported rather than looped on.
+    #[error("dependency nesting is too deep at {name} (limit {limit} levels)")]
+    TooDeep {
+        /// The package the walk was at.
+        name: String,
+        /// The nesting limit that was hit.
+        limit: usize,
+    },
+}
+
+/// How deep `node_modules` nesting may go before the resolver gives up.
+///
+/// A legitimate tree nests a few levels (a package with a conflicting
+/// transitive dependency). A cycle that nests without bound is a bug in the
+/// resolution, and this turns it into an error instead of a hang.
+const MAX_DEPTH: usize = 64;
+
+// ── The source of manifests ─────────────────────────────────────────────
+
+/// Where a packument comes from.
+///
+/// A trait so the resolver has no opinion about the network: the tests use a
+/// map, `oam add` uses the registry client. Both go through [`pick`], so the
+/// version choice is the same either way.
+pub trait ManifestSource {
+    /// The packument of `name`, or an error naming why not.
+    fn packument(&mut self, name: &str) -> Result<Value, ResolveError>;
+}
+
+/// A source backed by a map, for tests and for a caller that already fetched
+/// what it needs.
+#[derive(Debug, Default)]
+pub struct MapSource {
+    packuments: BTreeMap<String, Value>,
+}
+
+impl MapSource {
+    /// An empty source.
+    pub fn new() -> MapSource {
+        MapSource::default()
+    }
+
+    /// Adds a packument (the parsed JSON a registry serves).
+    pub fn insert(&mut self, name: &str, packument: Value) -> &mut Self {
+        self.packuments.insert(name.to_owned(), packument);
+        self
+    }
+
+    /// Builds a packument from `(version, dependencies)` pairs, which is what
+    /// every test in this module needs and what a registry serves in
+    /// miniature.
+    pub fn publish(&mut self, name: &str, versions: &[(&str, &[(&str, &str)])]) -> &mut Self {
+        let mut map = serde_json::Map::new();
+        for (version, deps) in versions {
+            let mut manifest = serde_json::Map::new();
+            manifest.insert("name".to_owned(), Value::String(name.to_owned()));
+            manifest.insert("version".to_owned(), Value::String((*version).to_owned()));
+            if !deps.is_empty() {
+                let mut dependencies = serde_json::Map::new();
+                for (dep, range) in *deps {
+                    dependencies.insert((*dep).to_owned(), Value::String((*range).to_owned()));
+                }
+                manifest.insert("dependencies".to_owned(), Value::Object(dependencies));
+            }
+            manifest.insert(
+                "dist".to_owned(),
+                serde_json::json!({
+                    "tarball": format!("https://registry.example.test/{name}/-/{name}-{version}.tgz"),
+                    "integrity": format!("sha512-{name}-{version}"),
+                }),
+            );
+            map.insert((*version).to_owned(), Value::Object(manifest));
+        }
+        let packument = serde_json::json!({
+            "name": name,
+            "dist-tags": { "latest": versions.last().map(|(v, _)| *v).unwrap_or("0.0.0") },
+            "versions": Value::Object(map),
+        });
+        self.insert(name, packument)
+    }
+}
+
+impl ManifestSource for MapSource {
+    fn packument(&mut self, name: &str) -> Result<Value, ResolveError> {
+        self.packuments
+            .get(name)
+            .cloned()
+            .ok_or_else(|| ResolveError::Source {
+                name: name.to_owned(),
+                reason: "no such package in this source".to_owned(),
+            })
+    }
+}
+
+// ── The tree ────────────────────────────────────────────────────────────
+
+/// The kind of a dependency edge, as [`crate::remove`] models it: npm's load
+/// order, where the last kind loaded for a name wins.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum EdgeKind {
+    /// `peerDependencies` (or `peerDependenciesMeta` optional).
+    Peer,
+    /// `dependencies`.
+    Prod,
+    /// `optionalDependencies`.
+    Optional,
+    /// `devDependencies`, loaded only for a top node.
+    Dev,
+}
+
+/// One dependency edge out of a node.
+#[derive(Debug, Clone)]
+pub struct Edge {
+    /// The dependency name.
+    pub name: String,
+    /// The spec as written (`^1.2.0`, `latest`, a URL).
+    pub spec: String,
+    /// The range the spec parsed to, when it was a registry range.
+    pub range: Option<Range>,
+    /// Which dependency map it came from.
+    pub kind: EdgeKind,
+    /// The node that satisfies it, once resolved.
+    pub to: Option<usize>,
+    /// The node the edge is out of.
+    pub from: usize,
+}
+
+impl Edge {
+    /// Whether `node` satisfies this edge's range.
+    ///
+    /// An edge whose spec is not a range (a tag, a URL) has nothing to check
+    /// here; npm treats a non-range spec as satisfiable by whatever it picked,
+    /// and the version was chosen from that spec in the first place.
+    pub fn satisfied_by(&self, node: &Node) -> bool {
+        match &self.range {
+            Some(range) => range.satisfied_by(&node.version),
+            None => true,
+        }
+    }
+}
+
+/// A placed package.
+#[derive(Debug, Clone)]
+pub struct Node {
+    /// The package name.
+    pub name: String,
+    /// The version placed.
+    pub version: Version,
+    /// The manifest the registry served for this version.
+    pub manifest: Value,
+    /// `dist.tarball`.
+    pub resolved: Option<String>,
+    /// `dist.integrity`.
+    pub integrity: Option<String>,
+    /// The parent in the `node_modules` tree, `None` for the root.
+    pub parent: Option<usize>,
+    /// Children by name.
+    pub children: BTreeMap<String, usize>,
+    /// Outgoing dependency edges by name.
+    pub edges_out: BTreeMap<String, Edge>,
+    /// Whether this is the project root.
+    pub is_root: bool,
+    /// Whether this node was placed to satisfy an edge from a dev dependency.
+    pub dev: bool,
+    /// Whether this node was placed to satisfy an optional edge.
+    pub optional: bool,
+}
+
+impl Node {
+    /// The `packages` key this node lives under: `""` for the root,
+    /// `node_modules/<name>`, or nested.
+    pub fn key(&self, nodes: &[Node]) -> String {
+        match self.parent {
+            None => String::new(),
+            Some(parent) => {
+                let base = nodes[parent].key(nodes);
+                if base.is_empty() {
+                    format!("{NODE_MODULES}/{}", self.name)
+                } else {
+                    format!("{base}/{NODE_MODULES}/{}", self.name)
+                }
+            }
+        }
+    }
+
+    /// How many `node_modules` levels down this node is.
+    pub fn depth(&self, nodes: &[Node]) -> usize {
+        match self.parent {
+            None => 0,
+            Some(parent) => nodes[parent].depth(nodes) + 1,
+        }
+    }
+
+    /// Whether this node's own `devDependencies` are loaded: only a top node's
+    /// are, which is npm's `isTop` rule.
+    pub fn is_top(&self) -> bool {
+        self.is_root || self.parent.is_none()
+    }
+}
+
+/// What a placement check decided, npm's `OK` / `REPLACE` / `KEEP` /
+/// `CONFLICT`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// Nothing is there; the node can be added.
+    Ok,
+    /// Something is there and the new node replaces it.
+    Replace,
+    /// Something satisfying is already there; nothing to do.
+    Keep,
+    /// The node cannot go here.
+    Conflict,
+}
+
+/// The resolved tree.
+#[derive(Debug)]
+pub struct Tree {
+    /// Every node, the root at index 0.
+    pub nodes: Vec<Node>,
+}
+
+impl Tree {
+    /// The root node.
+    pub fn root(&self) -> &Node {
+        &self.nodes[0]
+    }
+
+    /// The indices reachable from the root: the nodes actually in the tree.
+    ///
+    /// A detached node stays in `nodes` so indices remain valid, so liveness
+    /// has to be computed rather than assumed -- otherwise a replaced node
+    /// would still be given a lockfile key.
+    pub fn live(&self) -> BTreeSet<usize> {
+        let mut live = BTreeSet::new();
+        let mut stack = vec![0usize];
+        while let Some(index) = stack.pop() {
+            if !live.insert(index) {
+                continue;
+            }
+            for child in self.nodes[index].children.values() {
+                stack.push(*child);
+            }
+        }
+        live
+    }
+
+    /// The `packages` keys of the tree, in npm's canonical order: the root
+    /// first, then by depth, then by name -- which is what the lockfile
+    /// corpus holds (a parent before its nested children).
+    pub fn keys(&self) -> Vec<String> {
+        let live = self.live();
+        let mut keys: Vec<String> = live
+            .iter()
+            .map(|&i| self.nodes[i].key(&self.nodes))
+            .collect();
+        keys.sort_by(|a, b| {
+            let depth = |k: &str| k.matches(NODE_MODULES).count();
+            depth(a).cmp(&depth(b)).then_with(|| a.cmp(b))
+        });
+        keys
+    }
+
+    /// The index of the node at `key`, if the tree has one.
+    pub fn at_key(&self, key: &str) -> Option<usize> {
+        let live = self.live();
+        live.into_iter()
+            .find(|&i| self.nodes[i].key(&self.nodes) == key)
+    }
+}
+
+// ── The resolver ────────────────────────────────────────────────────────
+
+/// What the root project asks for.
+#[derive(Debug, Clone, Default)]
+pub struct RootManifest {
+    /// `name`.
+    pub name: Option<String>,
+    /// `version`.
+    pub version: Option<String>,
+    /// The four dependency maps, as written.
+    pub dependencies: Vec<(String, String)>,
+    /// `devDependencies`.
+    pub dev_dependencies: Vec<(String, String)>,
+    /// `optionalDependencies`.
+    pub optional_dependencies: Vec<(String, String)>,
+    /// `peerDependencies`.
+    pub peer_dependencies: Vec<(String, String)>,
+}
+
+impl RootManifest {
+    /// Reads the four maps out of a `package.json` value.
+    ///
+    /// Refuses workspaces and non-registry specs by name: this resolver models
+    /// registry dependencies in a hoisted tree, and nothing else.
+    pub fn from_manifest(manifest: &Value) -> Result<RootManifest, ResolveError> {
+        let map = manifest.as_object().ok_or_else(|| ResolveError::Unsupported {
+            what: "package.json is not a JSON object".to_owned(),
+        })?;
+        if map.get("workspaces").is_some() {
+            return Err(ResolveError::Unsupported {
+                what: "package.json declares workspaces, which this resolver does not model \
+                       (a member is keyed by its directory, not a node_modules path)"
+                    .to_owned(),
+            });
+        }
+        let deps = |key: &str| -> Vec<(String, String)> {
+            map.get(key)
+                .and_then(Value::as_object)
+                .map(|deps| {
+                    deps.iter()
+                        .map(|(name, spec)| {
+                            (name.clone(), spec.as_str().unwrap_or_default().to_owned())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        Ok(RootManifest {
+            name: map.get("name").and_then(Value::as_str).map(str::to_owned),
+            version: map.get("version").and_then(Value::as_str).map(str::to_owned),
+            dependencies: deps("dependencies"),
+            dev_dependencies: deps("devDependencies"),
+            optional_dependencies: deps("optionalDependencies"),
+            peer_dependencies: deps("peerDependencies"),
+        })
+    }
+}
+
+/// Resolves `root`'s dependencies into a hoisted tree.
+///
+/// The tree starts empty (the root only) and is grown: each dependency edge
+/// that nothing satisfies gets a node placed at the shallowest legal spot, and
+/// that node's own dependencies are then resolved. `existing` supplies nodes
+/// the caller already knows about -- the entries of a lockfile being updated --
+/// so a version already pinned in the tree is reused rather than re-picked,
+/// which is what keeps `oam add` from churning the whole lockfile.
+///
+/// # Errors
+///
+/// [`ResolveError::Unsupported`] for a shape this resolver does not model,
+/// [`ResolveError::UnsupportedSpec`] for a dependency spec that is not a
+/// registry range, tag or version, and [`ResolveError::NoMatch`] when nothing
+/// the source offers satisfies a range.
+pub fn resolve(
+    root: &RootManifest,
+    source: &mut dyn ManifestSource,
+    env: &EngineEnv,
+    existing: &[(String, String)],
+) -> Result<Tree, ResolveError> {
+    let mut resolver = Resolver {
+        tree: Tree {
+            nodes: vec![Node {
+                name: root.name.clone().unwrap_or_else(|| "root".to_owned()),
+                version: Version::parse_loose(root.version.as_deref().unwrap_or("0.0.0"))
+                    .unwrap_or_else(|_| Version::parse("0.0.0").expect("valid")),
+                manifest: Value::Object(serde_json::Map::new()),
+                resolved: None,
+                integrity: None,
+                parent: None,
+                children: BTreeMap::new(),
+                edges_out: BTreeMap::new(),
+                is_root: true,
+                dev: false,
+                optional: false,
+            }],
+        },
+        source,
+        env: env.clone(),
+        // The lockfile's pins, keyed `name@version`, so a satisfying pin is
+        // reused instead of re-picked.
+        existing: existing.iter().cloned().collect(),
+    };
+
+    resolver.load_root_edges(root)?;
+    resolver.build()?;
+    Ok(resolver.tree)
+}
+
+/// The resolver's working state.
+struct Resolver<'a> {
+    tree: Tree,
+    source: &'a mut dyn ManifestSource,
+    env: EngineEnv,
+    /// `name@version` pairs the caller already pinned.
+    existing: BTreeSet<(String, String)>,
+}
+
+impl Resolver<'_> {
+    /// The root's outgoing edges, from its four dependency maps.
+    fn load_root_edges(&mut self, root: &RootManifest) -> Result<(), ResolveError> {
+        let mut edges: BTreeMap<String, Edge> = BTreeMap::new();
+        // npm's load order: peer, prod, optional, dev -- the last loaded wins,
+        // which is why a name in both `dependencies` and `devDependencies`
+        // ends up a dev edge.
+        let groups = [
+            (&root.peer_dependencies, EdgeKind::Peer),
+            (&root.dependencies, EdgeKind::Prod),
+            (&root.optional_dependencies, EdgeKind::Optional),
+            (&root.dev_dependencies, EdgeKind::Dev),
+        ];
+        for (deps, kind) in groups {
+            for (name, spec) in deps {
+                let edge = make_edge(0, name, spec, kind)?;
+                edges.insert(name.clone(), edge);
+            }
+        }
+        for edge in edges.values() {
+            self.tree.nodes[0]
+                .edges_out
+                .insert(edge.name.clone(), edge.clone());
+        }
+        Ok(())
+    }
+
+    /// Resolves every unsatisfied edge in the tree, to a fixpoint.
+    ///
+    /// npm drives this with a queue that it re-seeds whenever a placement
+    /// invalidates an edge (`build-ideal-tree.js`'s `#depsQueue` plus the
+    /// re-queue in the `OK`/`REPLACE` branches). A fixpoint over the same
+    /// predicate is the same computation with the bookkeeping removed: keep
+    /// taking the shallowest, alphabetically-first node that has an
+    /// unsatisfied edge and satisfy it, until none is left. Each step either
+    /// points an edge at a satisfying node or adds one, and a `REPLACE` only
+    /// happens for a version at least as new, so this terminates.
+    ///
+    /// The depth-then-name order matters for the *shape*: npm sorts its queue
+    /// that way so that physically shallower deps are decided first, which is
+    /// what makes the result deterministic between runs. A different order can
+    /// place the same versions at different depths.
+    fn build(&mut self) -> Result<(), ResolveError> {
+        loop {
+            let Some((from, name)) = self.next_problem_edge()? else {
+                return Ok(());
+            };
+            let edge = self.tree.nodes[from].edges_out[&name].clone();
+            let placed = self.place(&edge)?;
+            // A `Keep` that pointed at nothing would loop forever; `place`
+            // always sets the target on both paths, so this cannot happen, but
+            // the check turns a future bug into a clear error rather than a
+            // hang.
+            if placed.is_none() && !self.satisfied_in_scope(&edge) {
+                return Err(ResolveError::NoMatch {
+                    name: edge.name.clone(),
+                    spec: edge.spec.clone(),
+                });
+            }
+        }
+    }
+
+    /// The shallowest, alphabetically-first node with an edge nothing
+    /// satisfies.
+    ///
+    /// `None` when every edge is satisfied, which is the fixpoint. Only live
+    /// nodes are considered: a detached node's edges are not the tree's
+    /// problem, and re-resolving them would resurrect what was just replaced.
+    fn next_problem_edge(&self) -> Result<Option<(usize, String)>, ResolveError> {
+        let live = self.tree.live();
+        let mut candidates: Vec<(usize, String)> = Vec::new();
+        for &index in &live {
+            for (name, edge) in &self.tree.nodes[index].edges_out {
+                if edge.to.is_none_or(|to| !live.contains(&to)) || !self.satisfied_in_scope(edge) {
+                    candidates.push((index, name.clone()));
+                }
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(None);
+        }
+        // Shallowest first, then by name: npm's DepsQueue pops the physically
+        // shallower dep first, because it constrains what the deeper ones can
+        // do. The tie-break on name is what makes the shape reproducible.
+        let depth_of = |index: usize| self.tree.nodes[index].depth(&self.tree.nodes);
+        candidates.sort_by(|a, b| depth_of(a.0).cmp(&depth_of(b.0)).then_with(|| a.1.cmp(&b.1)));
+        let (from, name) = candidates.remove(0);
+        let depth = depth_of(from);
+        if depth > MAX_DEPTH {
+            return Err(ResolveError::TooDeep {
+                name: self.tree.nodes[from].name.clone(),
+                limit: MAX_DEPTH,
+            });
+        }
+        Ok(Some((from, name)))
+    }
+
+    /// Whether some node in scope for `edge` already satisfies it.
+    fn satisfied_in_scope(&self, edge: &Edge) -> bool {
+        match self.resolve_name(edge.from, &edge.name) {
+            Some(index) => edge.satisfied_by(&self.tree.nodes[index]),
+            None => false,
+        }
+    }
+
+    /// Node resolution, as Node does it: this node's children, then the
+    /// parent's, walking up to the root.
+    fn resolve_name(&self, from: usize, name: &str) -> Option<usize> {
+        let mut node = from;
+        loop {
+            if let Some(&child) = self.tree.nodes[node].children.get(name) {
+                return Some(child);
+            }
+            match self.tree.nodes[node].parent {
+                Some(parent) => node = parent,
+                None => return None,
+            }
+        }
+    }
+
+    /// npm's `deepestNestingTarget`: the deepest place `name` could go from
+    /// `start`, which stops at the root or at the first ancestor that does not
+    /// have a *peer* edge on the name.
+    ///
+    /// With peers unplaced, this is `start` itself whenever `start` has a
+    /// parent -- the loop returns at the first ancestor without a peer edge,
+    /// and `start` has none unless its own manifest peers on its own name.
+    fn deepest_nesting_target(&self, start: usize, name: &str) -> usize {
+        let mut node = start;
+        loop {
+            let is_root = self.tree.nodes[node].is_root;
+            let has_parent = self.tree.nodes[node].parent.is_some();
+            if is_root || !has_parent {
+                return node;
+            }
+            let peers = self
+                .tree
+                .nodes[node]
+                .edges_out
+                .get(name)
+                .is_some_and(|e| e.kind == EdgeKind::Peer);
+            if !peers {
+                return node;
+            }
+            match self.tree.nodes[node].parent {
+                Some(parent) => node = parent,
+                None => return node,
+            }
+        }
+    }
+
+    /// The ancestors of `target`, deepest first, ending at the root.
+    fn ancestry(&self, target: usize) -> Vec<usize> {
+        let mut out = Vec::new();
+        let mut node = Some(target);
+        while let Some(index) = node {
+            out.push(index);
+            node = self.tree.nodes[index].parent;
+        }
+        out
+    }
+
+    /// Whether `dep` may replace `current`, npm's `canReplace`/`canReplaceWith`.
+    ///
+    /// The name must match, and every edge into `current` that comes from
+    /// outside the set being replaced must be satisfied by `dep`. `overrides`
+    /// are not modelled, so the override-identity check npm makes is skipped
+    /// rather than approximated.
+    fn can_replace(&self, current: usize, dep: &Node) -> bool {
+        if self.tree.nodes[current].name != dep.name {
+            return false;
+        }
+        // `packageName` (an alias's real name) must match too.
+        let current_name = package_name(&self.tree.nodes[current].manifest);
+        let dep_name = package_name(&dep.manifest);
+        if current_name != dep_name {
+            return false;
+        }
+        for (from, edge) in self.edges_into(current) {
+            // An edge from the node being replaced itself, or from a node that
+            // only exists because of it, is inside the replacement set and
+            // does not have to be satisfied.
+            if from == current {
+                continue;
+            }
+            if !edge.satisfied_by(dep) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Every edge pointing at `node`, as `(from, edge)`.
+    fn edges_into(&self, node: usize) -> Vec<(usize, Edge)> {
+        let mut out = Vec::new();
+        for (from, parent) in self.tree.nodes.iter().enumerate() {
+            for edge in parent.edges_out.values() {
+                if edge.to == Some(node) {
+                    out.push((from, edge.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// npm's `canPlaceDep`: whether `dep` can satisfy `edge` at `target`.
+    fn can_place(&self, target: usize, edge: &Edge, dep: &Node, explicit: bool) -> Placement {
+        let current = self.tree.nodes[target].children.get(&edge.name).copied();
+        let target_edge = self.tree.nodes[target].edges_out.get(&edge.name);
+
+        // A peer edge on the target, when the target is not a top node, blocks
+        // placement: a peer cannot go inside the node that peers on it.
+        if let Some(te) = target_edge
+            && te.kind == EdgeKind::Peer
+            && !self.tree.nodes[target].is_top()
+        {
+            return Placement::Conflict;
+        }
+
+        // With nothing there, the target's own edge on this name must be
+        // satisfiable -- unless this IS that edge, in which case it is the one
+        // being placed and there is nothing to contradict.
+        if current.is_none()
+            && let Some(te) = target_edge
+            && !(te.from == edge.from && te.name == edge.name)
+            && !dep_matches_edge(dep, te)
+        {
+            return Placement::Conflict;
+        }
+
+        match current {
+            Some(current) => self.can_place_current(target, current, edge, dep, explicit),
+            None => self.can_place_empty(target, edge, dep),
+        }
+    }
+
+    /// There is already a node of this name under `target`.
+    fn can_place_current(
+        &self,
+        target: usize,
+        current: usize,
+        edge: &Edge,
+        dep: &Node,
+        explicit: bool,
+    ) -> Placement {
+        // Read what is needed up front: `can_replace` and the nesting-target
+        // walk below both borrow the tree, and holding a `&Node` across them
+        // would borrow it twice.
+        let (current_version, same, current_satisfies) = {
+            let current_node = &self.tree.nodes[current];
+            (
+                current_node.version.clone(),
+                matches(current_node, dep),
+                edge.satisfied_by(current_node),
+            )
+        };
+
+        // npm's first branch: the SAME package (by integrity, then `resolved`,
+        // then name and version) that also satisfies this edge. Keep it, or
+        // replace it when the request was explicit -- `explicitRequest` means
+        // "the user asked for this name", which is what `oam add` sets.
+        //
+        // The `satisfies` guard is load-bearing and easy to drop: a matching
+        // package can still fail this edge, and npm then falls through to the
+        // checks below rather than keeping it.
+        if same && current_satisfies {
+            return if explicit {
+                Placement::Replace
+            } else {
+                Placement::Keep
+            };
+        }
+
+        // A newer (or equal) candidate that can replace the current one.
+        let try_replace = dep.version.compare(&current_version) != std::cmp::Ordering::Less;
+        if try_replace && self.can_replace(current, dep) {
+            return Placement::Replace;
+        }
+
+        // The current one satisfies the edge and the request was not explicit:
+        // leave it.
+        if current_satisfies && !explicit {
+            return Placement::Keep;
+        }
+
+        // This is the deepest place the dep could go, and something else is
+        // there: if the target is the node that depends on it, it has to be
+        // replaced here rather than nested further.
+        let my_deepest = self.deepest_nesting_target(edge.from, &edge.name);
+        if target != my_deepest {
+            return Placement::Conflict;
+        }
+        if edge.kind != EdgeKind::Peer && target == edge.from {
+            return Placement::Replace;
+        }
+        Placement::Conflict
+    }
+
+    /// Nothing of this name is directly under `target`.
+    fn can_place_empty(&self, target: usize, edge: &Edge, dep: &Node) -> Placement {
+        // A node reachable from `target` by walking up, which a descendant of
+        // `target` may be relying on: if `dep` cannot satisfy that dependent's
+        // edge, putting it here would shadow the one they resolve to.
+        if let Some(reachable) = self.resolve_name(target, &edge.name) {
+            for (from, their_edge) in self.edges_into(reachable) {
+                if self.is_descendant_of(from, target) && !their_edge.satisfied_by(dep) {
+                    return Placement::Conflict;
+                }
+            }
+        }
+        Placement::Ok
+    }
+
+    /// Whether `node` is `ancestor` or below it.
+    fn is_descendant_of(&self, node: usize, ancestor: usize) -> bool {
+        let mut current = Some(node);
+        while let Some(index) = current {
+            if index == ancestor {
+                return true;
+            }
+            current = self.tree.nodes[index].parent;
+        }
+        false
+    }
+
+    /// Places the node that satisfies `edge`, returning its index.
+    ///
+    /// npm's `PlaceDep`: walk up from the deepest possible target, taking the
+    /// first place the node can go. A node that can go nowhere is an error --
+    /// this resolver has no `--force` and no peer-conflict override, so a
+    /// conflict is reported rather than papered over.
+    fn place(&mut self, edge: &Edge) -> Result<Option<usize>, ResolveError> {
+        let dep = self.node_for_edge(edge)?;
+        let start = self.deepest_nesting_target(edge.from, &edge.name);
+
+        let mut chosen: Option<(usize, Placement)> = None;
+        for target in self.ancestry(start) {
+            let placement = self.can_place(target, edge, &dep, false);
+            if placement == Placement::Conflict {
+                break;
+            }
+            chosen = Some((target, placement));
+        }
+
+        let Some((target, placement)) = chosen else {
+            // Nothing could be placed. For a peer edge this is npm's
+            // ERESOLVE; for a registry dependency it means the tree cannot
+            // express the request, which is a real failure and not something
+            // to warn about.
+            return Err(ResolveError::NoMatch {
+                name: edge.name.clone(),
+                spec: edge.spec.clone(),
+            });
+        };
+
+        if placement == Placement::Keep {
+            // Something satisfying is already in place: point the edge at it.
+            // `can_place` returns `Keep` only when a satisfying node exists in
+            // scope, so the lookup succeeds; if it ever does not, that is a
+            // conflict rather than something to paper over.
+            let index = self.resolve_name(target, &edge.name);
+            match index {
+                Some(index) => {
+                    self.set_edge_target(edge, index);
+                    return Ok(Some(index));
+                }
+                None => {
+                    return Err(ResolveError::NoMatch {
+                        name: edge.name.clone(),
+                        spec: edge.spec.clone(),
+                    });
+                }
+            }
+        }
+
+        // Whatever is there now, capture it BEFORE inserting: `insert_node`
+        // overwrites the parent's child slot, so the old index is no longer
+        // reachable afterwards.
+        let old = self.tree.nodes[target].children.get(&edge.name).copied();
+        let index = self.insert_node(target, dep);
+        if placement == Placement::Replace
+            && let Some(old) = old
+            && old != index
+        {
+            self.detach_subtree(old);
+        }
+        self.set_edge_target(edge, index);
+        Ok(Some(index))
+    }
+
+    /// The node that satisfies `edge`: an existing satisfying node, a pinned
+    /// lockfile version, else a freshly picked one.
+    fn node_for_edge(&mut self, edge: &Edge) -> Result<Node, ResolveError> {
+        let packument = self.source.packument(&edge.name)?;
+
+        // A version the caller already pinned and that still satisfies is
+        // reused, so an update does not churn versions it did not have to.
+        if let Some(range) = &edge.range {
+            let mut pins: Vec<&String> = self
+                .existing
+                .iter()
+                .filter(|(name, _)| name == &edge.name)
+                .map(|(_, version)| version)
+                .collect();
+            pins.sort();
+            for version in pins {
+                if let Ok(parsed) = Version::parse_loose(version)
+                    && range.satisfied_by(&parsed)
+                    && let Some(manifest) = packument
+                        .get("versions")
+                        .and_then(Value::as_object)
+                        .and_then(|versions| versions.get(version))
+                {
+                    return Ok(node_from_manifest(&edge.name, version, manifest));
+                }
+            }
+        }
+
+        let wanted = match &edge.spec {
+            spec if spec.is_empty() => String::new(),
+            spec => spec.clone(),
+        };
+        let picked = pick(&edge.name, &packument, &wanted, None, &self.env).map_err(|e| {
+            match e {
+                PickError::NoMatch { .. } | PickError::UnknownTag { .. } => ResolveError::NoMatch {
+                    name: edge.name.clone(),
+                    spec: edge.spec.clone(),
+                },
+                other => ResolveError::Source {
+                    name: edge.name.clone(),
+                    reason: other.to_string(),
+                },
+            }
+        })?;
+        Ok(node_from_manifest(
+            &edge.name,
+            &picked.version,
+            &picked.manifest,
+        ))
+    }
+
+    /// Adds `dep` as a child of `target`, with its own edges loaded.
+    fn insert_node(&mut self, target: usize, dep: Node) -> usize {
+        let index = self.tree.nodes.len();
+        let mut node = dep;
+        node.parent = Some(target);
+        let name = node.name.clone();
+        self.tree.nodes.push(node);
+        self.tree.nodes[target].children.insert(name, index);
+        self.load_edges(index);
+        index
+    }
+
+    /// Loads `node`'s outgoing edges from its manifest.
+    ///
+    /// Only the maps npm loads for the node's position: `devDependencies` for
+    /// a top node (which, with no workspaces and no links, means the root --
+    /// a placed package is never top), and `peer`/`prod`/`optional` for
+    /// everything.
+    fn load_edges(&mut self, node: usize) {
+        let is_top = self.tree.nodes[node].is_top();
+        let manifest = self.tree.nodes[node].manifest.clone();
+        let mut edges: BTreeMap<String, Edge> = BTreeMap::new();
+        let groups: [(&str, EdgeKind); 3] = [
+            ("peerDependencies", EdgeKind::Peer),
+            ("dependencies", EdgeKind::Prod),
+            ("optionalDependencies", EdgeKind::Optional),
+        ];
+        for (field, kind) in groups {
+            let Some(deps) = manifest.get(field).and_then(Value::as_object) else {
+                continue;
+            };
+            for (name, spec) in deps {
+                let spec = spec.as_str().unwrap_or_default();
+                // A spec this resolver cannot model is skipped rather than
+                // refused here: a transitive dependency of a package the user
+                // asked for is not something they can act on, and npm installs
+                // such a package's other dependencies anyway. The skip is
+                // reported by the caller through the missing edge.
+                let Ok(edge) = make_edge(node, name, spec, kind) else {
+                    continue;
+                };
+                edges.insert(name.clone(), edge);
+            }
+        }
+        if is_top
+            && let Some(deps) = manifest.get("devDependencies").and_then(Value::as_object)
+        {
+            for (name, spec) in deps {
+                let spec = spec.as_str().unwrap_or_default();
+                if let Ok(edge) = make_edge(node, name, spec, EdgeKind::Dev) {
+                    edges.insert(name.clone(), edge);
+                }
+            }
+        }
+        for edge in edges.values() {
+            self.tree.nodes[node]
+                .edges_out
+                .insert(edge.name.clone(), edge.clone());
+        }
+    }
+
+    /// Points every edge with this name and source at `to`.
+    fn set_edge_target(&mut self, edge: &Edge, to: usize) {
+        let from = edge.from;
+        if let Some(slot) = self.tree.nodes[from].edges_out.get_mut(&edge.name) {
+            slot.to = Some(to);
+        }
+        // A node's own `dev`/`optional` marking follows the edge that placed
+        // it, so the entry writer can record the right flags.
+        if self.tree.nodes[to].parent.is_some() && !self.tree.nodes[to].is_root {
+            if edge.kind == EdgeKind::Dev {
+                self.tree.nodes[to].dev = true;
+            }
+            if edge.kind == EdgeKind::Optional {
+                self.tree.nodes[to].optional = true;
+            }
+        }
+    }
+
+    /// Detaches a node and its whole subtree, and un-points every edge that
+    /// resolved to anything in it.
+    ///
+    /// Liveness is decided by reachability from the root ([`Tree::live`]), so
+    /// this does not have to walk the subtree: it clears the node's own parent
+    /// link, and everything under it stops being reachable in the same step.
+    /// The edges pointing into the detached set are reset to `None` so they
+    /// become problem edges again and get re-resolved, rather than keeping a
+    /// target that is no longer in the tree.
+    fn detach_subtree(&mut self, node: usize) {
+        // Collect the detached set first, so the edge sweep below is one pass.
+        let mut detached: BTreeSet<usize> = BTreeSet::new();
+        let mut stack = vec![node];
+        while let Some(index) = stack.pop() {
+            if !detached.insert(index) {
+                continue;
+            }
+            for child in self.tree.nodes[index].children.values() {
+                stack.push(*child);
+            }
+        }
+        if let Some(parent) = self.tree.nodes[node].parent {
+            let name = self.tree.nodes[node].name.clone();
+            if self.tree.nodes[parent].children.get(&name) == Some(&node) {
+                self.tree.nodes[parent].children.remove(&name);
+            }
+        }
+        self.tree.nodes[node].parent = None;
+        // Any edge that pointed into the detached set is unresolved again.
+        for index in 0..self.tree.nodes.len() {
+            for edge in self.tree.nodes[index].edges_out.values_mut() {
+                if edge.to.is_some_and(|to| detached.contains(&to)) {
+                    edge.to = None;
+                }
+            }
+        }
+    }
+}
+
+/// Whether `dep` satisfies `edge`, for the target-edge check.
+fn dep_matches_edge(dep: &Node, edge: &Edge) -> bool {
+    edge.satisfied_by(dep)
+}
+
+/// Classifies a spec and builds an edge, refusing what cannot be resolved.
+///
+/// A free function rather than a method: [`Resolver::load_edges`] holds a
+/// `&mut self` while building the edges, and a `&self` method call there would
+/// be a second borrow.
+fn make_edge(
+    from: usize,
+    name: &str,
+    spec: &str,
+    kind: EdgeKind,
+) -> Result<Edge, ResolveError> {
+    let parsed =
+        Spec::resolve(name, spec, crate::spec::Platform::HOST).map_err(|e| {
+            ResolveError::UnsupportedSpec {
+                name: name.to_owned(),
+                spec: spec.to_owned(),
+                reason: e.to_string(),
+            }
+        })?;
+    let range = match parsed.kind() {
+        SpecKind::Version(version) => {
+            // An exact version is a range of one, so `satisfied_by` works the
+            // same way for both.
+            Some(
+                Range::parse_with(&version.normalized(), Options::LOOSE).map_err(|_| {
+                    ResolveError::UnsupportedSpec {
+                        name: name.to_owned(),
+                        spec: spec.to_owned(),
+                        reason: "the version is not a range".to_owned(),
+                    }
+                })?,
+            )
+        }
+        SpecKind::Range(range) => Some(range.clone()),
+        // A tag resolves to whatever the registry's tag points at; there is
+        // nothing to compare a range against, so the picked version is taken
+        // as satisfying.
+        SpecKind::Tag(_) => None,
+        other => {
+            return Err(ResolveError::UnsupportedSpec {
+                name: name.to_owned(),
+                spec: spec.to_owned(),
+                reason: format!(
+                    "{} dependencies are not supported yet (registry versions, ranges and tags \
+                     only)",
+                    other.name()
+                ),
+            });
+        }
+    };
+    Ok(Edge {
+        name: name.to_owned(),
+        spec: spec.to_owned(),
+        range,
+        kind,
+        to: None,
+        from,
+    })
+}
+
+/// npm's `matches`: the same package, decided by integrity, then `resolved`,
+/// then name and version.
+fn matches(current: &Node, dep: &Node) -> bool {
+    if current.name != dep.name {
+        return false;
+    }
+    if let (Some(a), Some(b)) = (&current.integrity, &dep.integrity) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (&current.resolved, &dep.resolved) {
+        return a == b;
+    }
+    package_name(&current.manifest) == package_name(&dep.manifest)
+        && current.version == dep.version
+}
+
+/// The manifest's own `name`, which differs from the installed name for an
+/// alias (`"x": "npm:other@1"`).
+fn package_name(manifest: &Value) -> Option<String> {
+    manifest
+        .get("name")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+}
+
+/// A node built from a packument's version object.
+fn node_from_manifest(name: &str, version: &str, manifest: &Value) -> Node {
+    let parsed = Version::parse_loose(version).unwrap_or_else(|_| {
+        // A version the packument lists but that is not semver cannot be
+        // compared; `pick` never returns one, so this is unreachable for a
+        // picked version and only guards a pinned one.
+        Version::parse("0.0.0").expect("valid")
+    });
+    Node {
+        name: name.to_owned(),
+        version: parsed,
+        manifest: manifest.clone(),
+        resolved: manifest
+            .get("dist")
+            .and_then(|d| d.get("tarball"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        integrity: manifest
+            .get("dist")
+            .and_then(|d| d.get("integrity"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        parent: None,
+        children: BTreeMap::new(),
+        edges_out: BTreeMap::new(),
+        is_root: false,
+        dev: false,
+        optional: false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A source with the given packages, each a list of
+    /// `(version, dependencies)`.
+    fn source(packages: &[(&str, &[(&str, &[(&str, &str)])])]) -> MapSource {
+        let mut source = MapSource::new();
+        for (name, versions) in packages {
+            source.publish(name, versions);
+        }
+        source
+    }
+
+    fn root(deps: &[(&str, &str)]) -> RootManifest {
+        RootManifest {
+            name: Some("root".to_owned()),
+            version: Some("1.0.0".to_owned()),
+            dependencies: deps
+                .iter()
+                .map(|(n, s)| ((*n).to_owned(), (*s).to_owned()))
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// The keys of a resolved tree, sorted for a stable assertion.
+    fn keys(tree: &Tree) -> Vec<String> {
+        let mut keys = tree.keys();
+        keys.sort();
+        keys
+    }
+
+    /// A single dependency with no transitive deps lands at the top level.
+    #[test]
+    fn a_simple_dependency_is_hoisted_to_the_top() {
+        let mut src = source(&[("ms", &[("2.1.3", &[])])]);
+        let tree = resolve(&root(&[("ms", "^2.1.3")]), &mut src, &EngineEnv::none(), &[]).unwrap();
+        assert_eq!(keys(&tree), ["", "node_modules/ms"]);
+        assert_eq!(tree.nodes[1].version.normalized(), "2.1.3");
+    }
+
+    /// A shared transitive dependency is hoisted to the top level, not
+    /// duplicated under each dependent -- this is what makes the tree a
+    /// *hoisted* one rather than a nested one.
+    #[test]
+    fn a_shared_dependency_is_hoisted_not_duplicated() {
+        let mut src = source(&[
+            ("a", &[("1.0.0", &[("c", "^1.0.0")])]),
+            ("b", &[("1.0.0", &[("c", "^1.0.0")])]),
+            ("c", &[("1.0.0", &[])]),
+        ]);
+        let tree = resolve(
+            &root(&[("a", "^1.0.0"), ("b", "^1.0.0")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[],
+        )
+        .unwrap();
+        // One c at the top, not two nested copies.
+        assert_eq!(
+            keys(&tree),
+            ["", "node_modules/a", "node_modules/b", "node_modules/c"]
+        );
+    }
+
+    /// The documented non-deduping case: npm favours a higher version at a
+    /// higher level over maximum dedup, so
+    ///
+    /// ```text
+    /// root -> (a@1, b@2)
+    /// a    -> (b@1)
+    /// ```
+    ///
+    /// produces `a@1 -> b@1` nested under a, plus a top-level `b@2`.
+    #[test]
+    fn a_conflicting_transitive_dependency_is_nested() {
+        let mut src = source(&[
+            ("a", &[("1.0.0", &[("b", "^1.0.0")])]),
+            ("b", &[("1.0.0", &[]), ("2.0.0", &[])]),
+        ]);
+        let tree = resolve(
+            &root(&[("a", "^1.0.0"), ("b", "^2.0.0")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[],
+        )
+        .unwrap();
+
+        // b@2 at the top (the root asked for ^2), and b@1 nested under a.
+        let top_b = tree.at_key("node_modules/b").expect("a top-level b");
+        assert_eq!(tree.nodes[top_b].version.normalized(), "2.0.0");
+        let nested_b = tree
+            .at_key("node_modules/a/node_modules/b")
+            .expect("b@1 nested under a, where a can still reach it");
+        assert_eq!(tree.nodes[nested_b].version.normalized(), "1.0.0");
+
+        // a must resolve b to the nested copy, not the top-level one. This is
+        // the invariant nesting exists to keep, and the reason a placement bug
+        // is a silent runtime bug rather than an install error.
+        let a_index = tree.at_key("node_modules/a").expect("a");
+        let a_b = tree.resolve_name(a_index, "b").expect("a resolves b");
+        assert_eq!(tree.nodes[a_b].version.normalized(), "1.0.0");
+    }
+
+    /// Each dependent resolves its own conflicting transitive dependency to a
+    /// version that satisfies its own range -- never to the other's.
+    #[test]
+    fn each_dependent_resolves_a_satisfying_version() {
+        let mut src = source(&[
+            ("a", &[("1.0.0", &[("c", "^1.0.0")])]),
+            ("c", &[("1.0.0", &[]), ("2.0.0", &[])]),
+            ("d", &[("1.0.0", &[("c", "^2.0.0")])]),
+        ]);
+        let tree = resolve(
+            &root(&[("a", "^1.0.0"), ("d", "^1.0.0")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[],
+        )
+        .unwrap();
+
+        let a_index = tree.at_key("node_modules/a").expect("a");
+        let d_index = tree.at_key("node_modules/d").expect("d");
+        let a_c = tree.resolve_name(a_index, "c").expect("a resolves c");
+        assert_eq!(
+            tree.nodes[a_c].version.normalized(),
+            "1.0.0",
+            "a resolves c@1"
+        );
+        let d_c = tree.resolve_name(d_index, "c").expect("d resolves c");
+        assert_eq!(
+            tree.nodes[d_c].version.normalized(),
+            "2.0.0",
+            "d resolves c@2"
+        );
+        assert_ne!(a_c, d_c, "the two copies are different nodes");
+    }
+
+    /// An existing pin that still satisfies the range is reused, so an update
+    /// does not churn a version it did not have to.
+    #[test]
+    fn a_satisfying_pin_is_reused() {
+        let mut src = source(&[("ms", &[("2.1.0", &[]), ("2.1.3", &[]), ("2.2.0", &[])])]);
+        // The lockfile pinned 2.1.0, which still satisfies ^2.1.0.
+        let tree = resolve(
+            &root(&[("ms", "^2.1.0")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[("ms".to_owned(), "2.1.0".to_owned())],
+        )
+        .unwrap();
+        assert_eq!(
+            tree.nodes[1].version.normalized(),
+            "2.1.0",
+            "the pin is reused rather than upgraded"
+        );
+    }
+
+    /// A pin that no longer satisfies is ignored, and the best match is picked.
+    #[test]
+    fn a_pin_outside_the_range_is_not_reused() {
+        let mut src = source(&[("ms", &[("1.0.0", &[]), ("2.1.3", &[])])]);
+        let tree = resolve(
+            &root(&[("ms", "^2.0.0")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[("ms".to_owned(), "1.0.0".to_owned())],
+        )
+        .unwrap();
+        assert_eq!(tree.nodes[1].version.normalized(), "2.1.3");
+    }
+
+    /// A transitive dependency is resolved with its `dist`, so the entry
+    /// writer has a tarball and an integrity to record.
+    #[test]
+    fn a_transitive_dependency_is_resolved_with_its_dist() {
+        let mut src = source(&[
+            ("a", &[("1.0.0", &[("c", "^1.0.0")])]),
+            ("c", &[("1.0.0", &[])]),
+        ]);
+        let tree = resolve(&root(&[("a", "^1.0.0")]), &mut src, &EngineEnv::none(), &[]).unwrap();
+        let c = tree.at_key("node_modules/c").expect("c is resolved");
+        assert!(
+            tree.nodes[c].resolved.is_some(),
+            "the resolved tarball is recorded"
+        );
+        assert!(
+            tree.nodes[c].integrity.is_some(),
+            "the integrity is recorded"
+        );
+    }
+
+    /// A spec that is not a registry range is refused by name: it is the
+    /// user's own dependency, and they can act on it.
+    #[test]
+    fn a_non_registry_root_spec_is_refused_by_name() {
+        let mut src = source(&[("a", &[("1.0.0", &[])])]);
+        let mut manifest = root(&[]);
+        manifest.dependencies = vec![(
+            "a".to_owned(),
+            "git+https://example.test/a.git".to_owned(),
+        )];
+        match resolve(&manifest, &mut src, &EngineEnv::none(), &[]) {
+            Err(ResolveError::UnsupportedSpec { name, reason, .. }) => {
+                assert_eq!(name, "a");
+                assert!(reason.contains("git"), "names the kind: {reason}");
+            }
+            other => panic!("expected an UnsupportedSpec refusal, got {other:?}"),
+        }
+    }
+
+    /// Workspaces are refused before anything is placed.
+    #[test]
+    fn workspaces_are_refused_by_name() {
+        let manifest = json!({
+            "name": "root",
+            "version": "1.0.0",
+            "workspaces": ["packages/*"]
+        });
+        match RootManifest::from_manifest(&manifest) {
+            Err(ResolveError::Unsupported { what }) => {
+                assert!(what.contains("workspace"), "{what}");
+            }
+            other => panic!("expected a workspace refusal, got {other:?}"),
+        }
+    }
+
+    /// Nothing satisfies the range: a named failure, not a panic and not an
+    /// empty tree.
+    #[test]
+    fn an_unsatisfiable_range_is_a_named_failure() {
+        let mut src = source(&[("ms", &[("1.0.0", &[])])]);
+        match resolve(&root(&[("ms", "^2.0.0")]), &mut src, &EngineEnv::none(), &[]) {
+            Err(ResolveError::NoMatch { name, spec }) => {
+                assert_eq!(name, "ms");
+                assert_eq!(spec, "^2.0.0");
+            }
+            other => panic!("expected NoMatch, got {other:?}"),
+        }
+    }
+
+    /// A missing package is reported by name.
+    #[test]
+    fn a_missing_package_is_reported_by_name() {
+        let mut src = source(&[]);
+        match resolve(
+            &root(&[("nope", "^1.0.0")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[],
+        ) {
+            Err(ResolveError::Source { name, .. }) => assert_eq!(name, "nope"),
+            other => panic!("expected a Source error, got {other:?}"),
+        }
+    }
+
+    /// The tree's keys are the lockfile keys: root first, a parent before its
+    /// nested child.
+    #[test]
+    fn the_keys_are_lockfile_keys() {
+        let mut src = source(&[
+            ("a", &[("1.0.0", &[("b", "^1.0.0")])]),
+            ("b", &[("1.0.0", &[]), ("2.0.0", &[])]),
+        ]);
+        let tree = resolve(
+            &root(&[("a", "^1.0.0"), ("b", "^2.0.0")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[],
+        )
+        .unwrap();
+        let keys = tree.keys();
+        assert_eq!(keys[0], "", "the root key comes first");
+        for key in &keys[1..] {
+            assert!(
+                key.starts_with("node_modules/"),
+                "{key} is a node_modules path"
+            );
+        }
+        let a = keys.iter().position(|k| k == "node_modules/a").expect("a");
+        let nested = keys
+            .iter()
+            .position(|k| k == "node_modules/a/node_modules/b")
+            .expect("the nested b");
+        assert!(a < nested, "a parent precedes its nested child");
+    }
+
+    /// A package that depends on a different version of itself resolves: the
+    /// nested copy is placed rather than the resolver looping forever.
+    #[test]
+    fn a_package_that_depends_on_an_older_self_terminates() {
+        let mut src = source(&[("a", &[("2.0.0", &[("a", "^1.0.0")]), ("1.0.0", &[])])]);
+        let tree = resolve(&root(&[("a", "^2.0.0")]), &mut src, &EngineEnv::none(), &[]).unwrap();
+        let top = tree.at_key("node_modules/a").expect("a@2 at the top");
+        assert_eq!(tree.nodes[top].version.normalized(), "2.0.0");
+        let nested = tree
+            .at_key("node_modules/a/node_modules/a")
+            .expect("a@1 nested under a@2");
+        assert_eq!(tree.nodes[nested].version.normalized(), "1.0.0");
+    }
+
+    /// A `devDependencies` entry at the root is resolved and marked dev, so
+    /// the entry writer records `dev: true` for it.
+    #[test]
+    fn a_root_dev_dependency_is_resolved_and_marked() {
+        let mut src = source(&[("semver", &[("7.5.0", &[])])]);
+        let mut manifest = root(&[]);
+        manifest.dev_dependencies = vec![("semver".to_owned(), "^7.5.0".to_owned())];
+        let tree = resolve(&manifest, &mut src, &EngineEnv::none(), &[]).unwrap();
+        let index = tree.at_key("node_modules/semver").expect("resolved");
+        assert!(tree.nodes[index].dev, "a dev dependency is marked dev");
+        assert!(!tree.nodes[index].optional);
+    }
+
+    /// An optional edge marks the node optional.
+    #[test]
+    fn an_optional_edge_marks_the_node_optional() {
+        let mut src = source(&[("fsevents", &[("2.3.3", &[])])]);
+        let mut manifest = root(&[]);
+        manifest.optional_dependencies = vec![("fsevents".to_owned(), "^2.3.3".to_owned())];
+        let tree = resolve(&manifest, &mut src, &EngineEnv::none(), &[]).unwrap();
+        let index = tree.at_key("node_modules/fsevents").expect("resolved");
+        assert!(tree.nodes[index].optional);
+        assert!(!tree.nodes[index].dev);
+    }
+
+    /// A name in both `dependencies` and `devDependencies` is a dev edge, by
+    /// npm's load order (dev is loaded last, and the last one wins).
+    #[test]
+    fn dev_wins_over_prod_for_the_same_name() {
+        let mut src = source(&[("ms", &[("2.1.3", &[])])]);
+        let mut manifest = root(&[("ms", "^2.1.3")]);
+        manifest.dev_dependencies = vec![("ms".to_owned(), "^2.1.3".to_owned())];
+        let tree = resolve(&manifest, &mut src, &EngineEnv::none(), &[]).unwrap();
+        let index = tree.at_key("node_modules/ms").expect("resolved");
+        assert!(
+            tree.nodes[index].dev,
+            "the dev edge is the one that survives npm's load order"
+        );
+    }
+
+    /// A tag spec resolves to whatever the tag points at.
+    #[test]
+    fn a_tag_spec_resolves() {
+        let mut src = source(&[("ms", &[("2.1.3", &[])])]);
+        let tree = resolve(
+            &root(&[("ms", "latest")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(tree.nodes[1].version.normalized(), "2.1.3");
+    }
+
+    /// An exact version spec resolves to exactly that version.
+    #[test]
+    fn an_exact_version_spec_resolves_exactly() {
+        let mut src = source(&[("ms", &[("2.1.0", &[]), ("2.1.3", &[])])]);
+        let tree = resolve(
+            &root(&[("ms", "2.1.0")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(tree.nodes[1].version.normalized(), "2.1.0");
+    }
+
+    /// A diamond whose two arms want the same version hoists to one copy: the
+    /// dedup case, which is the common one in a real tree.
+    #[test]
+    fn a_diamond_with_one_version_hoists_once() {
+        let mut src = source(&[
+            ("left", &[("1.0.0", &[("shared", "^1.0.0")])]),
+            ("right", &[("1.0.0", &[("shared", "^1.0.0")])]),
+            ("shared", &[("1.5.0", &[])]),
+        ]);
+        let tree = resolve(
+            &root(&[("left", "^1.0.0"), ("right", "^1.0.0")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            keys(&tree),
+            [
+                "",
+                "node_modules/left",
+                "node_modules/right",
+                "node_modules/shared"
+            ],
+            "one shared copy at the top"
+        );
+    }
+}

@@ -37,10 +37,22 @@
 //!   npm's `metaFromNode` does.
 //! * [`remove`] -- dropping a package from both documents: the root edges,
 //!   the now-unreachable nodes, and the recomputed flags.
+//! * [`resolve`] -- npm's hoisting algorithm: which package goes at which
+//!   depth in the `node_modules` tree. It plans a tree and never touches the
+//!   disk.
 //!
-//! What is NOT here: placement. Deciding *where* in a `node_modules` tree a
-//! package goes, and writing the lockfile entry for it, is the resolver's job
-//! and is built on top of these pieces. Nothing here touches `node_modules`.
+//! The one thing this crate does not do is *reify*: extracting tarballs,
+//! linking bins and running lifecycle scripts is `oam_loader`'s installer,
+//! which every package command drives so there is one implementation of
+//! putting files on disk.
+//!
+//! # What is refused, by name
+//!
+//! Workspaces, `file:`/link dependencies, git and remote-tarball specs, and
+//! peer-dependency *placement* (peer edges constrain placement, but a peer set
+//! is not co-placed). Each is a shape this crate cannot model faithfully, and
+//! a half-handled one would produce a tree that looks right and resolves
+//! wrong.
 
 #![forbid(unsafe_code)]
 
@@ -53,5 +65,6 @@ pub mod manifest;
 pub mod pick;
 pub mod registry;
 pub mod remove;
+pub mod resolve;
 pub mod semver;
 pub mod spec;

@@ -1,0 +1,343 @@
+//! The whole `oam add` read path, end to end: registry -> pick -> place ->
+//! entry.
+//!
+//! Each piece has its own tests. This one runs them together against a live
+//! `oam_test_registry` over loopback, so a mismatch between what one stage
+//! produces and what the next consumes fails here -- the class of bug that
+//! unit tests on either side cannot see.
+//!
+//! What it checks that the pieces alone cannot:
+//!
+//! * a packument fetched over HTTP is what `resolve` places (the wire shape
+//!   and the resolver's field expectations agree);
+//! * the keys a resolved tree produces are the keys `entry` writes, and
+//!   `LockDoc` accepts every one of them;
+//! * a resolved tree's entries, written into a lockfile, round-trip through
+//!   the lossless document layer.
+//!
+//! The source is a small adapter over `oam_pkg::registry::Registry`, so the
+//! resolver's `ManifestSource` seam is exercised the way `oam add` will use it.
+
+use std::collections::BTreeMap;
+
+use oam_pkg::entry::{entry, EntryFlags, EntryInput};
+use oam_pkg::json::Style;
+use oam_pkg::lockdoc::LockDoc;
+use oam_pkg::pick::EngineEnv;
+use oam_pkg::registry::Registry;
+use oam_pkg::resolve::{resolve, ManifestSource, ResolveError, RootManifest};
+use oam_test_registry::{PackageVersion, Registry as FakeRegistry, Route, Universe};
+
+/// A `ManifestSource` over the registry client: the production seam.
+struct RegistrySource<'a> {
+    registry: &'a Registry,
+    rt: &'a tokio::runtime::Runtime,
+    cache: BTreeMap<String, serde_json::Value>,
+    fetches: usize,
+}
+
+impl RegistrySource<'_> {
+    fn new<'a>(registry: &'a Registry, rt: &'a tokio::runtime::Runtime) -> RegistrySource<'a> {
+        RegistrySource {
+            registry,
+            rt,
+            cache: BTreeMap::new(),
+            fetches: 0,
+        }
+    }
+}
+
+impl ManifestSource for RegistrySource<'_> {
+    fn packument(&mut self, name: &str) -> Result<serde_json::Value, ResolveError> {
+        // One fetch per package: a resolver asks for the same name more than
+        // once (once per edge), and re-fetching would be a request per edge.
+        if let Some(hit) = self.cache.get(name) {
+            return Ok(hit.clone());
+        }
+        let packument = self
+            .registry
+            .packument(self.rt, name, 2)
+            .map_err(|e| ResolveError::Source {
+                name: name.to_owned(),
+                reason: e.to_string(),
+            })?;
+        self.fetches += 1;
+        self.cache.insert(name.to_owned(), packument.clone());
+        Ok(packument)
+    }
+}
+
+fn client() -> reqwest::Client {
+    reqwest::ClientBuilder::new()
+        .no_proxy()
+        .build()
+        .expect("build a client")
+}
+
+fn runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("build a runtime")
+}
+
+/// A universe with a shared transitive dependency: `@acme/cli` and
+/// `@acme/other` both want `left-pad`, so a correct resolver hoists one copy.
+fn universe() -> Universe {
+    let mut universe = Universe::new();
+    universe
+        .publish(
+            "left-pad",
+            PackageVersion::new("1.2.0")
+                .license("WTFPL")
+                .file("index.js", "1"),
+        )
+        .unwrap()
+        .publish(
+            "left-pad",
+            PackageVersion::new("1.3.0")
+                .license("WTFPL")
+                .file("index.js", "2"),
+        )
+        .unwrap()
+        .publish(
+            "@acme/cli",
+            PackageVersion::new("2.0.0")
+                .license("MIT")
+                .bin("acme", "bin/acme.js")
+                .dependency("left-pad", "^1.2.0"),
+        )
+        .unwrap()
+        .publish(
+            "@acme/other",
+            PackageVersion::new("1.0.0")
+                .license("MIT")
+                .dependency("left-pad", "^1.2.0"),
+        )
+        .unwrap();
+    universe
+}
+
+fn start() -> (FakeRegistry, Registry, tokio::runtime::Runtime) {
+    let fake = FakeRegistry::start(universe()).expect("start the registry");
+    let registry = Registry::new(Some(&fake.url()), client()).expect("a registry");
+    (fake, registry, runtime())
+}
+
+/// A root that depends on two packages sharing a transitive dependency: the
+/// resolved tree hoists one copy, and every key it produces is one `LockDoc`
+/// accepts.
+#[test]
+fn the_read_path_produces_a_lockfile_that_round_trips() {
+    let (fake, registry, rt) = start();
+    let mut source = RegistrySource::new(&registry, &rt);
+
+    let manifest = serde_json::json!({
+        "name": "fixture-add",
+        "version": "1.0.0",
+        "dependencies": {
+            "@acme/cli": "^2.0.0",
+            "@acme/other": "^1.0.0"
+        }
+    });
+    let root = RootManifest::from_manifest(&manifest).expect("a resolvable root");
+    let tree = resolve(&root, &mut source, &EngineEnv::none(), &[]).expect("resolve");
+
+    // One shared left-pad at the top, not two nested copies.
+    let keys = tree.keys();
+    assert_eq!(
+        keys.iter().filter(|k| k.as_str() == "node_modules/left-pad").count(),
+        1,
+        "one hoisted left-pad: {keys:?}"
+    );
+    assert!(
+        keys.iter().any(|k| k == "node_modules/@acme/cli"),
+        "the scoped package is placed: {keys:?}"
+    );
+
+    // Three distinct packages fetched, no matter how many edges asked for
+    // them: the source caches, so a resolver that asks repeatedly costs no
+    // extra requests.
+    assert_eq!(
+        source.fetches, 3,
+        "one packument per package, not one per edge"
+    );
+    let requests = fake.requests_matching(&Route::Packuments);
+    assert_eq!(requests.len(), 3, "three packument requests on the wire");
+
+    // Every key the tree produces is one LockDoc accepts, and the entries
+    // written from the tree round-trip through the lossless layer.
+    let mut lock = LockDoc::new(Style::npm_default());
+    let root_key = keys
+        .iter()
+        .find(|k| k.is_empty())
+        .expect("the root key");
+    assert!(root_key.is_empty());
+
+    // The root entry: the project's own manifest, with its dependencies.
+    let root_index = tree.at_key("").expect("the root node");
+    let root_entry = entry(&EntryInput {
+        key: "",
+        manifest: &manifest,
+        name: manifest.get("name").and_then(serde_json::Value::as_str),
+        integrity: None,
+        resolved: None,
+        in_bundle: false,
+        is_top: true,
+        flags: EntryFlags::default(),
+    });
+    lock.insert_value("", &serde_json::Value::Object(root_entry))
+        .expect("the root entry is insertable");
+
+    let mut placed = 0;
+    for key in &keys {
+        if key.is_empty() {
+            continue;
+        }
+        let index = tree.at_key(key).expect("a live node for each key");
+        let node = &tree.nodes[index];
+        let flags = EntryFlags {
+            dev: node.dev,
+            optional: node.optional,
+            dev_optional: node.dev && node.optional,
+            peer: false,
+            extraneous: false,
+        };
+        let written = entry(&EntryInput {
+            key,
+            manifest: &node.manifest,
+            name: Some(&node.name),
+            integrity: node.integrity.as_deref(),
+            resolved: node.resolved.as_deref(),
+            in_bundle: false,
+            is_top: false,
+            flags,
+        });
+        lock.insert_value(key, &serde_json::Value::Object(written))
+            .unwrap_or_else(|e| panic!("{key} is insertable: {e}"));
+        placed += 1;
+    }
+    assert!(placed >= 3, "the three packages are all recorded");
+
+    // The written lockfile is valid JSON with the entries under their keys,
+    // and reading it back gives the same bytes (the lossless guarantee).
+    let bytes = lock.to_bytes();
+    let text = String::from_utf8(bytes.clone()).expect("UTF-8");
+    let parsed: serde_json::Value = serde_json::from_str(&text).expect("valid JSON");
+    assert_eq!(parsed["lockfileVersion"], 3);
+    let packages = parsed["packages"].as_object().expect("a packages map");
+    assert!(packages.contains_key(""), "the root entry is written");
+    assert!(
+        packages.contains_key("node_modules/left-pad"),
+        "the hoisted package is written"
+    );
+    let reparsed = LockDoc::parse(&bytes).expect("re-parse");
+    assert_eq!(reparsed.to_bytes(), bytes, "read-then-write is byte-identical");
+}
+
+/// A version pinned in the lockfile that still satisfies the range is reused,
+/// so a second run does not churn the tree it already resolved.
+#[test]
+fn a_second_run_reuses_the_pinned_version() {
+    let (_fake, registry, rt) = start();
+
+    // First run: no pins, so the newest satisfying version wins.
+    let mut source = RegistrySource::new(&registry, &rt);
+    let root = RootManifest {
+        name: Some("fixture-add".to_owned()),
+        version: Some("1.0.0".to_owned()),
+        dependencies: vec![("left-pad".to_owned(), "^1.2.0".to_owned())],
+        ..Default::default()
+    };
+    let first = resolve(&root, &mut source, &EngineEnv::none(), &[]).expect("first resolve");
+    let index = first.at_key("node_modules/left-pad").expect("placed");
+    assert_eq!(first.nodes[index].version.normalized(), "1.3.0");
+
+    // Second run with that version pinned: it is reused even though the range
+    // would still allow it (and 1.3.0 is already the newest, so pin 1.2.0 to
+    // prove the pin is what decides).
+    let mut source = RegistrySource::new(&registry, &rt);
+    let second = resolve(
+        &root,
+        &mut source,
+        &EngineEnv::none(),
+        &[("left-pad".to_owned(), "1.2.0".to_owned())],
+    )
+    .expect("second resolve");
+    let index = second.at_key("node_modules/left-pad").expect("placed");
+    assert_eq!(
+        second.nodes[index].version.normalized(),
+        "1.2.0",
+        "the pin decides, not the newest version"
+    );
+}
+
+/// A dependency the registry does not have fails by name, through the real
+/// client, rather than panicking or producing an empty tree.
+#[test]
+fn a_missing_package_fails_by_name_through_the_client() {
+    let (_fake, registry, rt) = start();
+    let mut source = RegistrySource::new(&registry, &rt);
+    let root = RootManifest {
+        name: Some("fixture-add".to_owned()),
+        version: Some("1.0.0".to_owned()),
+        dependencies: vec![("definitely-not-published".to_owned(), "^1.0.0".to_owned())],
+        ..Default::default()
+    };
+    match resolve(&root, &mut source, &EngineEnv::none(), &[]) {
+        Err(ResolveError::Source { name, .. }) => {
+            assert_eq!(name, "definitely-not-published");
+        }
+        other => panic!("expected a Source error, got {other:?}"),
+    }
+}
+
+/// A range nothing on the registry satisfies fails as NoMatch, not as a
+/// transport error: the packument was read fine, the range is the problem.
+#[test]
+fn an_unsatisfiable_range_is_reported_as_a_match_failure() {
+    let (_fake, registry, rt) = start();
+    let mut source = RegistrySource::new(&registry, &rt);
+    let root = RootManifest {
+        name: Some("fixture-add".to_owned()),
+        version: Some("1.0.0".to_owned()),
+        dependencies: vec![("left-pad".to_owned(), "^9.0.0".to_owned())],
+        ..Default::default()
+    };
+    match resolve(&root, &mut source, &EngineEnv::none(), &[]) {
+        Err(ResolveError::NoMatch { name, spec }) => {
+            assert_eq!(name, "left-pad");
+            assert_eq!(spec, "^9.0.0");
+        }
+        other => panic!("expected NoMatch, got {other:?}"),
+    }
+}
+
+/// A `file:` dependency in the root is refused before any request is made:
+/// the refusal is about the shape of the project, not about the network.
+#[test]
+fn a_file_dependency_is_refused_without_fetching() {
+    let fake = FakeRegistry::start(universe()).expect("start the registry");
+    let registry = Registry::new(Some(&fake.url()), client()).expect("a registry");
+    let rt = runtime();
+    let mut source = RegistrySource::new(&registry, &rt);
+
+    let root = RootManifest {
+        name: Some("fixture-add".to_owned()),
+        version: Some("1.0.0".to_owned()),
+        dependencies: vec![("local".to_owned(), "file:local".to_owned())],
+        ..Default::default()
+    };
+    match resolve(&root, &mut source, &EngineEnv::none(), &[]) {
+        Err(ResolveError::UnsupportedSpec { name, reason, .. }) => {
+            assert_eq!(name, "local");
+            assert!(reason.contains("file"), "names the kind: {reason}");
+        }
+        other => panic!("expected an UnsupportedSpec refusal, got {other:?}"),
+    }
+    assert_eq!(
+        fake.requests_matching(&Route::Packuments).len(),
+        0,
+        "a refused shape must not cost a request"
+    );
+}
