@@ -7288,11 +7288,17 @@ const [su, tu] = [await listen(silent), await listen(stall)];
 
 const total = () => { const ac = new AbortController(); setTimeout(() => ac.abort(new Error('total budget')), 6000).unref(); return ac.signal; };
 async function attempt(label, fn) {
-  const t0 = Date.now();
   try {
     console.log(label, 'ok', JSON.stringify(await fn()));
   } catch (e) {
-    console.log(label, e.name, e.code, e.message, e instanceof errors.UndiciError, 'early=' + (Date.now() - t0 < 4000));
+    // `early` says the dispatcher's own limit ended the request, not the
+    // caller's 6 s abort budget. It is read off the abort's REASON, not the
+    // clock: this used to be `Date.now() - t0 < 4000`, which measured host
+    // speed -- a fast_timer(400) case lapses at ~998 ms, but under cargo's
+    // parallel run the same case stretched past 4 s and the flag flipped,
+    // failing the release gate at the napi-off step. The reason is the
+    // invariant: only the caller's budget rejects with 'total budget'.
+    console.log(label, e.name, e.code, e.message, e instanceof errors.UndiciError, 'early=' + (e.message !== 'total budget'));
   }
 }
 await attempt('factory Client headersTimeout', () =>
