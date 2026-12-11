@@ -7140,8 +7140,20 @@ import { request, stream, Agent, Client, Pool, ProxyAgent, errors, setGlobalDisp
 import { Writable } from 'node:stream';
 
 // Three raw servers: one that never answers, one that sends a head and one
-// chunk and then stalls, and one that drips a chunk every 150 ms -- longer in
-// total than the body timeout used against it, never idle that long.
+// chunk and then stalls, and one that drips a chunk every DRIP_GAP_MS -- a
+// trickle LONGER in total than the body timeout used against it, but never
+// idle that long. Both margins are load-sensitive here, and they pull opposite
+// ways: the total must sit comfortably OVER the timeout (or the row would
+// prove nothing) while every gap sits well UNDER it, and the total must also
+// stay comfortably under the ~998 ms point where the FastTimer actually lapses
+// (any timeout up to 998 ms lapses there). The row used to be 6 x 150 ms
+// against a 700 ms timeout -- a 900 ms total that left only 98 ms before that
+// fixed deadline, so a load stall of a tenth of a second flipped a row whose
+// whole point is that the traffic keeps the timer armed (observed failing the
+// gate at the napi-off step).
+const DRIP_GAP_MS = 50;
+const DRIP_CHUNKS = 8; // 8 x 50 ms = a 400 ms trickle: 2x the timeout, 4x its gap
+const DRIP_TIMEOUT_MS = 200;
 const never = net.createServer((s) => { s.on('data', () => {}); s.on('error', () => {}); });
 const stall = net.createServer((s) => {
   s.on('error', () => {});
@@ -7154,8 +7166,8 @@ const drip = net.createServer((s) => {
     let n = 0;
     const t = setInterval(() => {
       s.write('1\r\nx\r\n');
-      if (++n === 6) { clearInterval(t); s.end('0\r\n\r\n'); }
-    }, 150);
+      if (++n === DRIP_CHUNKS) { clearInterval(t); s.end('0\r\n\r\n'); }
+    }, DRIP_GAP_MS);
   });
 });
 const listen = (srv) => new Promise((r) => srv.listen(0, '127.0.0.1', () => r(`http://127.0.0.1:${srv.address().port}`)));
@@ -7177,7 +7189,7 @@ const sink = () => new Writable({ write(c, e, cb) { cb(); } });
 await attempt('headers', () => request(nu, { headersTimeout: 400, bodyTimeout: 400, signal: total() }));
 await attempt('body', async () => (await request(su, { headersTimeout: 400, bodyTimeout: 400, signal: total() })).body.text());
 await attempt('body-json', async () => (await request(su, { bodyTimeout: 400, signal: total() })).body.json());
-await attempt('drip', async () => (await request(du, { bodyTimeout: 700 })).body.text());
+await attempt('drip', async () => (await request(du, { bodyTimeout: DRIP_TIMEOUT_MS })).body.text());
 await attempt('stream-headers', () => stream(nu, { method: 'GET', headersTimeout: 400, signal: total() }, sink));
 await attempt('stream-body', () => stream(su, { method: 'GET', bodyTimeout: 400, signal: total() }, sink));
 // The dispatcher's own options apply to its requests; the request's win.
@@ -7221,7 +7233,7 @@ process.exit(0);
 headers HeadersTimeoutError UND_ERR_HEADERS_TIMEOUT Headers Timeout Error true early=true
 body BodyTimeoutError UND_ERR_BODY_TIMEOUT Body Timeout Error true early=true
 body-json BodyTimeoutError UND_ERR_BODY_TIMEOUT Body Timeout Error true early=true
-drip ok \"xxxxxx\"
+drip ok \"xxxxxxxx\"
 stream-headers HeadersTimeoutError UND_ERR_HEADERS_TIMEOUT Headers Timeout Error true early=true
 stream-body BodyTimeoutError UND_ERR_BODY_TIMEOUT Body Timeout Error true early=true
 agent-option HeadersTimeoutError UND_ERR_HEADERS_TIMEOUT Headers Timeout Error true early=true
@@ -8573,9 +8585,27 @@ fn undici_timeouts_run_on_undicis_clock_with_undicis_errors() {
         r##"import http from 'node:http';
 import * as U from 'undici';
 
+// FAST_ANSWER_MS is the one delay in this script, and it must sit ABOVE the
+// nominal 200 ms headersTimeout (that is the demonstration -- the 200 figure
+// does not fire) and well BELOW the ~998 ms point where undici's FastTimer
+// actually lapses (it rounds any sub-second limit up to that tick). It was
+// 800 ms, which beat the deadline by only ~198 ms, and a load stall larger
+// than that flipped the row; 250 ms keeps the demonstration (still 50 ms past
+// the nominal) and moves the margin to ~750 ms.
+//
+// Everything else NEVER answers. A finite stall cannot be positioned safely:
+// its answer has to land after the deadline, but load makes the deadline
+// LATER, not earlier, so a 1500 ms answer slipped through a timer that should
+// have fired and the row printed nothing at all (observed failing the gate at
+// the napi-off step). Widening the stall instead only trades the race for a
+// slow test (6 s stalls made this 101 s). A server that never responds has no
+// race to lose: the timer fires on every host, and the script still exits at
+// once because the requests abandon their sockets.
+const FAST_ANSWER_MS = 250;
 const server = http.createServer((q, s) => {
-  if (q.url === '/b') { s.writeHead(200); s.write('x'); setTimeout(() => s.end('y'), 1500); }
-  else setTimeout(() => s.end('ok'), q.url === '/fast' ? 800 : 1500);
+  if (q.url === '/fast') { setTimeout(() => s.end('ok'), FAST_ANSWER_MS); return; }
+  if (q.url === '/b') { s.writeHead(200); s.write('x'); return; } // head, no body, ever
+  // '/': no head, no body, ever.
 });
 await new Promise((r) => server.listen(0, '127.0.0.1', r));
 const base = `http://127.0.0.1:${server.address().port}`;
@@ -8585,8 +8615,8 @@ async function timed(label, fn) {
   try { console.log(label, 'ok', await fn()); }
   catch (e) { console.log(label, 'failed', (e.cause ?? e).code, 'after 450 ms', Date.now() - t0 >= 450); }
 }
-await timed('fetch headersTimeout 200, 800 ms answer', async () => (await fetch(base + '/fast', { dispatcher: new U.Agent({ headersTimeout: 200 }) })).status);
-await timed('request headersTimeout 200, 800 ms answer', async () => (await U.request(base + '/fast', { headersTimeout: 200 })).statusCode);
+await timed('fetch headersTimeout 200, 250 ms answer', async () => (await fetch(base + '/fast', { dispatcher: new U.Agent({ headersTimeout: 200 }) })).status);
+await timed('request headersTimeout 200, 250 ms answer', async () => (await U.request(base + '/fast', { headersTimeout: 200 })).statusCode);
 await timed('request bodyTimeout 100, stalled body', async () => (await (await U.request(base + '/b', { bodyTimeout: 100 })).body.text()));
 try { await fetch(base + '/', { dispatcher: new U.Agent({ headersTimeout: 300 }) }); } catch (e) { show('fetch headers cause', e.cause); }
 try { await U.request(base + '/', { headersTimeout: 300 }); } catch (e) { show('request headers', e); }
@@ -8598,8 +8628,8 @@ process.exit(0);
     );
     let out = oam(&["run", "--no-check", script.to_str().unwrap()]);
     let (stdout, _) = run_script_ok(&script, out);
-    let expected = r#"fetch headersTimeout 200, 800 ms answer ok 200
-request headersTimeout 200, 800 ms answer ok 200
+    let expected = r#"fetch headersTimeout 200, 250 ms answer ok 200
+request headersTimeout 200, 250 ms answer ok 200
 request bodyTimeout 100, stalled body failed UND_ERR_BODY_TIMEOUT after 450 ms true
 fetch headers cause HeadersTimeoutError name,code,message {"name":"HeadersTimeoutError","code":"UND_ERR_HEADERS_TIMEOUT","message":"Headers Timeout Error"}
 request headers HeadersTimeoutError name,code,message {"name":"HeadersTimeoutError","code":"UND_ERR_HEADERS_TIMEOUT","message":"Headers Timeout Error"}
@@ -43712,7 +43742,7 @@ fn net_server_write_then_end_delivers_the_fin_to_a_node_client() {
 ///
 /// Regression (#223): `0` and any non-numeric value removed oam's cap, which
 /// does not unbound the heap -- V8 then applies its own static limit, about a
-/// third of the 4 GiB default -- and took the near-heap-limit callback with
+/// third of the oam default -- and took the near-heap-limit callback with
 /// it, so the death was a raw V8 abort with no `OAM-RT-OOM` banner.
 #[test]
 fn heap_cap_env_always_caps_and_warns_on_an_unusable_value() {
@@ -43738,7 +43768,7 @@ fn heap_cap_env_always_caps_and_warns_on_an_unusable_value() {
         (limit, stderr)
     };
 
-    // Empty is unset: the default cap (4 GiB, or the container-derived one
+    // Empty is unset: the default cap (8 GiB, or the container-derived one
     // where the suite runs under a memory limit), and nothing to warn about.
     let (default_limit, stderr) = limit_of("");
     assert!(
