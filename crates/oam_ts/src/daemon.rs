@@ -957,10 +957,26 @@ fn retire(state: &StateFile, tsconfig: &Path) {
 /// deadline. Bounds an old daemon's delayed cleanup to BEFORE the caller
 /// proceeds to respawn.
 fn wait_for_daemon_exit(pid: u32, wait: Duration) {
-    let deadline = Instant::now() + wait;
-    while daemon_process_alive(pid) {
-        if Instant::now() >= deadline {
+    wait_for_exit(
+        wait,
+        || daemon_process_alive(pid),
+        || {
             kill_daemon(pid);
+        },
+    );
+}
+
+/// [`wait_for_daemon_exit`]'s loop, with its probe and its kill injected so a
+/// test can drive the deadline/exit logic directly. The loop is worth testing
+/// on its own: a test that instead timed the real probe is timing a spawn of
+/// `tasklist`/`ps`, which costs ~0.2s idle and tens of seconds on a saturated
+/// box (cargo's parallel run) -- and that is exactly what made the
+/// non-oam-pid test flake.
+fn wait_for_exit(wait: Duration, mut alive: impl FnMut() -> bool, mut kill: impl FnMut()) {
+    let deadline = Instant::now() + wait;
+    while alive() {
+        if Instant::now() >= deadline {
+            kill();
             return;
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -2288,18 +2304,58 @@ mod tests {
             !daemon_command_line(std::process::id())
                 .is_some_and(|line| command_line_is_daemon(&line))
         );
+        // ...and the same pid must not read as a live OAM process at all:
+        // the test binary is oam_ts-<hash>, not oam. Untimed on purpose --
+        // the probe spawns tasklist/ps, so its cost is the host's, and
+        // asserting on it was the flake this file used to carry.
+        assert!(!daemon_process_alive(std::process::id()));
     }
 
     #[test]
     fn wait_for_daemon_exit_never_kills_a_non_oam_process() {
-        // Our own pid is live but names the test binary (oam_ts-<hash>),
-        // not oam: the poll must treat it as not-ours and return at once —
-        // never spin to the deadline, and never kill it.
+        // A pid that does not name an oam process -- our own test binary
+        // (oam_ts-<hash>), say -- must be probed once and left alone: never
+        // spun to the deadline, never killed. The probe is injected because
+        // the real one spawns tasklist/ps, whose cost is the host's, not the
+        // loop's: ~0.2s idle and tens of seconds on a saturated box, which
+        // is what flaked this test under cargo's parallel run.
+        let mut probes = 0;
+        let mut killed = false;
+        wait_for_exit(
+            Duration::from_secs(10),
+            || {
+                probes += 1;
+                false
+            },
+            || killed = true,
+        );
+        assert_eq!(probes, 1, "a live-but-foreign pid is probed once");
+        assert!(!killed, "a foreign pid is never killed");
+    }
+
+    #[test]
+    fn wait_for_daemon_exit_polls_a_live_pid_to_the_deadline_then_kills() {
+        // The other half of the contract: a pid that keeps naming a live oam
+        // process is polled (not killed) until the deadline, and then killed
+        // -- the bound that keeps an old daemon's delayed cleanup from firing
+        // after the caller has respawned.
         let started = Instant::now();
-        wait_for_daemon_exit(std::process::id(), Duration::from_secs(10));
+        let mut probes = 0;
+        let mut killed = false;
+        wait_for_exit(
+            Duration::from_millis(200),
+            || {
+                probes += 1;
+                true
+            },
+            || killed = true,
+        );
+        let took = started.elapsed();
+        assert!(probes > 1, "a live pid is polled, not killed at once");
+        assert!(killed, "a still-live pid is killed at the deadline");
         assert!(
-            started.elapsed() < Duration::from_secs(5),
-            "a foreign pid must not be polled to the deadline"
+            took >= Duration::from_millis(200),
+            "the deadline is honoured, not cut short: {took:?}"
         );
     }
 

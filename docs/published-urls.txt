@@ -49,16 +49,21 @@ https://oamjs.org/docs/odif       # the ODIF envelope spec, cited by the oam_dia
 [hosts]
 api.anthropic.com    # js/ai.js: default baseURL for the Anthropic provider
 api.openai.com       # js/ai.js: default baseURL for the OpenAI provider
+bitbucket.org        # oam_pkg spec/hosted.rs: one of the git hosts `oam add` recognises (GitHost::Bitbucket); the URL forms are that module's unit-test fixtures, never printed
 example.com          # reserved example name (RFC 2606), in fixtures and unit tests
 example.invalid      # reserved example name (RFC 2606), in the install fixtures
 example.org          # reserved example name (RFC 2606), in the bench URL corpus
 example.test         # reserved example name (RFC 2606), in oam_core websocket.rs unit tests; never dialled
+f                    # oam_pkg lockdoc.rs: a one-letter placeholder for a `funding` URL in lockfile fixtures; not a host, never dialled
+fund                 # oam_pkg lockdoc.rs: the other `funding` URL placeholder in lockfile fixtures; never dialled
 gate.test            # reserved example name (RFC 2606), in oam_core http_client/pool.rs unit tests; never dialled
 github.com           # oam_cli self_update: the release files `oam self-update` fetches (github.com/YawLabs/oam/releases); js/node_compat.js: node's issue tracker URL in a message (github.com/nodejs/node/issues)
 localhost            # the bench URL corpus
 mimesniff.spec.whatwg.org  # js/node_compat.js util.MIMEType: the @see spec link in the code ported from node's lib/internal/mime.js; a comment, never printed
 nodejs.org           # js/node_compat.js: node's own mkdtemp "templates ending with X" warning, reproduced word for word; a page node publishes, not oam
+r                    # oam_pkg lockdoc.rs: a one-letter placeholder for a `resolved` tarball URL in lockfile fixtures; not a host, never dialled
 registry.npmjs.org   # oam_pkg registry.rs DEFAULT_REGISTRY: the default registry `oam add` fetches packuments from (a data endpoint, not a page oam publishes); also the `resolved` field of lockfile fixtures
 www.ecma-international.org  # js/node_compat.js querystring: the @see ES5.1 encodeURIComponent link in the code ported from node's lib/querystring.js; a comment, never printed
+www.gitlab.com       # oam_pkg spec/hosted.rs: a git-host unit-test fixture proving the `www.` spelling resolves to GitHost::Gitlab; never printed
 x                    # oam_engine node_ops: a throwaway base for ada_url::Url::parse, never fetched
 127.0.0.1            # loopback, in the bench and MCP fixtures
