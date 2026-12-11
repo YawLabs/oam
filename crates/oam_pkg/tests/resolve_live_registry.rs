@@ -68,6 +68,10 @@ impl ManifestSource for RegistrySource<'_> {
 }
 
 fn client() -> reqwest::Client {
+    // The workspace builds reqwest with `rustls-no-provider`; production installs
+    // ring in `oam_loader::install::http_client_builder`. Tests race to install
+    // it, so a second install's error is expected and ignored.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::ClientBuilder::new()
         .no_proxy()
         .build()

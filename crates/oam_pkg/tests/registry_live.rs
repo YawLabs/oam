@@ -29,6 +29,10 @@ use oam_test_registry::{
 /// `oam_loader` (which the plan calls for). The proxy is off so a proxy in the
 /// environment cannot stand between this test and its loopback server.
 fn client() -> reqwest::Client {
+    // The workspace builds reqwest with `rustls-no-provider`; production installs
+    // ring in `oam_loader::install::http_client_builder`. Tests race to install
+    // it, so a second install's error is expected and ignored.
+    let _ = rustls::crypto::ring::default_provider().install_default();
     reqwest::ClientBuilder::new()
         .no_proxy()
         .build()
