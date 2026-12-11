@@ -32,7 +32,7 @@ base64 = { workspace = true }
 tokio = { workspace = true }
 
 [dev-dependencies]
-# The install-path integration test (tests/install_live_registry.rs) drives
+# The install-path integration test (tests/tarball_cache_live_registry.rs) drives
 # `install()` against a real HTTP server over loopback rather than mocking the
 # fetch: the cache-hit property is exactly what a mock cannot prove, because
 # what is under test is "the second install does not fetch".
