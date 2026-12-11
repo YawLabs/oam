@@ -13,8 +13,26 @@
 // Only the order of events is printed, the response's 'close' among them
 // (node emits it ahead of the request's unless the connection is kept, #194):
 // every server delay is several times the timeout it is measured against.
+//
+// That includes the trickle rows, where two margins pull in opposite
+// directions and the second one used to be too thin. A gap must stay well
+// UNDER the timeout (so the traffic keeps re-arming it and no 'timeout'
+// fires) while the TOTAL has to stay comfortably OVER it (or nothing would
+// have fired and the row asserts nothing). At 60 ms gaps against a 300 ms
+// timeout the under-margin was only 5x, and the gate runs this case with
+// several workers: a stall long enough to be the timeout fired 'timeout' on a
+// row whose whole point is that it does not -- measured once in a full gate
+// run, never in isolation. Gap and timeout are named constants so the two
+// margins are visible rather than implied by a literal.
 import http from "node:http";
 import net from "node:net";
+
+/** Gap between trickled chunks: ~50x under {@link TRICKLE_TIMEOUT_MS}. */
+const TRICKLE_GAP_MS = 20;
+/** The idle timeout a trickle must keep re-arming. */
+const TRICKLE_TIMEOUT_MS = 1000;
+/** Chunks per trickle: {@link TRICKLE_GAP_MS} x this exceeds the timeout. */
+const TRICKLE_CHUNKS = 64;
 
 setTimeout(() => {
   console.log("WATCHDOG");
@@ -39,7 +57,7 @@ const server = http.createServer((req, res) => {
             clearInterval(tick);
             res.end();
           }
-        }, 60);
+        }, TRICKLE_GAP_MS);
         return;
       }
       res.writeHead(200, { "content-length": "4" });
@@ -115,7 +133,7 @@ for (const [kind, agent] of [["transport", () => new http.Agent()], ["agent sock
   // node itself printed the timeout first. The option stays set, so the row
   // still pins that an armed timeout does not disturb a prompt answer.
   await run(`${kind}: timeout option, prompt answer`, "/", () => {}, a({ timeout: 150 }));
-  await run(`${kind}: body trickling faster than the timeout`, "/?trickle=8", recordTimeout, a({ timeout: 300 }));
+  await run(`${kind}: body trickling faster than the timeout`, `/?trickle=${TRICKLE_CHUNKS}`, recordTimeout, a({ timeout: TRICKLE_TIMEOUT_MS }));
   await run(`${kind}: setTimeout after the head`, "/?body=700", (req, e) => {
     recordTimeout(req, e);
     req.on("response", () => req.setTimeout(150));
@@ -132,12 +150,12 @@ for (const [kind, agent] of [["transport", () => new http.Agent()], ["agent sock
     let n = 0;
     const tick = setInterval(() => {
       req.write("u");
-      if (++n === 6) {
+      if (++n === TRICKLE_CHUNKS) {
         clearInterval(tick);
         req.end();
       }
-    }, 60);
-  }, a({ method: "POST", timeout: 300, noEnd: true }));
+    }, TRICKLE_GAP_MS);
+  }, a({ method: "POST", timeout: TRICKLE_TIMEOUT_MS, noEnd: true }));
 }
 
 // A request that fails hears no timeout after its error: node's socket is
