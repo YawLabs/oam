@@ -501,6 +501,23 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A client for tests that never touch the network.
+    ///
+    /// The workspace's reqwest is `rustls-no-provider`, so building a client
+    /// panics until a process-wide provider is installed. Production gets one
+    /// from `oam_loader::install::http_client_builder` (the client is
+    /// injected, never built here); a test has to install the same ring
+    /// provider itself. `install_default` errors once one is installed, which
+    /// is fine -- the parallel tests race to install the same provider. The
+    /// proxy is off so an environment proxy cannot change what is built.
+    fn client() -> reqwest::Client {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        reqwest::ClientBuilder::new()
+            .no_proxy()
+            .build()
+            .expect("a client")
+    }
+
     #[test]
     fn escaping_matches_npms_registry_paths() {
         assert_eq!(escape_name("lodash").unwrap(), "lodash");
@@ -527,7 +544,6 @@ mod tests {
 
     #[test]
     fn a_registry_url_must_be_absolute() {
-        let client = || reqwest::Client::new();
         for bad in [
             "",
             "registry.npmjs.org",
@@ -640,13 +656,6 @@ mod tests {
     /// method is the last check before a token reaches the wire.
     #[test]
     fn with_credential_only_keeps_a_credential_scoped_to_the_base() {
-        let client = || {
-            reqwest::ClientBuilder::new()
-                .no_proxy()
-                .build()
-                .expect("a client")
-        };
-
         // A token scoped to the registry's own host: attached.
         let npmrc = crate::npmrc::Npmrc::parse(
             "//private.example.test/:_authToken=private-token\n",

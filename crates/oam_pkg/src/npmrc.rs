@@ -62,8 +62,12 @@ pub enum NpmrcError {
         /// The value as written.
         value: String,
     },
-    /// A `//host/...:_authToken` key names no host.
-    #[error(".npmrc has a credential key {key:?} with no host to scope it to")]
+    /// A credential key (`_authToken`, `_auth`) that names no host: either a
+    /// bare top-level key (npm 9+ refuses these too, ERR_INVALID_AUTH) or a
+    /// `//host/...:` prefix with an empty host.
+    #[error(
+        ".npmrc has a credential key {key:?} with no host to scope it to; scope it to a registry as //<registry-host>/:_authToken"
+    )]
     CredentialWithoutHost {
         /// The key as written.
         key: String,
@@ -505,9 +509,11 @@ fn scope_of_name(name: &str) -> Option<String> {
 /// context that has no host). The prefix is normalized to end with `/` so a
 /// prefix match stops at a segment boundary.
 fn credential_of(key: &str, value: &str) -> Result<Option<Credential>, NpmrcError> {
-    let Some((prefix, kind)) = key.rsplit_once(":") else {
-        return Ok(None);
-    };
+    // A bare `_authToken` / `_auth` (no `//host/:` prefix at all) has an empty
+    // prefix, so it falls through to the host check below and is refused --
+    // npm 9+ refuses it too (ERR_INVALID_AUTH), rather than guessing which
+    // registry it belongs to.
+    let (prefix, kind) = key.rsplit_once(':').unwrap_or(("", key));
     let kind_lower = kind.to_ascii_lowercase();
     let header = match kind_lower.as_str() {
         "_authtoken" => {
@@ -935,17 +941,34 @@ mod tests {
         );
         std::fs::remove_dir_all(&root).ok();
 
-        // XDG when absolute, else home.
-        let xdg = env_of(&[("XDG_CONFIG_HOME", "/xdg"), ("HOME", "/home")]);
-        assert_eq!(user_npmrc_path(&xdg), Some(PathBuf::from("/xdg/npm/npmrc")));
-        let home = env_of(&[("HOME", "/home")]);
-        assert_eq!(user_npmrc_path(&home), Some(PathBuf::from("/home/.npmrc")));
-        // A relative XDG is ignored, as the spec says.
-        let relative = env_of(&[("XDG_CONFIG_HOME", "xdg"), ("HOME", "/home")]);
+        // XDG when absolute, else home. "Absolute" is per platform: on
+        // Windows `/xdg` is root-relative (no drive) and is NOT absolute, so
+        // the fixtures carry a drive there.
+        let (xdg_dir, home_dir) = if cfg!(windows) {
+            ("C:/xdg", "C:/home")
+        } else {
+            ("/xdg", "/home")
+        };
+        let home_npmrc = Some(PathBuf::from(home_dir).join(".npmrc"));
+        let xdg_vars = [("XDG_CONFIG_HOME", xdg_dir), ("HOME", home_dir)];
+        let xdg = env_of(&xdg_vars);
         assert_eq!(
-            user_npmrc_path(&relative),
-            Some(PathBuf::from("/home/.npmrc"))
+            user_npmrc_path(&xdg),
+            Some(PathBuf::from(xdg_dir).join("npm").join("npmrc"))
         );
+        let home_vars = [("HOME", home_dir)];
+        let home = env_of(&home_vars);
+        assert_eq!(user_npmrc_path(&home), home_npmrc);
+        // A relative XDG is ignored, as the spec says.
+        let relative_vars = [("XDG_CONFIG_HOME", "xdg"), ("HOME", home_dir)];
+        let relative = env_of(&relative_vars);
+        assert_eq!(user_npmrc_path(&relative), home_npmrc);
+        // So is a drive-less root-relative one on Windows.
+        if cfg!(windows) {
+            let rooted_vars = [("XDG_CONFIG_HOME", "/xdg"), ("HOME", home_dir)];
+            let rooted = env_of(&rooted_vars);
+            assert_eq!(user_npmrc_path(&rooted), home_npmrc);
+        }
         assert_eq!(user_npmrc_path(&no_env), None);
     }
 

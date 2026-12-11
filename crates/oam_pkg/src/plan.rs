@@ -102,8 +102,10 @@ impl Stale {
 ///
 /// `Ok(())` means the lockfile records exactly the root dependency request the
 /// manifest makes, so it can be reified as-is. `Err(stale)` names the first
-/// difference, in a fixed order (the four maps, each in [`DepKind`] order, each
-/// name sorted) so a caller's output is reproducible.
+/// difference, in a fixed order so a caller's output is reproducible: first
+/// every manifest dependency missing from or differing in the root (the four
+/// maps in [`DepKind`] order, each name sorted), then every root dependency the
+/// manifest no longer asks for (same order).
 ///
 /// The comparison is on the specifier *text*: `^1.0.0` and `1.0.0` are
 /// different requests and make the lockfile stale, which is npm's rule. A
@@ -152,8 +154,14 @@ pub fn lockfile_is_current(manifest: &Manifest, lock: &LockDoc) -> Result<(), St
                 }
             }
         }
+    }
 
-        // And the root entry must not record a name the manifest dropped.
+    // And the root entry must not record a name the manifest dropped. This is
+    // a second pass, after every map's manifest side, so a dependency that
+    // moved maps (`dependencies` -> `devDependencies`) reports as missing from
+    // the map it moved to -- true and actionable -- rather than as "no longer
+    // in package.json", which would be false: it still is, just elsewhere.
+    for kind in DepKind::ALL {
         let mut recorded: Vec<String> = root.deps(kind).map(|(name, _)| name.to_owned()).collect();
         recorded.sort();
         for name in recorded {

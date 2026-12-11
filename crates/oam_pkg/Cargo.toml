@@ -32,6 +32,12 @@ serde_json = { workspace = true }
 # `reqwest` and `tokio` are NOT repeated here: they are regular dependencies
 # above, and a test target already sees those.
 oam_test_registry = { path = "../oam_test_registry" }
+# The workspace's reqwest is `rustls-no-provider`: building ANY client panics
+# ("No rustls crypto provider is configured") until a provider is installed.
+# Production never builds one here -- the client is injected, and
+# `oam_loader::install::http_client_builder` installs ring first -- so only a
+# test that builds its own client needs this, to install the same provider.
+rustls = { workspace = true }
 
 [lints.clippy]
 # The crate is `#![forbid(unsafe_code)]`, so the coverage lints are moot --

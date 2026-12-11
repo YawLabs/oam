@@ -2414,6 +2414,7 @@ dependencies = [
  "flate2",
  "oam_test_registry",
  "reqwest",
+ "rustls",
  "serde_json",
  "thiserror 2.0.18",
  "tokio",

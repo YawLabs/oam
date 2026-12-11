@@ -1076,7 +1076,16 @@ impl Resolver<'_> {
 
         // A version the caller already pinned and that still satisfies is
         // reused, so an update does not churn versions it did not have to.
-        if let Some(range) = &edge.range {
+        //
+        // Except for an explicit request: the user named this dependency, so
+        // it gets a fresh pick from the registry (npm's `explicitRequest`
+        // fetches the spec rather than reusing the lockfile node). Reusing the
+        // pin here would make `oam add foo` silently keep the old version --
+        // `can_place`'s REPLACE would then swap the pin for itself. The same
+        // root-only scope as `place` applies, so a transitive edge on the
+        // same name still keeps its pin.
+        let explicit = self.tree.nodes[edge.from].is_root && self.explicit.contains(&edge.name);
+        if !explicit && let Some(range) = &edge.range {
             let mut pins: Vec<&String> = self
                 .existing
                 .iter()
@@ -1768,15 +1777,20 @@ mod tests {
         manifest.optional_dependencies = vec![("ms".to_owned(), "^2.1.3".to_owned())];
         let tree = resolve(&manifest, &mut src, &EngineEnv::none(), &[], &[]).unwrap();
 
-        // One node, one edge -- not two entries for the same name.
+        // One node, one edge -- not two entries for the same name. The edge
+        // is the ROOT's (node 0): `ms` itself has no dependencies.
         let index = tree.at_key("node_modules/ms").expect("resolved");
+        assert_eq!(tree.nodes[0].edges_out.len(), 1, "one edge for one name");
         assert_eq!(
-            tree.nodes[index].edges_out.len(),
+            tree.keys()
+                .iter()
+                .filter(|k| *k == "node_modules/ms")
+                .count(),
             1,
-            "one edge for one name"
+            "one entry for one name"
         );
         assert_eq!(
-            tree.nodes[index].edges_out["ms"].kind,
+            tree.nodes[0].edges_out["ms"].kind,
             EdgeKind::Optional,
             "the optional kind is the one npm's load order keeps"
         );

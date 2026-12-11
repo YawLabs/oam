@@ -336,12 +336,19 @@ mod tests {
         assert_eq!(spec, "~1.2.0", "the prefix would widen a tilde range");
     }
 
-    /// An exact-pin range (`=1.2.0`) is NOT a superset of `^1.2.0`, so it is
-    /// kept as written -- pinning is respected.
+    /// `=1.2.0` is NOT a range to npm: npa runs `semver.valid(spec, true)`
+    /// first, and the loose grammar accepts a leading `=` (and `v`), so the
+    /// spec types as `version` and takes the `!isRange` prefix branch, exactly
+    /// like `1.2.3`. `npa('foo@=1.2.0').type` is `'version'`, so
+    /// `npm i foo@=1.2.0` writes `^1.2.0`; a bare pin needs `--save-exact`.
     #[test]
-    fn an_exact_pin_range_is_kept_as_written() {
+    fn an_equals_pinned_version_saves_like_an_exact_version() {
         let spec = save_spec("foo", "=1.2.0", &v("1.2.0"), &SavePrefix::caret()).unwrap();
-        assert_eq!(spec, "=1.2.0");
+        assert_eq!(spec, "^1.2.0", "npa types `=1.2.0` as a version");
+        let spec = save_spec("foo", "v1.2.0", &v("1.2.0"), &SavePrefix::caret()).unwrap();
+        assert_eq!(spec, "^1.2.0", "npa types `v1.2.0` as a version");
+        let spec = save_spec("foo", "=1.2.0", &v("1.2.0"), &SavePrefix::exact()).unwrap();
+        assert_eq!(spec, "1.2.0", "--save-exact writes the bare version");
     }
 
     /// `*` writes the prefix: the user asked for anything, and npm records
