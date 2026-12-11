@@ -121,9 +121,18 @@ fn pick_reads_a_packument_a_registry_actually_serves() {
     // An exact version is exact.
     let picked = pick("left-pad", &packument, "1.2.0", None, &EngineEnv::none()).expect("exact");
     assert_eq!(picked.version, "1.2.0");
+    // 1.2.0 was published with no dependencies, and none appear from nowhere.
+    assert_eq!(
+        picked.manifest.get("dependencies"),
+        None,
+        "1.2.0 declares no dependencies: {}",
+        picked.manifest
+    );
 
     // The dependencies the picked manifest carries are the registry's, which
     // is what the resolver places: 1.3.0 depends on ms.
+    let picked = pick("left-pad", &packument, "1.3.0", None, &EngineEnv::none()).expect("exact");
+    assert_eq!(picked.version, "1.3.0");
     assert_eq!(
         picked
             .manifest

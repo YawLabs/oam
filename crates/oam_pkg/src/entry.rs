@@ -142,7 +142,7 @@ pub fn entry(input: &EntryInput<'_>) -> Map<String, Value> {
         let Some(value) = input.manifest.get(key) else {
             continue;
         };
-        let Some(value) = meta_field(value) else {
+        let Some(value) = meta_field(key, value) else {
             continue;
         };
         // `_integrity` is npm's private spelling; the lockfile uses `integrity`.
@@ -153,7 +153,7 @@ pub fn entry(input: &EntryInput<'_>) -> Map<String, Value> {
     // 2. The root's (and a workspace's) own devDependencies.
     if input.is_top
         && let Some(dev) = input.manifest.get("devDependencies")
-        && let Some(dev) = meta_field(dev)
+        && let Some(dev) = meta_field("devDependencies", dev)
     {
         meta.insert("devDependencies".to_owned(), dev);
     }
@@ -210,9 +210,13 @@ pub fn entry(input: &EntryInput<'_>) -> Map<String, Value> {
 /// npm's `metaFieldFromPkg`: a falsey value or an empty object/array is not
 /// written, and a `license` object carrying a `type` is reduced to that type.
 ///
+/// The reduction is keyed on `license` alone, as npm's is (`key === 'license'
+/// && typeof val === 'object' && val.type`): a `funding` object also carries a
+/// `type` (`{"type": "github", "url": ...}`) and is written whole.
+///
 /// `true` is NOT falsey (npm's check is `if (val)`, and `true` is truthy), so
 /// `hasInstallScript: true` survives while `hasInstallScript: false` does not.
-fn meta_field(value: &Value) -> Option<Value> {
+fn meta_field(key: &str, value: &Value) -> Option<Value> {
     let kept = match value {
         Value::Null => false,
         Value::Bool(b) => *b,
@@ -225,7 +229,8 @@ fn meta_field(value: &Value) -> Option<Value> {
         return None;
     }
     // `license: { type: "MIT", url: ... }` is written as `"MIT"`.
-    if let Value::Object(map) = value
+    if key == "license"
+        && let Value::Object(map) = value
         && let Some(Value::String(kind)) = map.get("type")
         && !kind.is_empty()
     {
@@ -492,6 +497,16 @@ mod tests {
         });
         let written = entry(&input("node_modules/x", &manifest));
         assert!(written.get("license").unwrap().is_object());
+    }
+
+    /// Only `license` is reduced: a `funding` object has a `type` too and is
+    /// written whole, as the corpus holds it.
+    #[test]
+    fn a_funding_object_is_not_reduced_to_its_type() {
+        let funding = json!({ "type": "opencollective", "url": "https://example.test/f" });
+        let manifest = json!({ "name": "x", "version": "1.0.0", "funding": funding });
+        let written = entry(&input("node_modules/x", &manifest));
+        assert_eq!(written.get("funding"), Some(&funding));
     }
 
     /// `_integrity` is written as `integrity`, the underscore stripped.

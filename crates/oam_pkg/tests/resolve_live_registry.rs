@@ -405,6 +405,8 @@ fn an_unsatisfiable_range_is_reported_as_a_match_failure() {
 
 /// A `file:` dependency in the root is refused before any request is made:
 /// the refusal is about the shape of the project, not about the network.
+/// `file:local` has no tarball extension, so npm-package-arg types it
+/// `directory` (a `file:x.tgz` would be `file`), and the refusal names that.
 #[test]
 fn a_file_dependency_is_refused_without_fetching() {
     let fake = FakeRegistry::start(universe()).expect("start the registry");
@@ -421,7 +423,7 @@ fn a_file_dependency_is_refused_without_fetching() {
     match resolve(&root, &mut source, &EngineEnv::none(), &[], &[]) {
         Err(ResolveError::UnsupportedSpec { name, reason, .. }) => {
             assert_eq!(name, "local");
-            assert!(reason.contains("file"), "names the kind: {reason}");
+            assert!(reason.contains("directory"), "names the kind: {reason}");
         }
         other => panic!("expected an UnsupportedSpec refusal, got {other:?}"),
     }

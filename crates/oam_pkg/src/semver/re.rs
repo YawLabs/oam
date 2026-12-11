@@ -110,10 +110,34 @@ enum Frame {
 
 const UNSET: usize = usize::MAX;
 
+/// A match attempt's working memory, reused across start positions.
+struct Scratch {
+    slots: Vec<usize>,
+    frames: Vec<Frame>,
+}
+
+impl Scratch {
+    fn new() -> Self {
+        // Room for a typical version-sized match, so the backtrack stack
+        // does not regrow from empty on every call.
+        Scratch {
+            slots: Vec::new(),
+            frames: Vec::with_capacity(64),
+        }
+    }
+}
+
 /// A compiled pattern.
 pub(super) struct Pattern {
     prog: Vec<Inst>,
     slots: usize,
+    /// Every way through the pattern begins with [`Node::Start`], so it can
+    /// only match at position 0.
+    anchored: bool,
+    /// The instructions that can consume a match's first character, when
+    /// the pattern cannot match the empty string; `None` when it can. A
+    /// start position none of them accepts cannot begin a match.
+    first: Option<Vec<Inst>>,
 }
 
 /// One successful match: where it starts and ends, and each group's span.
@@ -155,13 +179,52 @@ impl Pattern {
         Pattern {
             prog,
             slots: groups * 2,
+            anchored: starts_anchored(&node),
+            first: None,
         }
+        .with_first_set()
+    }
+
+    fn with_first_set(mut self) -> Self {
+        let mut first = Vec::new();
+        let mut seen = vec![false; self.prog.len()];
+        let mut pending = vec![0];
+        while let Some(pc) = pending.pop() {
+            if std::mem::replace(&mut seen[pc], true) {
+                continue;
+            }
+            match self.prog[pc] {
+                inst @ (Inst::Char(_) | Inst::Set(_)) => first.push(inst),
+                inst @ Inst::Rep(_, min, _) => {
+                    first.push(inst);
+                    if min == 0 {
+                        pending.push(pc + 1);
+                    }
+                }
+                Inst::Split(other) => pending.extend([pc + 1, other]),
+                Inst::Jmp(target) => pending.push(target),
+                Inst::Save(_) | Inst::Start => pending.push(pc + 1),
+                // The empty string can match: every position is a candidate.
+                Inst::End | Inst::Match => return self,
+            }
+        }
+        self.first = Some(first);
+        self
     }
 
     /// Match starting exactly at `start`.
     pub(super) fn match_at(&self, input: &[char], start: usize) -> Option<Found> {
-        let mut slots = vec![UNSET; self.slots];
-        let mut frames: Vec<Frame> = Vec::new();
+        self.match_with(input, start, &mut Scratch::new())
+    }
+
+    /// [`Pattern::match_at`] with caller-owned working memory, so a scan
+    /// over every start position allocates once rather than once per
+    /// position.
+    fn match_with(&self, input: &[char], start: usize, scratch: &mut Scratch) -> Option<Found> {
+        let Scratch { slots, frames } = scratch;
+        frames.clear();
+        slots.clear();
+        slots.resize(self.slots, UNSET);
         let mut pc = 0;
         let mut pos = start;
         loop {
@@ -239,7 +302,11 @@ impl Pattern {
                         false
                     }
                 }
-                Inst::Match => return Some(Found { slots }),
+                Inst::Match => {
+                    return Some(Found {
+                        slots: slots.clone(),
+                    });
+                }
             };
             if advanced {
                 continue;
@@ -280,12 +347,50 @@ impl Pattern {
 
     /// The leftmost match starting at or after `from`.
     pub(super) fn find(&self, input: &[char], from: usize) -> Option<Found> {
-        (from..=input.len()).find_map(|start| self.match_at(input, start))
+        // `^` without the multiline flag holds only at position 0: trying
+        // every other start would fail at the first instruction, but still
+        // costs a pass over the input per call.
+        if self.anchored {
+            return if from == 0 {
+                self.match_at(input, 0)
+            } else {
+                None
+            };
+        }
+        let mut scratch = Scratch::new();
+        (from..=input.len())
+            .filter(|&start| self.may_start_at(input, start))
+            .find_map(|start| self.match_with(input, start, &mut scratch))
+    }
+
+    /// Whether a match could begin at `start`, judged by its first character
+    /// alone.
+    fn may_start_at(&self, input: &[char], start: usize) -> bool {
+        self.may_start_with(input.get(start).copied())
+    }
+
+    /// [`Pattern::may_start_at`] given the character there, `None` at the
+    /// end of input.
+    fn may_start_with(&self, c: Option<char>) -> bool {
+        let Some(first) = &self.first else {
+            return true;
+        };
+        let Some(c) = c else {
+            return false;
+        };
+        first.iter().any(|inst| match *inst {
+            Inst::Char(expected) => c == expected,
+            Inst::Set(class) | Inst::Rep(class, _, _) => class(c),
+            _ => true,
+        })
     }
 
     /// Whether the pattern matches from the first character. Every pattern
     /// this is used with is anchored with [`Node::Start`].
     pub(super) fn matches(&self, s: &str) -> bool {
+        if self.anchored && !self.may_start_with(s.chars().next()) {
+            return false;
+        }
         let input: Vec<char> = s.chars().collect();
         self.match_at(&input, 0).is_some()
     }
@@ -326,6 +431,11 @@ impl Pattern {
         s: &str,
         replacement: impl FnOnce(&[char], &Found) -> String,
     ) -> String {
+        // An anchored pattern that cannot start here cannot match at all:
+        // answer without copying the input out into characters.
+        if self.anchored && !self.may_start_with(s.chars().next()) {
+            return s.to_owned();
+        }
         let input: Vec<char> = s.chars().collect();
         let Some(found) = self.find(&input, 0) else {
             return s.to_owned();
@@ -335,6 +445,18 @@ impl Pattern {
         out.push_str(&replacement(&input, &found));
         out.extend(&input[found.end()..]);
         out
+    }
+}
+
+/// Whether every way through `node` begins with [`Node::Start`] before it
+/// can consume or match anything.
+fn starts_anchored(node: &Node) -> bool {
+    match node {
+        Node::Start => true,
+        Node::Seq(nodes) => nodes.first().is_some_and(starts_anchored),
+        Node::Alt(nodes) => !nodes.is_empty() && nodes.iter().all(starts_anchored),
+        Node::Cap(node) => starts_anchored(node),
+        _ => false,
     }
 }
 
@@ -468,6 +590,25 @@ mod tests {
         assert_eq!(out, "<1><2> 3 <4>");
         let out = p.replace_first("1x2x", |_, _| String::new());
         assert_eq!(out, "2x");
+    }
+
+    #[test]
+    fn start_position_shortcuts_keep_javascript_results() {
+        // /^\d/ is tried at position 0 only; /x*/g can match the empty
+        // string, so every position stays a candidate: "ab" -> "-a-b-".
+        let anchored = Pattern::new(seq(vec![Node::Start, Node::Set(digit)]));
+        assert!(anchored.find(&chars("a1"), 0).is_none());
+        assert!(anchored.find(&chars("12"), 1).is_none());
+        assert_eq!(anchored.replace_first("1a", |_, _| "<>".into()), "<>a");
+        assert_eq!(anchored.replace_first("a1", |_, _| "<>".into()), "a1");
+        let nullable = Pattern::new(Node::Rep(|c| c == 'x', 0, UNBOUNDED));
+        assert_eq!(nullable.replace_all("ab", |_, _| "-".into()), "-a-b-");
+        // (\s*)~ : a match can begin on the whitespace or on the tilde.
+        let tilde = Pattern::new(seq(vec![
+            cap(Node::Rep(|c| c == ' ', 0, UNBOUNDED)),
+            lit('~'),
+        ]));
+        assert_eq!(tilde.replace_all("a ~b~", |_, _| "T".into()), "aTbT");
     }
 
     #[test]

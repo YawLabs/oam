@@ -367,6 +367,13 @@ opt-level = 1
 [profile.dev.package.ada-url]
 opt-level = 2
 
+# oam_pkg's robustness test (tests/robustness.rs) feeds every parser 120k-char
+# inputs to prove they recurse in constant stack; the parsers are linear, but
+# at opt-level 0 the semver regex engine's per-char constant pushes that one
+# test past ten minutes. opt-level 1 brings the whole file to ~3 minutes.
+[profile.dev.package.oam_pkg]
+opt-level = 1
+
 # hyper 1.10.1 with one fix oam cannot wait for: a request sent onto a pooled
 # HTTP/1 or HTTP/2 connection at the instant its connection task ends could be
 # stranded in hyper's dispatch channel, and its fetch then never settled.
