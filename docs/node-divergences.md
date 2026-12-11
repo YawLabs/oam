@@ -624,12 +624,27 @@ before any one isolate reaches its cap. Such a program should set the cap to a
 per-isolate figure that fits its worker count.
 
 The container-derived default applies only when 75% of the limit is at least 128 MB and
-under 4096 MB, which is a limit from about 171 MiB to about 5.3 GiB. Above that band the
-built-in 4096 MB default is already the smaller figure. Below it the limit is not used and
-the default stays 4096 MB: oam does not derive a cap it might not be able to start under.
+under 8192 MB, which is a limit from about 171 MiB to about 10.7 GiB. Above that band the
+built-in 8192 MB default is already the smaller figure. Below it the limit is not used and
+the default stays 8192 MB: oam does not derive a cap it might not be able to start under.
 A container with a limit that small therefore has to set `--max-old-space-size` or
 `OAM_MAX_HEAP_MB` itself; without one the kernel ends the process at the limit (exit 137)
 and no `OAM-RT-OOM` banner is printed.
+
+oam's built-in default is 8192 MB where node's is 4096 MB, and that mismatch is
+deliberate. V8 clamps its memory-derived default to a fixed 4 GiB on 64-bit hosts, so node
+stops at 4096 MB on every host with 8 GiB of RAM or more; oam shipped the same figure
+until it started skewing toward the workloads it specializes in -- bundlers, transpilers,
+code generators, anything that holds a whole project's module graph or AST in memory --
+which are exactly the programs that meet 4096 MB. 8 GiB is reachable here (measured: 4865
+MB of live JS objects at an 8192 cap; this build has V8's pointer compression off, so its
+~4 GiB pointer-compression cage limit does not apply). The cost is real and per isolate:
+a higher cap does not commit memory (startup RSS is flat at about 35 MB whether the cap is
+4096, 8192 or 16384), but a program that fills the heap can grow RSS toward the cap, and
+on a host with less RAM than the cap and no usable cgroup limit the kernel's OOM killer
+ends the process with no banner. A process running N workers can reach N times the cap,
+so a memory-limited deployment should set `OAM_MAX_HEAP_MB` to a per-isolate figure.
+`--max-old-space-size` and `OAM_MAX_HEAP_MB` move the cap in either direction from here.
 
 ### 6. `child.pid` is one tick late for IPC children
 

@@ -306,16 +306,33 @@ pub struct JsRuntime {
 /// Lives in an isolate slot because the reading native is zero-capture.
 pub(crate) struct ProcessArgv(pub Vec<String>);
 
-/// Default V8 heap cap when `OAM_MAX_HEAP_MB` is unset. Node's own default
-/// for `--max-old-space-size` is not a constant: V8 derives it from the
-/// host's physical memory, and 4 GiB is the figure it reaches on 64-bit hosts
-/// with plenty of memory. This cap is that upper figure on every host and is
-/// NOT scaled to physical memory, so on a machine with less RAM than the cap
-/// and no cgroup limit (or a container limit whose derived cap falls below
-/// [`CGROUP_HEAP_FLOOR_MB`], which also lands here) the kernel's OOM killer
-/// can end the process before the heap reaches the cap, with no `OAM-RT-OOM`
-/// banner; such a host needs `--max-old-space-size` or `OAM_MAX_HEAP_MB` set
-/// to a figure that fits.
+/// Default V8 heap cap when `OAM_MAX_HEAP_MB` is unset.
+///
+/// Node's own default for `--max-old-space-size` is not a constant: V8 derives
+/// it from the host's physical memory, but clamps the result to a fixed
+/// `kDefaultMaxHeapSize` of 4 GiB on 64-bit hosts. oam SHIPPED that same 4 GiB
+/// (measured: both runtimes reported `heap_size_limit` 4395630592 bytes, the
+/// 4 GiB old generation plus V8's young/other generations), which was the right
+/// target while matching Node was the goal.
+///
+/// This is a deliberate divergence now. The workloads oam is built for --
+/// bundlers, transpilers, code generators, anything holding a whole project's
+/// module graph or AST in memory -- are exactly the ones that meet node's 4 GiB
+/// ceiling, and 8 GiB is reachable: measured 4865 MB of live JS objects at an
+/// 8192 cap, past the 4 GiB old generation. (Pointer compression is off in this
+/// build -- nothing in the workspace enables `oam_v8`'s
+/// `v8_enable_pointer_compression` feature -- so V8's ~4 GiB
+/// pointer-compression cage limit does not apply.)
+///
+/// A higher cap is not free, and the cost is what the paragraph below names: V8
+/// *reserves* address space it does not commit (measured: startup RSS is flat at
+/// ~35 MB at the 4096, 8192 and 16384 caps), so an idle process pays nothing --
+/// but a program that genuinely fills the heap can now grow RSS toward 8 GiB,
+/// and on a host with less RAM (or a container whose limit the cgroup rule
+/// below declines) the kernel's OOM killer ends it before the heap reaches the
+/// cap, with no `OAM-RT-OOM` banner. The cap is per ISOLATE, so N workers
+/// multiply it: set `OAM_MAX_HEAP_MB` to a per-isolate figure that fits when
+/// running many at once.
 ///
 /// Without a cap, a single runaway sync op -- a glob over a large tree, an unbuffered
 /// file read, a parser that pins its inputs -- can grow the heap past 1.4 GiB
@@ -323,9 +340,9 @@ pub(crate) struct ProcessArgv(pub Vec<String>);
 /// no graceful exit and aborts the process (see crash.rs::v8_oom_handler).
 /// Capping at startup converts that into the deterministic `near_heap_limit_oom`
 /// exit instead. `OAM_MAX_HEAP_MB` itself has no upper bound -- any positive
-/// number is taken as given (see `resolve_heap_cap`) -- so a larger heap is
-/// one variable away for a program that needs it.
-const DEFAULT_HEAP_MB: usize = 4096;
+/// number is taken as given (see `resolve_heap_cap`) -- so the cap is moved
+/// again from here with one variable, in either direction.
+const DEFAULT_HEAP_MB: usize = 8192;
 
 /// Provenance of the active heap cap, surfaced in the OOM banner. The cap is
 /// captured at `JsRuntime::new()` (one thread per isolate), so the banner
@@ -341,7 +358,7 @@ enum HeapCapSource {
     Argv,
     /// `--max-old-space-size` in `NODE_OPTIONS`.
     NodeOptions,
-    /// Built-in 4 GiB default (env var unset, empty, or holding something
+    /// Built-in default (env var unset, empty, or holding something
     /// that is not a positive number -- "0" included -- which is warned about
     /// and ignored).
     Default,
@@ -630,7 +647,8 @@ fn parse_heap_cap_request(raw: Option<&str>) -> HeapCapRequest {
 ///
 /// Node parity: this is oam's `--max-old-space-size` analogue. Resolution:
 ///   * unset or empty -> the container-derived cap when there is one, else
-///     [`DEFAULT_HEAP_MB`] (4 GiB on 64-bit).
+///     [`DEFAULT_HEAP_MB`] (8 GiB; see that constant for why oam diverges
+///     from node's 4 GiB here).
 ///   * `n > 0` -> n MB cap, raised to [`MIN_HEAP_MB`] when smaller: a cap
 ///     under about 7 MB does not reach the OOM callback at all, it aborts
 ///     inside V8 while the startup snapshot deserializes.
@@ -742,7 +760,7 @@ fn heap_cap_source_label(source: HeapCapSource) -> &'static str {
         HeapCapSource::User => "set by OAM_MAX_HEAP_MB",
         HeapCapSource::Argv => "set by --max-old-space-size",
         HeapCapSource::NodeOptions => "set by NODE_OPTIONS --max-old-space-size",
-        HeapCapSource::Default => "default 4 GiB",
+        HeapCapSource::Default => "default 8 GiB (node defaults to 4 GiB)",
         // Names the mechanism AND the override, because this is the one source
         // the operator did not choose: someone meeting this banner for the
         // first time is looking at a pod that just died and needs to know both
@@ -1638,7 +1656,7 @@ mod tests {
     }
 
     #[test]
-    fn heap_cap_defaults_to_4gib_when_unset() {
+    fn heap_cap_defaults_to_8gib_when_unset() {
         let cap = resolve_heap_cap_from(None, None);
         // Written as a two-branch assertion on purpose. This test used to
         // demand 4 GiB unconditionally, which was correct only because nothing
@@ -1648,10 +1666,12 @@ mod tests {
         // the feature working as if it were a regression.
         match cap.source {
             HeapCapSource::Default => assert_eq!(
-                cap.mb, 4096,
+                cap.mb, 8192,
                 "unset OAM_MAX_HEAP_MB with no container limit must default to \
-                 4 GiB; the pre-default behavior (no cap) is what caused the \
-                 1.4 GiB mark-compact OOMs in the crash log",
+                 8 GiB: oam ships a deliberately higher default than node's \
+                 4 GiB for the memory-hungry build/generate workloads, and \
+                 there is always SOME cap -- the pre-default behavior (no cap) \
+                 is what caused the 1.4 GiB mark-compact OOMs in the crash log",
             ),
             HeapCapSource::Cgroup => {
                 let mb = cap.mb;

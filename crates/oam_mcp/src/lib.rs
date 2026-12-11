@@ -799,7 +799,7 @@ const KNOWN_CODES: &[(&str, &str)] = &[
     // holds the entry, since the scan of zero-padded literals cannot see it.
     (
         "OAM-RT-OOM",
-        "The JavaScript heap reached its cap and the process exited with code 134. Printed as a plain `error[OAM-RT-OOM]` line on stderr, not as an ODIF diagnostic (so it is not in a --json stream); the line names the cap in megabytes and where it came from (and, for a cap asked below 16 MB, that it was raised to oam's 16 MB minimum). Raise it with OAM_MAX_HEAP_MB (megabytes) or --max-old-space-size, or find what holds the memory: by default the cap is 4096 MB, or on Linux 75% of the container (cgroup) memory limit when that figure is at least 128 MB and under 4096 MB.",
+        "The JavaScript heap reached its cap and the process exited with code 134. Printed as a plain `error[OAM-RT-OOM]` line on stderr, not as an ODIF diagnostic (so it is not in a --json stream); the line names the cap in megabytes and where it came from (and, for a cap asked below 16 MB, that it was raised to oam's 16 MB minimum). Raise it with OAM_MAX_HEAP_MB (megabytes) or --max-old-space-size, or find what holds the memory: by default the cap is 8192 MB, or on Linux 75% of the container (cgroup) memory limit when that figure is at least 128 MB and under 8192 MB. The 8192 MB default is a deliberate divergence from node's 4096 MB, chosen for the memory-hungry build and code-generation workloads. The cap is per isolate, so a process running N workers can reach N times it: set OAM_MAX_HEAP_MB to a per-isolate figure when running many at once.",
     ),
     (
         "OAM-TS0000",
@@ -1253,10 +1253,10 @@ mod tests {
                 "const CGROUP_HEAP_FLOOR_MB: usize = 128;",
                 "at least 128 MB",
             ),
-            ("const DEFAULT_HEAP_MB: usize = 4096;", "under 4096 MB"),
+            ("const DEFAULT_HEAP_MB: usize = 8192;", "under 8192 MB"),
             (
                 "(CGROUP_HEAP_FLOOR_MB..DEFAULT_HEAP_MB).contains(&mb)",
-                "the cap is 4096 MB, or on Linux",
+                "the cap is 8192 MB, or on Linux",
             ),
         ] {
             assert!(source.contains(constant), "{engine:?} lost {constant:?}");
