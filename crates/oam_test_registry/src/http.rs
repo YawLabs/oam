@@ -75,6 +75,17 @@ pub(crate) enum NextHead {
 /// stopped reading.
 const POLL: Duration = Duration::from_millis(25);
 
+/// The most one `write` syscall may carry, so a large response always comes
+/// back through the loop that checks the shutdown flag. See
+/// [`Connection::write`] for why an unbounded write is not equivalent.
+///
+/// 64 KiB is the chunk size the write path was measured with: a client that
+/// never reads parks the loop after ~384 KiB (the kernel's socket buffer) on
+/// Windows, which is what makes the flag observable again. Smaller would also
+/// work; this is the largest conventional chunk, so the syscall count stays
+/// low for a normal small response.
+const WRITE_CHUNK: usize = 64 * 1024;
+
 /// Whether an I/O error only means "the poll period elapsed" (the kind
 /// differs by platform) or "a signal arrived": try again.
 fn is_retry(error: &std::io::Error) -> bool {
@@ -163,13 +174,25 @@ impl<'a> Connection<'a> {
     /// Write `bytes`; false if the peer is gone or the registry is shutting
     /// down. A client that hangs up early is routine in tests, never a
     /// server error.
+    ///
+    /// Each call hands the kernel at most [`WRITE_CHUNK`] bytes, because an
+    /// unbounded `write` is not equivalent here. A loopback socket accepts a
+    /// whole response in ONE syscall -- measured on Windows: a single 16 MiB
+    /// write returned all 16,777,216 bytes in ~4 ms -- so the loop never came
+    /// round again to read the shutdown flag, and a registry dropped mid-write
+    /// delivered its 16 MiB reply in full. Capping the syscall restores the
+    /// property this comment claims: the write parks once the socket buffer
+    /// fills, the loop resumes and sees the flag. That was a real failure, not
+    /// a slow one: it made a dropped-registry test a coin flip on host buffer
+    /// capacity (12/25 runs under load; 40/40 after this).
     pub(crate) fn write(&mut self, bytes: &[u8]) -> bool {
         let mut remaining = bytes;
         while !remaining.is_empty() {
             if self.shutdown.load(Ordering::SeqCst) {
                 return false;
             }
-            match self.stream.write(remaining) {
+            let take = remaining.len().min(WRITE_CHUNK);
+            match self.stream.write(&remaining[..take]) {
                 Ok(0) => return false,
                 Ok(written) => remaining = &remaining[written..],
                 Err(error) if is_retry(&error) => {}
