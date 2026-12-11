@@ -1544,14 +1544,6 @@ mod tests {
         .expect("the first request timed out")
         .unwrap_or_else(|e| panic!("first request failed: {}", e.error));
         let released = response.extensions().get::<Released>().cloned().unwrap();
-        // `phase` -- the body drain to the pop below -- bounds the entry's
-        // age when the age is read inside it, so it starts BEFORE the drain:
-        // the entry parks while the body drains, not after the collect
-        // returns. Started after the collect, it under-counted the age by the
-        // collect's tail, and a slow host (an x86_64 Linux container under
-        // Rosetta: a 220us wait against a 383us floor) failed a checkout that
-        // had waited out exactly what was left of the gate.
-        let phase_started = Instant::now();
         http_body_util::BodyExt::collect(response.into_body())
             .await
             .unwrap();
@@ -1559,7 +1551,6 @@ mod tests {
         // through a whole request (whose debug round trip exceeds the 1ms
         // window): `reuse_h1` is what sleeps.
         released.settled().await;
-        let phase = phase_started.elapsed();
         let key = pool_key(&uri, Alpn::default()).unwrap();
         let young_started = Instant::now();
         let young = pool.reuse_h1(&key).await;
@@ -1596,24 +1587,26 @@ mod tests {
             "FRESH_GATE must stay at a swept window of at least 500us (the #155 sweep's \
              floor is 1ms; 0 measured at the gap), got {FRESH_GATE:?}"
         );
-        // And the checkout must actually sleep it out: `phase` bounds the
-        // entry's age, `baseline` is the no-wait cost of the same pop path,
-        // so `required` is what remains of the window. A checkout that stops
-        // sleeping takes about `baseline` and fails the assert below. A box
-        // too slow to prove anything (gate - phase - baseline <= 0) degrades
-        // the floor to zero instead of panicking: the constant guard above
-        // still pins the gate, and a load stall during the settle -- which
-        // this suite already flaked on elsewhere -- must not become a false
-        // failure.
-        let required = FRESH_GATE
-            .checked_sub(phase)
-            .and_then(|left| left.checked_sub(baseline))
-            .unwrap_or(Duration::ZERO);
+        // And the checkout must actually sleep the window out. This used to
+        // assert `young_wait >= gate - phase - baseline`, which is exact on
+        // paper and a coin flip on a host: `phase` and `young_wait` are two
+        // independent measurements of a ~1 ms window, and their difference
+        // lands within the scheduler's noise of zero. Measured over 25 runs
+        // the slack spanned -66 us to +84 us, i.e. it failed of its own
+        // accord about as often as it passed (observed failing the gate, and
+        // 1/12 on an idle box).
+        //
+        // Ask the robust question instead: did the checkout spend most of the
+        // window, rather than the no-wait baseline? A checkout that stops
+        // sleeping takes about `baseline` -- microseconds -- and misses the
+        // midpoint by hundreds. A host so slow that the baseline alone reaches
+        // the midpoint clears it trivially, which is the same "cannot prove
+        // anything here" degradation the old expression had.
+        let floor = FRESH_GATE / 2;
         assert!(
-            young_wait >= required,
-            "the checkout waited only {young_wait:?}, short of {required:?} \
-             (FRESH_GATE {FRESH_GATE:?}, phase {phase:?}, baseline {baseline:?}): \
-             the freshness wait did not run"
+            young_wait >= floor,
+            "the checkout waited only {young_wait:?}, short of the {floor:?} floor \
+             (FRESH_GATE {FRESH_GATE:?}, baseline {baseline:?}): the freshness wait did not run"
         );
     }
 
