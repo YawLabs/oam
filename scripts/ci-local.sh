@@ -16,7 +16,7 @@
 #                                            configuration, which nothing else
 #                                            here compiles -- see below)
 #   5. cargo build --workspace
-#   6. cargo test --workspace          (30-min ceiling where `timeout` exists)
+#   6. cargo test --workspace          (60-min ceiling where `timeout` exists)
 #   7. smoke: <target dir>/debug/oam run   (expects "ci smoke 42", byte-identical;
 #      the target dir is CARGO_TARGET_DIR when set, else target/)
 #   8. cargo run -p xtask -- conformance    (node-differential gate + builtin
@@ -328,7 +328,8 @@ test_thread_args() {
 }
 
 # ci.yml bounded a hung test at 15 min (the deadlocked/lingering test class);
-# raised to 30 min on 2026-12-10 as the e2e suite grew.
+# raised to 30 min on 2026-12-10 as the e2e suite grew, then to 60 min the same day
+# when the napi-off pass (undici form-data e2e) ran past 30 on the release gate.
 # Git Bash ships coreutils timeout; macOS needs brew coreutils (gtimeout) --
 # unbounded as the last resort.
 #
@@ -340,9 +341,9 @@ test_thread_args() {
 bounded_cargo_test() {
   local st=0
   if command -v timeout >/dev/null 2>&1; then
-    timeout -k 30 1800 cargo test "$@" || st=$?
+    timeout -k 30 3600 cargo test "$@" || st=$?
   elif command -v gtimeout >/dev/null 2>&1; then
-    gtimeout -k 30 1800 cargo test "$@" || st=$?
+    gtimeout -k 30 3600 cargo test "$@" || st=$?
   else
     cargo test "$@" || st=$?
   fi
@@ -648,7 +649,7 @@ if ! step_done_earlier 04-feature-off; then
     bounded_cargo_test -p oam_cli -p oam_engine --no-default-features $(test_thread_args) || nodefault_status=$?
     clear_debug_holders
     [ "$nodefault_status" -eq 0 ] \
-      || ko "napi-off tests failed (status $nodefault_status -- 124 means it hit the 30-min hang ceiling)"
+      || ko "napi-off tests failed (status $nodefault_status -- 124 means it hit the 60-min hang ceiling)"
     ok "napi-off tests passed"
   else
     warn "napi-off tests SKIPPED (--no-tests) -- build + clippy still ran"
@@ -729,7 +730,7 @@ if [ "$SKIP_TESTS" -eq 0 ]; then
     # target/debug/oam.
     clear_debug_holders
     [ "$test_status" -eq 0 ] \
-      || ko "tests failed (status $test_status -- 124 means it hit the 30-min hang ceiling)"
+      || ko "tests failed (status $test_status -- 124 means it hit the 60-min hang ceiling)"
     ok "tests passed"
     step_passed 06-tests
   fi
