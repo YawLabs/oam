@@ -3786,30 +3786,46 @@ mod tests {
         let bin = nm.join(".bin");
         std::fs::create_dir_all(&bin).unwrap();
 
-        // A package that is still installed, and one that is gone.
+        // A package that is still installed. Nothing is created under `gone`:
+        // on the removal path `install`'s prune deletes a dropped package's
+        // directory before this sweep runs, so a shim the sweep is meant to
+        // take must point at a file that is no longer there. Pointing it at a
+        // file that exists makes it a working shim no lockfile entry claims,
+        // which the sweep keeps (as it keeps `foreign` below).
         let keeper_dir = nm.join("keeper");
         std::fs::create_dir_all(&keeper_dir).unwrap();
         std::fs::write(keeper_dir.join("cli.js"), "").unwrap();
-        let gone_dir = nm.join("gone");
-        std::fs::create_dir_all(&gone_dir).unwrap();
-        std::fs::write(gone_dir.join("cli.js"), "").unwrap();
 
-        // `keeper` still declares its command; `gone`'s command is stale.
+        // `keeper` still declares `keeper`; `gone` is in no lockfile entry, so
+        // its command is stale and its link dangles.
         std::os::unix::fs::symlink("../keeper/cli.js", bin.join("keeper")).unwrap();
         std::os::unix::fs::symlink("../gone/cli.js", bin.join("stale")).unwrap();
         // A shim that is still live but belongs to no lockfile entry: kept,
         // because pruning something that works is worse than a stale shim.
         std::os::unix::fs::symlink("../keeper/cli.js", bin.join("foreign")).unwrap();
+        // A command a surviving package still declares, whose link dangles
+        // (that package's directory is missing): kept, because the lockfile
+        // says the command is wanted and the next install re-links it.
+        std::os::unix::fs::symlink("../keeper2/cli.js", bin.join("declared")).unwrap();
 
         // An array, not a `vec!`: nothing here needs to grow, and clippy's
         // useless_vec is denied by the release gate's `-D warnings`.
-        let entries = [(
-            "node_modules/keeper",
-            LockfileEntry {
-                bin: Some(serde_json::json!({ "keeper": "cli.js" })),
-                ..Default::default()
-            },
-        )];
+        let entries = [
+            (
+                "node_modules/keeper",
+                LockfileEntry {
+                    bin: Some(serde_json::json!({ "keeper": "cli.js" })),
+                    ..Default::default()
+                },
+            ),
+            (
+                "node_modules/keeper2",
+                LockfileEntry {
+                    bin: Some(serde_json::json!({ "declared": "cli.js" })),
+                    ..Default::default()
+                },
+            ),
+        ];
         let packages: Vec<(&str, &LockfileEntry)> = entries.iter().map(|(k, e)| (*k, e)).collect();
 
         let removed = prune_stale_bin_shims(&nm, &packages);
@@ -3819,7 +3835,16 @@ mod tests {
             "a declared command keeps its shim"
         );
         assert!(bin.join("foreign").exists(), "a live shim is left alone");
-        assert!(!bin.join("stale").exists(), "a broken shim is removed");
+        // `symlink_metadata`, not `exists`: the link is dangling on purpose,
+        // and `exists` follows it, so it would read the kept link as absent.
+        assert!(
+            std::fs::symlink_metadata(bin.join("declared")).is_ok(),
+            "a declared command keeps its shim even when the link dangles"
+        );
+        assert!(
+            std::fs::symlink_metadata(bin.join("stale")).is_err(),
+            "a broken shim is removed"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
