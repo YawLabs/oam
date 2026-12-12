@@ -33,6 +33,33 @@
 // every host's answers, so the case still runs and still catches a NEW order --
 // and says so on stdout, which is byte-identical under both runtimes.
 //
+// WHY ONLY THE CELLS THAT DO NOT BUSY-WAIT ARE ASSERTED (#532). A busy-waiting
+// cell is not merely host-dependent, it is CONTENTION-dependent: the task that
+// decides it is posted by the scavenges the busy-wait's own allocation triggers,
+// so whether it lands inside the busy window depends on what else the box is
+// doing. Measured on win32-arm64 with the differential's own parallelism (16
+// concurrent copies of this file, 64 runs): 31 runs exited non-zero, across 9
+// different busy cells, every one of them printing an order outside the set the
+// same box measured for it while idle -- and the same flips happen under NODE,
+// so this was never an oam divergence. Raising the spin from 25 ms to 400 ms
+// only moved the rate (31/64 -> 1/64) at the cost of re-measuring all three
+// release hosts, and every other candidate was worse: a sleep that allocates
+// nothing (`Atomics.wait`) makes oam answer `immediate` first on all 15 busy
+// cells where node answers `t2` first on 10, so it destroys the parity the case
+// exists to check; a forced `global.gc()` for a deterministic task leaves node
+// multi-order on 4 cells and oam single-order on all 15. A cell decided by a
+// race with the host's GC has no expectation a gate can assert.
+//
+// So the case asserts the five cells with no busy-wait -- the ones the arming
+// callback and the timer body decide on their own -- and the 15 busy-waiting
+// cells stay CHARACTERIZED in the table, which still carries all 20 per host
+// (scripts/conformance-host-probe.mjs keeps measuring them, on an idle box,
+// where they are what the table records). Nothing documented is lost: the
+// io-arm-busy divergence these cells were added to pin is pinned in
+// docs/node-divergences.md #69 with its mechanism and the #501/#503 fixes, and
+// the probe is what measures it. What is lost is a case that failed a release
+// leg on the host it was measured on.
+//
 // Only pass/fail per cell is printed, never the observed order: the differential
 // compares this stdout byte-for-byte between node and oam, and a printed order
 // would differ between two runs of node alone.
@@ -58,6 +85,19 @@ if (!hostRow) {
   console.log(`# host ${host} is not in host-answers.json; accepting every host's answers`);
 }
 
+// The split the header explains: a cell that busy-waits is decided by a race
+// with the host's GC and is characterized in the table only; a cell that does
+// not is decided by its arming callback, so it is asserted here.
+const asserted = cells.filter(([, cell]) => !cell.armBusy && !cell.bodyBusy);
+const characterized = cells.filter(([, cell]) => cell.armBusy || cell.bodyBusy);
+if (!asserted.length) {
+  console.error(
+    "every cell of case 690's matrix busy-waits, so this case would assert nothing; " +
+      "host-answers.json's matrix is wrong",
+  );
+  process.exit(1);
+}
+
 // The order set a cell accepts on this host: its own row's answers, or -- for a
 // host the table does not cover, or a cell missing from its row -- the union
 // across every measured host.
@@ -69,19 +109,20 @@ const acceptedFor = (name) => {
   return [...union].sort();
 };
 
-const scenario = (arm, armBusy, bodyBusy) => `
+// No busy-wait: every cell left here is decided by where its arming callback
+// sits in the loop, which is the contract this case exists to check. Adding one
+// back would reintroduce the race the header describes.
+const scenario = (arm) => `
 const out = [];
 const log = (...a) => out.push(a.join(" "));
 process.on("uncaughtException", (e) => log("uncaughtException", e.message));
 process.on("exit", () => console.log(out.join("|")));
-const busy = (ms) => { const end = Date.now() + ms; while (Date.now() < end); };
 const body = () => {
   process.nextTick(() => { throw new Error("t1"); });
   process.nextTick(() => log("t2"));
   setImmediate(() => log("immediate"));
-  ${bodyBusy ? "busy(25);" : ""}
 };
-const armIt = () => { setTimeout(body, 1); ${armBusy ? "busy(25);" : ""} };
+const armIt = () => { setTimeout(body, 1); };
 ${
   {
     entry: "armIt();",
@@ -96,9 +137,9 @@ ${
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), "oam-case-690-"));
 let failed = 0;
 const stale = [];
-for (const [name, cell] of cells) {
+for (const [name, cell] of asserted) {
   const file = path.join(dir, `${name}.mjs`);
-  fs.writeFileSync(file, scenario(cell.arm, cell.armBusy, cell.bodyBusy));
+  fs.writeFileSync(file, scenario(cell.arm));
   const want = acceptedFor(name);
   const run = spawnSync(process.execPath, [file], { encoding: "utf8" });
   const got = (run.stdout || "").trim();
@@ -109,7 +150,16 @@ for (const [name, cell] of cells) {
   }
   console.log(`${ok ? "ok" : "FAIL"} ${name}`);
 }
-console.log(`${cells.length - failed}/${cells.length} scenarios in the host's accepted set`);
+console.log(
+  `${asserted.length - failed}/${asserted.length} scenarios in the host's accepted set`,
+);
+// Printed identically under node and oam (both read the same table), so it never
+// perturbs the byte-for-byte comparison. Naming the unasserted cells here is the
+// receipt: the count is a property of the matrix, not of this run.
+console.log(
+  `# ${characterized.length} busy-waiting cell(s) characterized in the table, not asserted (#532): ` +
+    characterized.map(([name]) => name).join(", "),
+);
 if (failed) {
   // Printed identically under node and oam on the same host (the two runtimes
   // report the same host and the same cell set), so it never perturbs the

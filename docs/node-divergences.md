@@ -5377,6 +5377,41 @@ differently on a host has no parity to assert, so it is accepted as a set there 
 expectation did: measured on windows-aarch64, it made node fail its own case on macOS and
 killed the mac leg of the v0.22.0 release.
 
+**A busy-waiting cell is not assertable at all, on any host (#532).** Measuring the cell on
+the host it runs on is not enough, because what decides a busy cell is a race between its
+busy window and the GC task the busy-wait's own allocation posts -- so the answer depends on
+what else the box is doing, not only on which box it is. Measured on win32-arm64 with the
+differential's own parallelism (16 concurrent copies of the case file, 64 runs, node
+v26.13.1): **31 runs exited non-zero**, across 9 different busy cells (`immediate-arm-busy`
+14, `timer-body-busy` 11, `entry-body-busy` 11, `immediate-body-busy` 11, `tick-body-busy` 5,
+`timer-both-busy` 5, `io-arm-busy` 2, `immediate-both-busy` 2, `timer-arm-busy` 1), each
+printing an order outside the set the *same box* had just measured for it while idle -- and
+the flips are on node as well as oam, so they were never an oam divergence. Four levers were
+measured and none decides the cell:
+
+- **A longer spin.** 25 ms -> 400 ms moves the rate, 31/64 -> 1/64, and no further; it is
+  still a coin flip, and it invalidates all three release hosts' rows (each has to be
+  re-measured), which is the cycle this fix ends.
+- **A sleep that allocates nothing** (`Atomics.wait` on a `SharedArrayBuffer` with a
+  timeout), so no scavenge and no GC task: oam then answers `immediate` first on **all 15**
+  busy cells, where node answers `t2` first on 10 of them. It removes the race by removing
+  the parity the cell existed to check.
+- **A forced `global.gc()`** for a task at a known point (`--expose-gc`, accepted by both
+  runtimes): node goes multi-order on 4 cells, oam collapses to `immediate` first on all 15.
+- **`--max-semi-space-size`**, the flag the measurements above used to prove the GC-task
+  mechanism: oam rejects it, so it cannot be the case's lever.
+
+So the case asserts the **5 cells that do not busy-wait** (`entry`/`timer`/`immediate`/`io`/
+`tick`-no-busy) -- the ones the arming callback and the timer body decide on their own -- and
+the 15 busy-waiting cells stay *characterized* in `conformance/host-answers.json`, which
+still carries all 20 per host because `scripts/conformance-host-probe.mjs` still measures
+all 20 on an idle box. Nothing above is lost by that: the `io-arm-busy` divergence these
+cells were added to pin is pinned by this entry, with its mechanism and the #501/#503 fixes,
+and the probe is what measures it. What is lost is a case that failed a release leg on the
+host it was measured on. Verified after the change: 192 runs of the case per runtime at 16
+concurrent copies, **0 non-zero exits**, one distinct stdout, byte-identical between node
+and oam.
+
 ### 60. `process.abort()`: exit code 134, not an abort
 
 node's `process.abort()` calls the C runtime's `abort()`. On Windows node v22.22.2 ends with

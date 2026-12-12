@@ -3777,7 +3777,9 @@ interface OamGlobal { version: string; }
     ///   regeneration cannot silently shrink what is pinned;
     /// * each cell's `accepted` set must be exactly the union of what node and
     ///   oam were measured to produce (the case asserts membership in that
-    ///   union), `divergent` must be exactly "oam produced an order node never
+    ///   union -- for the cells it asserts at all; a cell that busy-waits is
+    ///   characterized here rather than asserted, see `#532` and the case's
+    ///   header), `divergent` must be exactly "oam produced an order node never
     ///   did on this host", and every answer must be one of the two orders the
     ///   scenario can print -- so a hand edit cannot quietly widen or narrow an
     ///   expectation.

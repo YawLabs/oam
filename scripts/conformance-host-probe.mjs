@@ -19,6 +19,19 @@
 // does not fail the leg, because the differential cannot compare a cell the two
 // runtimes genuinely answer differently.
 //
+// AND MEASURING ON THE HOST IS NOT ENOUGH FOR A CELL THAT BUSY-WAITS (#532). A
+// busy-waiting cell is decided by a race between its busy window and a V8 GC task
+// the busy-wait's own allocation posts, so what it answers depends on what else
+// the box is doing, not only on which box it is. Measured on win32-arm64 with the
+// differential's parallelism (16 concurrent copies of the case, 64 runs): 31 runs
+// exited non-zero, across 9 different busy cells, each printing an order outside
+// the set the SAME box had just measured for it while idle -- and under node as
+// well as oam. So the case asserts only the cells that do not busy-wait, and the
+// 15 busy-waiting cells stay measured here, on an idle box, as the record of what
+// each host answers for them. This probe still measures all 20 cells; it is the
+// case that decides which ones it asserts (see the case's header, and the
+// `comment` on the case's entry in the table).
+//
 // USAGE (one host per run; merge to accumulate the hosts)
 //   node scripts/conformance-host-probe.mjs --merge conformance/host-answers.json
 //   node scripts/conformance-host-probe.mjs --from-raw /tmp/raw.json --merge conformance/host-answers.json
@@ -58,8 +71,11 @@ const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const RELEASE_HOSTS = ["win32-arm64", "darwin-arm64", "linux-x64"];
 
 // Case 690's scenario matrix: [cell name, arming callback, arming busy-waits,
-// body busy-waits]. The guard test checks this list against the case's own, so
-// a renamed or added cell fails rather than silently going unpinned.
+// body busy-waits]. This list is the matrix's SINGLE SOURCE: it is written into
+// the table as `cases.690.matrix`, and the case reads the matrix from there
+// rather than carrying its own copy -- so a cell added or renamed here reaches
+// the case through the table, and the xtask guard requires every release host's
+// row to cover exactly these cells.
 const CELLS_690 = [
   ["entry-no-busy", "entry", false, false],
   ["entry-body-busy", "entry", false, true],
