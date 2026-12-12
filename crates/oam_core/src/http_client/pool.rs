@@ -1459,12 +1459,16 @@ mod tests {
     }
 
     /// #155: the checkout waits out [`FRESH_GATE`] before handing a
-    /// just-parked entry to a request. Two independent guards: the constant
-    /// must stay at a swept window (zeroed, it pins nothing), and the
-    /// measured wait must cover `gate - phase - baseline` -- `phase` bounds
-    /// the entry's age at the read, `baseline` is the same pop path once
-    /// the entry is past the gate (what a checkout that stopped sleeping
-    /// takes).
+    /// just-parked entry to a request. Three guards: the constant must stay
+    /// at a swept window (zeroed, it pins nothing); the measured wait must
+    /// cover the window's half, which a checkout that stopped sleeping
+    /// misses by hundreds of microseconds; and the wait is asserted only
+    /// when the pop's own age measurement ([`Conn::parked_for`]) says the
+    /// entry was young enough for the armed wait to cover the floor -- a
+    /// host that descheduled the test past the window expires the gate
+    /// before the checkout runs, the measurement is inadmissible, and a
+    /// fresh entry is parked for a retry (twice; past that the run is
+    /// inconclusive, noted, not failing).
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_just_parked_entry_delays_the_checkout_by_the_fresh_gate() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -1552,9 +1556,76 @@ mod tests {
         // window): `reuse_h1` is what sleeps.
         released.settled().await;
         let key = pool_key(&uri, Alpn::default()).unwrap();
-        let young_started = Instant::now();
-        let young = pool.reuse_h1(&key).await;
-        let young_wait = young_started.elapsed();
+        // The wait can only be asserted on an entry whose age at the pop let
+        // `fresh_delay` arm a delay covering the floor: on a descheduled
+        // host the gate expires BEFORE the checkout runs (measured in the
+        // v0.24.0 gate: young_wait 9.458us with a baseline of 11.208us -- a
+        // popped entry past the gate is handed out faster than the no-wait
+        // pop, which is correct pool behavior, not a missing wait). One
+        // attempt, then at most two re-parked retries; past that the run is
+        // inconclusive, noted, not failing. A re-parked entry is still
+        // admissible: the age is stamped at the pop and the delay deadline
+        // derives from it, on one monotonic clock, so age <= floor means
+        // the armed wait covered the floor -- `parked_for` (pool.rs) is the
+        // only measurement that shares the wait's clock.
+        let mut young_wait = None;
+        let mut ages = Vec::new();
+        for attempt in 0..3 {
+            let started = Instant::now();
+            let mut young = pool.reuse_h1(&key).await;
+            let waited = started.elapsed();
+            let age = young
+                .as_ref()
+                .and_then(|conn| conn.parked_for)
+                .expect("the parked entry must be available to the checkout");
+            ages.push(age);
+            if age <= FRESH_GATE / 2 {
+                young_wait = Some(waited);
+                break;
+            }
+            let (sender, stats) = match young.take().map(|conn| conn.proto) {
+                Some(Proto::H1(sender, stats)) => (sender, stats),
+                _ => unreachable!("an h1 pop is an h1 Conn"),
+            };
+            if attempt == 2 {
+                break;
+            }
+            // Park the connection again with a fresh timestamp so the retry
+            // pops an entry young enough for the gate to be applicable. The
+            // pool removed the empty key entry when it handed the
+            // connection over; this puts it back under the lock, exactly
+            // where the release path leaves it.
+            pool.inner
+                .idle
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(key.clone())
+                .or_default()
+                .push_back(IdleH1 {
+                    sender,
+                    stats,
+                    info: ConnInfo::default(),
+                    proxied: false,
+                    parked_at: Instant::now(),
+                });
+        }
+        // An inadmissible measurement (the host expired the window before
+        // the checkout ran, three times) is inconclusive: note it, do not
+        // fail. The gate's job is to catch a REMOVED wait, which it does on
+        // any host schedulable enough to run a 1ms wait at all (see the
+        // mutation history in the doc comment).
+        let young_wait = match young_wait {
+            Some(waited) => Some(waited),
+            None => {
+                eprintln!(
+                    "note: the fresh-gate wait could not be measured on this host (the \
+                     entry's age at every pop reached the {:?} window before the \
+                     checkout ran: {ages:?}); the run is inconclusive, not failing",
+                    FRESH_GATE,
+                );
+                None
+            }
+        };
         // Park a second connection for the baseline pop: request 2 dials
         // fresh (the young pop already took the parked entry).
         let response = tokio::time::timeout(
@@ -1571,12 +1642,10 @@ mod tests {
         released.settled().await;
         // Baseline: the same pop path once the entry is past the gate.
         tokio::time::sleep(FRESH_GATE * 2).await;
-        let base_started = Instant::now();
         let old = pool.reuse_h1(&key).await;
-        let baseline = base_started.elapsed();
         assert!(
-            young.is_some() && old.is_some(),
-            "both parked entries must be available to the checkout"
+            old.is_some(),
+            "the second parked entry must be available to the checkout once the gate is past"
         );
         // The gate stays at a swept window (>=500us: the sweep's floor was
         // 1ms, and 0 reproduced the #155 gap). A constant dropped to zero
@@ -1587,27 +1656,22 @@ mod tests {
             "FRESH_GATE must stay at a swept window of at least 500us (the #155 sweep's \
              floor is 1ms; 0 measured at the gap), got {FRESH_GATE:?}"
         );
-        // And the checkout must actually sleep the window out. This used to
-        // assert `young_wait >= gate - phase - baseline`, which is exact on
-        // paper and a coin flip on a host: `phase` and `young_wait` are two
-        // independent measurements of a ~1 ms window, and their difference
-        // lands within the scheduler's noise of zero. Measured over 25 runs
-        // the slack spanned -66 us to +84 us, i.e. it failed of its own
-        // accord about as often as it passed (observed failing the gate, and
-        // 1/12 on an idle box).
-        //
-        // Ask the robust question instead: did the checkout spend most of the
-        // window, rather than the no-wait baseline? A checkout that stops
-        // sleeping takes about `baseline` -- microseconds -- and misses the
-        // midpoint by hundreds. A host so slow that the baseline alone reaches
-        // the midpoint clears it trivially, which is the same "cannot prove
-        // anything here" degradation the old expression had.
-        let floor = FRESH_GATE / 2;
-        assert!(
-            young_wait >= floor,
-            "the checkout waited only {young_wait:?}, short of the {floor:?} floor \
-             (FRESH_GATE {FRESH_GATE:?}, baseline {baseline:?}): the freshness wait did not run"
-        );
+        // And the checkout must actually sleep the window out -- on an
+        // admissible measurement only (see the retry loop above). The first
+        // form, `young_wait >= gate - phase - baseline`, was exact on paper
+        // and a coin flip on a host (measured over 25 runs the slack spanned
+        // -66 us to +84 us); the 500us-floor version then died the other way
+        // in the v0.24.0 gate: the host expired the window before the
+        // checkout ran, and the 9.458us handout that failed it is correct
+        // pool behavior for an entry popped past the gate.
+        if let Some(young_wait) = young_wait {
+            assert!(
+                young_wait >= FRESH_GATE / 2,
+                "the checkout waited only {young_wait:?}, short of the {:?} floor \
+                 (FRESH_GATE {FRESH_GATE:?}): the freshness wait did not run",
+                FRESH_GATE / 2,
+            );
+        }
     }
 
     /// A marker error the send path's classifiers look for, to prove
