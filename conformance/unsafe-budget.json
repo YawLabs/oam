@@ -25,6 +25,12 @@
     "oam_napi_test_addon": {
       "unsafe_count": 80
     },
+    "oam_pkg": {
+      "unsafe_count": 0
+    },
+    "oam_test_registry": {
+      "unsafe_count": 0
+    },
     "oam_ts": {
       "unsafe_count": 2
     },
