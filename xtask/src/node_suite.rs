@@ -697,7 +697,7 @@ fn run_test(
                 // still caught.
                 Duration::from_secs(150),
             )
-            .map(|out| redact_checkout(out, cwd))
+            .map(|out| redact_for_receipt(out, cwd))
         },
         partial_skip,
         deliberate,
@@ -707,15 +707,24 @@ fn run_test(
 /// The token a checkout's absolute path becomes in a receipt.
 const CHECKOUT_TOKEN: &str = "<checkout>";
 
-/// Replace the checkout's absolute path in a test's captured output with
-/// [`CHECKOUT_TOKEN`]. A failure's first error line is committed to
-/// CONFORMANCE-NODE.md and node-suite-scorecard.json, and an error that names
-/// a file names it absolutely (`function should not have been called at
+/// Make a test's captured output safe to commit: the two things in it that
+/// are NOT a result of the run are the checkout's absolute path and the pids
+/// the test's own children were handed. Everything here feeds a failure's
+/// first error line, which is committed to CONFORMANCE-NODE.md and
+/// node-suite-scorecard.json.
+fn redact_for_receipt(mut out: Captured, cwd: &Path) -> Captured {
+    out.stdout = redact_pids(&out.stdout);
+    out.stderr = redact_pids(&out.stderr);
+    redact_checkout_path(out, cwd)
+}
+
+/// Replace the checkout's absolute path with [`CHECKOUT_TOKEN`]. An error that
+/// names a file names it absolutely (`function should not have been called at
 /// C:\Users\<name>\...`): unredacted, the public receipt carries the local
 /// account name and directory layout of whoever ran the gate, and churns
 /// between hosts for no change in oam. `cwd` is the corpus root
 /// (conformance/vendor/node), three levels under the checkout.
-fn redact_checkout(mut out: Captured, cwd: &Path) -> Captured {
+fn redact_checkout_path(mut out: Captured, cwd: &Path) -> Captured {
     if let Some(root) = cwd.ancestors().nth(3) {
         let native = root
             .to_string_lossy()
@@ -729,7 +738,7 @@ fn redact_checkout(mut out: Captured, cwd: &Path) -> Captured {
     out
 }
 
-/// [`redact_checkout`] on one string: the root as given, with forward
+/// [`redact_checkout_path`] on one string: the root as given, with forward
 /// slashes, and in a `file:///` URL (where Windows drive paths gain a slash),
 /// longest spelling first so a URL is not half-replaced by its path.
 fn redact_root(text: &str, native: &str) -> String {
@@ -744,6 +753,60 @@ fn redact_root(text: &str, native: &str) -> String {
     if forward != native {
         out = out.replace(&forward, CHECKOUT_TOKEN);
     }
+    out
+}
+
+/// The token a child pid becomes in a receipt.
+const PID_TOKEN: &str = "<pid>";
+
+/// Replace the pid in every `[process <pid>]` tag with [`PID_TOKEN`].
+///
+/// Node's own `test/common/child_process.js` tags the captured output of a
+/// failing child with the pid it was spawned as:
+///
+///     const tag = `[process ${child.pid}]:`;
+///
+/// A test that fails in a CHILD therefore puts a fresh number on its first
+/// error line on every run, and that line is committed to CONFORMANCE-NODE.md
+/// (and, through the JSON twin's `deliberateFailures`/failures, to
+/// conformance/node-suite-scorecard.json). Measured 2026-12-11: the tag
+/// changes between runs on an unchanged tree, so `write_receipts` -- which
+/// compares the whole group with only the provenance stamp stripped -- saw a
+/// result change on every gate run and rewrote both receipts. That is what
+/// kept step 9's ledger mark from ever being recorded (ci-local.sh's
+/// step_passed withholds a pass whose step rewrote a tracked file), so the
+/// node-suite step re-ran on every re-run of the gate and every release
+/// carried a "land the receipts the gate rewrote" commit whose only content
+/// was this number moving.
+///
+/// The tag is rewritten in place rather than dropped: which child failed, and
+/// the stderr/stdout/status block that follows it, are the triage content the
+/// receipt exists for. Only the identity of THIS run's process is removed.
+/// Digits are required, so a test printing a literal `[process foo]` of its
+/// own is left exactly as it printed it.
+fn redact_pids(text: &str) -> String {
+    const TAG: &str = "[process ";
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find(TAG) {
+        let (before, from_tag) = rest.split_at(at);
+        out.push_str(before);
+        let after = &from_tag[TAG.len()..];
+        let digits = after
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(after.len());
+        // `]` is the only byte node writes after the pid; a tag with none is
+        // not one of node's, so it is copied through untouched.
+        if digits > 0 && after[digits..].starts_with(']') {
+            out.push_str(TAG);
+            out.push_str(PID_TOKEN);
+            rest = &after[digits..];
+        } else {
+            out.push_str(TAG);
+            rest = after;
+        }
+    }
+    out.push_str(rest);
     out
 }
 
@@ -2829,8 +2892,56 @@ mod tests {
         );
     }
 
-    // -- first_error_line: a process warning is not the first divergence --
+    // -- receipts carry no pid: the one field that churned every run --
 
+    #[test]
+    fn receipts_never_carry_a_child_pid() {
+        // node's test/common/child_process.js tags a failing child's captured
+        // output `[process ${child.pid}]:`. Committed verbatim, that number
+        // moves on every run of an unchanged tree, so write_receipts saw a
+        // result change every gate run and step 9's ledger mark could never be
+        // recorded (see redact_pids).
+        assert_eq!(
+            redact_pids("[process 22076]: --- stderr ---\n"),
+            "[process <pid>]: --- stderr ---\n"
+        );
+        // Every occurrence, not just the first: the tag repeats on the stdout
+        // and status lines of the same block.
+        assert_eq!(
+            redact_pids("[process 1]: a\n[process 22]: b\n"),
+            "[process <pid>]: a\n[process <pid>]: b\n"
+        );
+        // Redaction is idempotent, so a receipt re-run over its own output is
+        // a no-op rather than a second rewrite.
+        let once = redact_pids("[process 3]: x");
+        assert_eq!(redact_pids(&once), once);
+        // Two runs that differ only in the pid produce the SAME receipt line,
+        // which is the property the ledger depends on.
+        assert_eq!(
+            redact_pids("[process 1224]: --- stderr ---"),
+            redact_pids("[process 24560]: --- stderr ---")
+        );
+    }
+
+    #[test]
+    fn pid_redaction_leaves_everything_that_is_not_a_pid_tag_alone() {
+        // Digits are required, so a test's own literal tag survives -- the
+        // same rule is_process_warning uses for `(node:<pid>)`.
+        assert_eq!(redact_pids("[process foo]: x"), "[process foo]: x");
+        assert_eq!(redact_pids("[process ]: x"), "[process ]: x");
+        // No closing bracket: not node's tag, so not touched.
+        assert_eq!(redact_pids("[process 12 x"), "[process 12 x");
+        // Text before and after the tag is preserved, and the surrounding
+        // block keeps the shape a triager reads.
+        assert_eq!(
+            redact_pids("boom\n[process 7]: --- stderr ---\nError: x\n[process 7]: status = 2"),
+            "boom\n[process <pid>]: --- stderr ---\nError: x\n[process <pid>]: status = 2"
+        );
+        // A tag at the very start and one at the very end both land.
+        assert_eq!(redact_pids("[process 9]"), "[process <pid>]");
+    }
+
+    // -- first_error_line: a process warning is not the first divergence --
     #[test]
     fn receipts_never_carry_the_checkout_path() {
         let win = r"C:\Users\someone\src\oam";
@@ -2858,7 +2969,7 @@ mod tests {
             "at file:///<checkout>/x.mjs and <checkout>/y.js"
         );
         // The corpus root is three levels under the checkout.
-        let out = redact_checkout(
+        let out = redact_checkout_path(
             Captured {
                 stdout: String::new(),
                 stderr: format!("boom at {}", Path::new(win).join("conformance").display()),
