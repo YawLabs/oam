@@ -3801,7 +3801,9 @@ mod tests {
         // because pruning something that works is worse than a stale shim.
         std::os::unix::fs::symlink("../keeper/cli.js", bin.join("foreign")).unwrap();
 
-        let entries = vec![(
+        // An array, not a `vec!`: nothing here needs to grow, and clippy's
+        // useless_vec is denied by the release gate's `-D warnings`.
+        let entries = [(
             "node_modules/keeper",
             LockfileEntry {
                 bin: Some(serde_json::json!({ "keeper": "cli.js" })),
