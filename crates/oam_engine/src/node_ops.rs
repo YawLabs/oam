@@ -639,11 +639,8 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, context: v8::Local<v8::C
 
 // ----------------------------------------------------------------- helpers
 
-pub(crate) fn throw_type_error(scope: &mut v8::PinScope<'_, '_>, message: &str) {
-    let message = v8::String::new(scope, message).unwrap();
-    let exception = v8::Exception::type_error(scope, message);
-    scope.throw_exception(exception);
-}
+// Both now live in the js facade; the old paths stay for unconverted ops.
+pub(crate) use crate::js::{arg_string, throw_type_error};
 
 /// A port, as argument `index` of a socket op: an integer from 0 to 65535,
 /// or nothing at all (undefined), which is 0 -- "any port" for a bind. JS
@@ -1076,26 +1073,6 @@ fn optional_position(
     }
     let p = value.number_value(scope).unwrap_or(f64::NAN);
     (p.is_finite() && p.fract() == 0.0).then_some(p as i64)
-}
-
-pub(crate) fn arg_string(
-    scope: &mut v8::PinScope<'_, '_>,
-    args: &v8::FunctionCallbackArguments<'_>,
-    index: i32,
-) -> Option<String> {
-    let value = args.get(index);
-    // A missing arg is `undefined`; v8's ToString would coerce that (and
-    // `null`) to the literal "undefined"/"null", silently turning an absent
-    // optional string into a present-but-bogus value. Treat null/undefined as
-    // absent so optional args are truly `None`. (This coercion is what tripped
-    // tls.connect's client-auth path -- a no-cert connection arrived as
-    // Some("undefined") and failed `no private key found in client key PEM`.)
-    if value.is_null_or_undefined() {
-        return None;
-    }
-    value
-        .to_string(scope)
-        .map(|s| s.to_rust_string_lossy(scope))
 }
 
 /// Bytes from a write payload: ArrayBufferView copies, anything else goes
