@@ -3875,15 +3875,31 @@ interface OamGlobal { version: string; }
                     // between "asserted" and "characterized" while every check
                     // below stayed green, and a cell characterized by accident
                     // is one nothing asserts (#532).
-                    if let Some(matrix_cell) = matrix.get(cell) {
-                        for factor in ["arm", "armBusy", "bodyBusy"] {
-                            assert_eq!(
-                                data[factor], matrix_cell[factor],
-                                "{case_id}/{host}/{cell}.{factor} disagrees with the case-level \
-                                 matrix -- the case classifies cells from the row, so a drifted \
-                                 flag silently changes what is asserted"
-                            );
-                        }
+                    //
+                    // An EXTRA row cell -- one the matrix does not name -- is
+                    // also a real gap, and not a harmless one: the case runs
+                    // every cell the row lists, so an unnamed cell would be
+                    // measured here, accepted by the union check below, and
+                    // asserted by the case while the matrix (and the case's own
+                    // header) said the matrix was the full set. It has to be
+                    // rejected rather than skipped, which is why this is an
+                    // assert and not an `if let`.
+                    let matrix_cell = matrix.get(cell).unwrap_or_else(|| {
+                        panic!(
+                            "{case_id}/{host}/{cell} is in the host row but not in the \
+                             case-level matrix -- the case runs every cell the row lists, so \
+                             this cell would be asserted while the matrix said otherwise. \
+                             Regenerate the table with scripts/conformance-host-probe.mjs \
+                             (its CELLS_690 is the matrix's source), or drop the cell."
+                        )
+                    });
+                    for factor in ["arm", "armBusy", "bodyBusy"] {
+                        assert_eq!(
+                            data[factor], matrix_cell[factor],
+                            "{case_id}/{host}/{cell}.{factor} disagrees with the case-level \
+                             matrix -- the case classifies cells from the row, so a drifted \
+                             flag silently changes what is asserted"
+                        );
                     }
                     let accepted: Vec<&str> = data["accepted"]
                         .as_array()
