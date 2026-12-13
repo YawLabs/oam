@@ -3777,7 +3777,9 @@ interface OamGlobal { version: string; }
     ///   regeneration cannot silently shrink what is pinned;
     /// * each cell's `accepted` set must be exactly the union of what node and
     ///   oam were measured to produce (the case asserts membership in that
-    ///   union), `divergent` must be exactly "oam produced an order node never
+    ///   union -- for the cells it asserts at all; a cell that busy-waits is
+    ///   characterized here rather than asserted, see `#532` and the case's
+    ///   header), `divergent` must be exactly "oam produced an order node never
     ///   did on this host", and every answer must be one of the two orders the
     ///   scenario can print -- so a hand edit cannot quietly widen or narrow an
     ///   expectation.
@@ -3850,7 +3852,55 @@ interface OamGlobal { version: string; }
                         "case {case_id} host {host} is missing matrix cell {cell}"
                     );
                 }
+                // The case asserts the cells whose flags say they do NOT
+                // busy-wait (#532), so a matrix with no such cell would leave the
+                // case asserting nothing at all. The case cannot catch that
+                // itself: the differential scores a pair on "stdout equal AND
+                // exit code equal", so a guard inside a case that both runtimes
+                // trip identically is a PASS. The invariant has to live here.
+                assert!(
+                    matrix.values().any(|c| {
+                        c["armBusy"].as_bool() == Some(false)
+                            && c["bodyBusy"].as_bool() == Some(false)
+                    }),
+                    "case {case_id}'s matrix has no cell that does not busy-wait, so the case \
+                     asserts nothing -- a busy-waiting cell is decided by a race with the host's \
+                     GC and cannot be asserted (#532)"
+                );
                 for (cell, data) in cells {
+                    // The row's cell factors must agree with the case-level
+                    // matrix. The CASE reads the row -- it lists the cells to run
+                    // and classifies each one from these flags -- so a row whose
+                    // flags drifted from the matrix would silently move a cell
+                    // between "asserted" and "characterized" while every check
+                    // below stayed green, and a cell characterized by accident
+                    // is one nothing asserts (#532).
+                    //
+                    // An EXTRA row cell -- one the matrix does not name -- is
+                    // also a real gap, and not a harmless one: the case runs
+                    // every cell the row lists, so an unnamed cell would be
+                    // measured here, accepted by the union check below, and
+                    // asserted by the case while the matrix (and the case's own
+                    // header) said the matrix was the full set. It has to be
+                    // rejected rather than skipped, which is why this is an
+                    // assert and not an `if let`.
+                    let matrix_cell = matrix.get(cell).unwrap_or_else(|| {
+                        panic!(
+                            "{case_id}/{host}/{cell} is in the host row but not in the \
+                             case-level matrix -- the case runs every cell the row lists, so \
+                             this cell would be asserted while the matrix said otherwise. \
+                             Regenerate the table with scripts/conformance-host-probe.mjs \
+                             (its CELLS_690 is the matrix's source), or drop the cell."
+                        )
+                    });
+                    for factor in ["arm", "armBusy", "bodyBusy"] {
+                        assert_eq!(
+                            data[factor], matrix_cell[factor],
+                            "{case_id}/{host}/{cell}.{factor} disagrees with the case-level \
+                             matrix -- the case classifies cells from the row, so a drifted \
+                             flag silently changes what is asserted"
+                        );
+                    }
                     let accepted: Vec<&str> = data["accepted"]
                         .as_array()
                         .unwrap_or_else(|| panic!("{case_id}/{host}/{cell}.accepted is a list"))
