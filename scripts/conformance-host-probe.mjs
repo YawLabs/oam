@@ -22,15 +22,16 @@
 // AND MEASURING ON THE HOST IS NOT ENOUGH FOR A CELL THAT BUSY-WAITS (#532). A
 // busy-waiting cell is decided by a race between its busy window and a V8 GC task
 // the busy-wait's own allocation posts, so what it answers depends on what else
-// the box is doing, not only on which box it is. Measured on win32-arm64 with the
-// differential's parallelism (16 concurrent copies of the case, 64 runs): 31 runs
-// exited non-zero, across 9 different busy cells, each printing an order outside
-// the set the SAME box had just measured for it while idle -- and under node as
-// well as oam. So the case asserts only the cells that do not busy-wait, and the
-// 15 busy-waiting cells stay measured here, on an idle box, as the record of what
-// each host answers for them. This probe still measures all 20 cells; it is the
-// case that decides which ones it asserts (see the case's header, and the
-// `comment` on the case's entry in the table).
+// the box is doing, not only on which box it is. Measured on win32-arm64 with up
+// to 16 concurrent copies of the case (`OAM_CONFORMANCE_JOBS`'s ceiling; the
+// default clamp is 6-8), 64 runs: 31 runs exited non-zero, across 9 different
+// busy cells, each printing an order outside the set the SAME box had just
+// measured for it one cell at a time -- and under node as well as oam. So the
+// case asserts only the cells that do not busy-wait, and the 15 busy-waiting
+// cells stay measured here, serially, as the record of what each host answers for
+// them. This probe still measures all 20 cells; it is the case that decides which
+// ones it asserts (see the case's header, and the `comment` on the case's entry
+// in the table).
 //
 // USAGE (one host per run; merge to accumulate the hosts)
 //   node scripts/conformance-host-probe.mjs --merge conformance/host-answers.json
@@ -71,11 +72,12 @@ const REPO = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const RELEASE_HOSTS = ["win32-arm64", "darwin-arm64", "linux-x64"];
 
 // Case 690's scenario matrix: [cell name, arming callback, arming busy-waits,
-// body busy-waits]. This list is the matrix's SINGLE SOURCE: it is written into
-// the table as `cases.690.matrix`, and the case reads the matrix from there
-// rather than carrying its own copy -- so a cell added or renamed here reaches
-// the case through the table, and the xtask guard requires every release host's
-// row to cover exactly these cells.
+// body busy-waits]. This list is written into the table as `cases.690.matrix`,
+// which is what the xtask guard checks the release hosts' rows against; the CASE
+// reads its cells from the host rows instead (it has to -- the row carries the
+// accepted orders), and classifies each one from the `armBusy`/`bodyBusy` flags
+// it finds there. So this list and the rows must agree, and the guard asserts
+// that they do.
 const CELLS_690 = [
   ["entry-no-busy", "entry", false, false],
   ["entry-body-busy", "entry", false, true],
@@ -250,6 +252,18 @@ const matrix = {};
 for (const [name, arm, armBusy, bodyBusy] of CELLS_690) matrix[name] = { arm, armBusy, bodyBusy };
 
 let table;
+// The case-level comment is carried on the case, not the table: it explains why
+// the case asserts only some of the cells, which is a property of the matrix.
+// Both branches write it, so a fresh --out regeneration documents it too.
+const CASE_COMMENT =
+  "The 20-cell matrix is measured in full, one cell at a time, so this table is the record " +
+  "of what each host answers for every cell (scripts/conformance-host-probe.mjs measures " +
+  "it). The case asserts only the cells that do NOT busy-wait: a busy-waiting cell is " +
+  "decided by a race between its busy window and a V8 GC task the busy-wait's allocation " +
+  "posts, so under the differential's parallelism it prints an order outside the set this " +
+  "table measured for the same box -- on BOTH runtimes (#532). Those 15 cells are " +
+  "characterized here, not asserted; the 5 no-busy cells are what the case asserts.";
+
 if (mergePath && fs.existsSync(mergePath)) {
   table = JSON.parse(fs.readFileSync(mergePath, "utf8"));
   if (table.schema !== "oam-host-answers/1") {
@@ -258,6 +272,7 @@ if (mergePath && fs.existsSync(mergePath)) {
   }
   const caseEntry = (table.cases[caseId] = table.cases[caseId] || { matrix, hosts: {} });
   caseEntry.matrix = matrix;
+  caseEntry.comment = CASE_COMMENT;
   caseEntry.hosts[host] = { runs, cells: rowCells };
   table.hosts = [...new Set([...(table.hosts || []), host])].sort();
   table.runs = Math.min(...Object.values(table.cases[caseId].hosts).map((h) => h.runs));
@@ -279,7 +294,7 @@ if (mergePath && fs.existsSync(mergePath)) {
     runs,
     generated: new Date().toISOString().slice(0, 10),
     hosts: [host],
-    cases: { [caseId]: { matrix, hosts: { [host]: { runs, cells: rowCells } } } },
+    cases: { [caseId]: { matrix, comment: CASE_COMMENT, hosts: { [host]: { runs, cells: rowCells } } } },
   };
 }
 

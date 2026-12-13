@@ -1043,7 +1043,7 @@
           }
         }
       },
-      "comment": "The 20-cell matrix is measured in full, on an idle box, so the table is the record of what each host answers for every cell (scripts/conformance-host-probe.mjs is what measures it). The case asserts only the cells that do NOT busy-wait: a busy-waiting cell is decided by a race between the busy window and a V8 GC task the busy-wait's own allocation posts, so under the differential's parallelism it prints an order outside this table's own idle measurement -- on BOTH runtimes (#532). Those 15 cells are characterized here, not asserted; the 5 no-busy cells are what the case pins."
+      "comment": "The 20-cell matrix is measured in full, one cell at a time, so this table is the record of what each host answers for every cell (scripts/conformance-host-probe.mjs measures it). The case asserts only the cells that do NOT busy-wait: a busy-waiting cell is decided by a race between its busy window and a V8 GC task the busy-wait allocation posts, so under the differential parallelism it prints an order outside the set this table measured for the same box -- on BOTH runtimes (#532). Those 15 cells are characterized here, not asserted; the 5 no-busy cells are what the case asserts."
     }
   }
 }

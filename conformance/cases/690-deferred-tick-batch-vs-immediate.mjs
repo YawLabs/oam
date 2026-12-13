@@ -37,28 +37,32 @@
 // cell is not merely host-dependent, it is CONTENTION-dependent: the task that
 // decides it is posted by the scavenges the busy-wait's own allocation triggers,
 // so whether it lands inside the busy window depends on what else the box is
-// doing. Measured on win32-arm64 with the differential's own parallelism (16
-// concurrent copies of this file, 64 runs): 31 runs exited non-zero, across 9
-// different busy cells, every one of them printing an order outside the set the
-// same box measured for it while idle -- and the same flips happen under NODE,
-// so this was never an oam divergence. Raising the spin from 25 ms to 400 ms
-// only moved the rate (31/64 -> 1/64) at the cost of re-measuring all three
-// release hosts, and every other candidate was worse: a sleep that allocates
+// doing. Measured on win32-arm64 with up to 16 concurrent copies of this file
+// (the differential's `OAM_CONFORMANCE_JOBS` ceiling; the default clamp is 6-8),
+// 64 runs: 31 runs exited non-zero, across 9 different busy cells, every one of
+// them printing an order outside the set the same box measured for it while idle
+// -- and the same flips happen under NODE, so this was never an oam divergence.
+// Raising the spin from 25 ms to 400 ms only moved the rate (31/64 -> 1/64) at
+// the cost of re-measuring all three release hosts, and every other candidate
+// was worse: a sleep that allocates
 // nothing (`Atomics.wait`) makes oam answer `immediate` first on all 15 busy
 // cells where node answers `t2` first on 10, so it destroys the parity the case
 // exists to check; a forced `global.gc()` for a deterministic task leaves node
 // multi-order on 4 cells and oam single-order on all 15. A cell decided by a
 // race with the host's GC has no expectation a gate can assert.
 //
-// So the case asserts the five cells with no busy-wait -- the ones the arming
-// callback and the timer body decide on their own -- and the 15 busy-waiting
-// cells stay CHARACTERIZED in the table, which still carries all 20 per host
-// (scripts/conformance-host-probe.mjs keeps measuring them, on an idle box,
-// where they are what the table records). Nothing documented is lost: the
-// io-arm-busy divergence these cells were added to pin is pinned in
-// docs/node-divergences.md #69 with its mechanism and the #501/#503 fixes, and
-// the probe is what measures it. What is lost is a case that failed a release
-// leg on the host it was measured on.
+// So the case asserts the five cells with no busy-wait -- the ones decided
+// without the busy-wait's GC task -- and the 15 busy-waiting cells stay
+// CHARACTERIZED in the table, which still carries all 20 per host
+// (scripts/conformance-host-probe.mjs keeps measuring them, one cell at a time,
+// where they are what the table records). Two of the five still pin an order on
+// every host (`timer-no-busy`, `immediate-no-busy`); on win32 the other three
+// accept both orders, because node itself flips them there (13/200, 23/200,
+// 31/200 in the committed row), so what they assert is that no THIRD order
+// appears. Nothing documented is lost: the io-arm-busy divergence these cells
+// were added to pin is pinned in docs/node-divergences.md #69 with its mechanism
+// and the #501/#503 fixes, and the probe is what measures it. What is lost is a
+// case that failed a release leg on the host it was measured on.
 //
 // Only pass/fail per cell is printed, never the observed order: the differential
 // compares this stdout byte-for-byte between node and oam, and a printed order
@@ -91,8 +95,14 @@ if (!hostRow) {
 const asserted = cells.filter(([, cell]) => !cell.armBusy && !cell.bodyBusy);
 const characterized = cells.filter(([, cell]) => cell.armBusy || cell.bodyBusy);
 if (!asserted.length) {
+  // Human-facing only: the differential scores a pair on "stdout equal AND exit
+  // code equal", so a message both runtimes print with exit 1 is a PASS, not a
+  // failure -- a guard inside a case cannot fail the differential at all. What
+  // ENFORCES this invariant is the xtask test `host_answer_tables_cover_...`,
+  // which fails the run; this is here so a person running the case directly
+  // gets told why it asserts nothing.
   console.error(
-    "every cell of case 690's matrix busy-waits, so this case would assert nothing; " +
+    "every cell of case 690's matrix busy-waits, so this case asserts nothing; " +
       "host-answers.json's matrix is wrong",
   );
   process.exit(1);
