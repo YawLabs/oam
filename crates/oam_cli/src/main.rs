@@ -2991,6 +2991,20 @@ fn report_ignored_npmrc_keys(project_dir: &Path, json: bool) {
             json,
         );
     }
+    for invalid in npmrc.invalid_keys() {
+        render(
+            &Diagnostic::new(
+                "OAM-PKG0023",
+                Severity::Warning,
+                Origin::Install,
+                format!(
+                    ".npmrc sets {invalid} to a value that is not a usable registry URL; \
+                     that entry was skipped"
+                ),
+            ),
+            json,
+        );
+    }
 }
 
 /// Reports each transitive dependency spec the resolver could not model

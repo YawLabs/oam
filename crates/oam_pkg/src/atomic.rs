@@ -14,6 +14,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime};
 
 /// Distinguishes temporaries created by one process.
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -121,9 +122,12 @@ fn rename_over(temp: &Path, target: &Path) -> io::Result<()> {
 /// Creates a new, empty file next to the target. `create_new` makes the
 /// creation exclusive, so two writers can never share a temporary.
 ///
-/// If every name in the first window is already taken, the leftovers of an
+/// If every name in the first window is already taken, STALE leftovers of an
 /// earlier process with this pid (a recycled pid) are removed and the window
-/// is tried once more, so a full name window is not a permanent failure.
+/// is tried once more, so a full name window is not a permanent failure. A
+/// temporary is only called stale once it is older than [`STALE_TEMP_AGE`],
+/// so a live writer in the same process filling a temporary right now is
+/// never removed out from under it.
 fn create_temp(dir: &Path, file_name: &str) -> io::Result<(PathBuf, File)> {
     let pid = std::process::id();
     let prefix = format!(".{file_name}.oam-{pid}-");
@@ -151,18 +155,34 @@ fn create_temp(dir: &Path, file_name: &str) -> io::Result<(PathBuf, File)> {
     Err(last_error.unwrap_or_else(|| io::Error::other("no temporary file name was available")))
 }
 
+/// How old a leftover temporary must be before [`create_temp`] clears it.
+/// Small enough that a recycled pid's leftovers are swept at once, large
+/// enough that a temporary another writer in this same process is filling
+/// (the pid in the name is shared by the whole process) is never a target.
+const STALE_TEMP_AGE: Duration = Duration::from_secs(60);
+
 /// Removes `.<file_name>.oam-<pid>-<serial>.tmp` files left in `dir` by an
-/// earlier process that had this pid. Only this pid's and this file name's
-/// temporaries are touched: the prefix names both, so another pid's or
-/// another target's temporary is never removed.
+/// earlier process that had this pid. Only this pid's, this file name's, and
+/// old temporaries are touched: the prefix names pid and target, and the
+/// modification time rules out one a same-process writer is still filling.
 fn remove_stale_temps(dir: &Path, prefix: &str) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
+    let now = SystemTime::now();
     for entry in entries.flatten() {
         let name = entry.file_name();
         let Some(name) = name.to_str() else { continue };
-        if name.starts_with(prefix) && name.ends_with(".tmp") {
+        if !(name.starts_with(prefix) && name.ends_with(".tmp")) {
+            continue;
+        }
+        let old = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age >= STALE_TEMP_AGE);
+        if old {
             let _ = fs::remove_file(entry.path());
         }
     }
@@ -281,26 +301,53 @@ mod tests {
 
     // A full window of leftover temporaries from an earlier process with this
     // pid must not be a permanent failure: the stale ones are cleared and the
-    // name is taken. Another pid's and another target's leftovers survive.
+    // name is taken. Another pid's and another target's leftovers survive,
+    // and so does a FRESH temporary of this pid and this target (a same-
+    // process writer still filling it).
     #[test]
     fn stale_temporaries_of_this_pid_are_cleared_on_exhaustion() {
         let scratch = Scratch::new("stale");
         let pid = std::process::id();
         let next = COUNTER.load(Ordering::Relaxed);
+        let old_time = SystemTime::now() - Duration::from_secs(120);
+        // One serial in the upcoming window is an in-flight temporary of
+        // this same process, fresh and not yet renamed; the rest are old
+        // leftovers of a recycled pid.
+        let in_flight_serial = next + u64::from(NAME_ATTEMPTS);
+        let in_flight = scratch
+            .0
+            .join(format!(".f.json.oam-{pid}-{in_flight_serial}.tmp"));
         // Occupy several windows' worth of upcoming serials so the test does
         // not depend on no other test drawing a serial in between.
         let mut squatters = Vec::new();
         for serial in next..next + u64::from(NAME_ATTEMPTS) * 4 {
             let squatter = scratch.0.join(format!(".f.json.oam-{pid}-{serial}.tmp"));
             fs::write(&squatter, b"stale").unwrap();
+            if serial != in_flight_serial {
+                fs::File::options()
+                    .write(true)
+                    .open(&squatter)
+                    .unwrap()
+                    .set_modified(old_time)
+                    .unwrap();
+            }
             squatters.push(squatter);
         }
+        fs::write(&in_flight, b"in-flight").unwrap();
         let other_target = scratch.0.join(format!(".g.json.oam-{pid}-{next}.tmp"));
         let other_process = scratch
             .0
             .join(format!(".f.json.oam-{}-{next}.tmp", pid.wrapping_add(1)));
         fs::write(&other_target, b"keep").unwrap();
         fs::write(&other_process, b"keep").unwrap();
+        for keep in [&other_target, &other_process] {
+            fs::File::options()
+                .write(true)
+                .open(keep)
+                .unwrap()
+                .set_modified(old_time)
+                .unwrap();
+        }
 
         let (temp_path, temp) = create_temp(&scratch.0, "f.json").unwrap();
         drop(temp);
@@ -308,12 +355,17 @@ mod tests {
             if *squatter == temp_path {
                 continue; // cleared, then legitimately re-created by this call
             }
+            if *squatter == in_flight {
+                assert_eq!(fs::read(squatter).unwrap(), b"in-flight");
+                continue; // a fresh same-process temp is never swept
+            }
             assert!(!squatter.exists(), "the stale squatter is gone");
         }
         assert!(temp_path.exists(), "a fresh temporary was created");
         assert_eq!(fs::read(&other_target).unwrap(), b"keep");
         assert_eq!(fs::read(&other_process).unwrap(), b"keep");
         fs::remove_file(&temp_path).unwrap();
+        fs::remove_file(&in_flight).unwrap();
     }
 
     #[test]

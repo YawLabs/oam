@@ -720,19 +720,23 @@ impl Resolver<'_> {
     /// what makes the result deterministic between runs. A different order can
     /// place the same versions at different depths.
     ///
-    /// Any placement that changes the tree clears `given_up`, so an optional
-    /// peer given up on earlier is retried against the new shape: another
-    /// placement may have freed the slot it needed. This terminates because a
-    /// re-give-up only happens after a placement, so every loop iteration
-    /// either places or ends the fixpoint.
+    /// Any placement that inserts or replaces a node (changes the tree's
+    /// shape) clears `given_up`, so an optional peer given up on earlier is
+    /// retried against the new shape: another placement may have freed the
+    /// slot it needed. A `Keep` (an edge merely pointed at a node already in
+    /// place) does not clear it -- the shape did not change, and clearing on
+    /// every `Keep` would re-attempt an unplaceable optional peer after each
+    /// of N placements. This terminates because a re-give-up only happens
+    /// after a shape change, so every loop iteration either changes the tree
+    /// or ends the fixpoint.
     fn build(&mut self) -> Result<(), ResolveError> {
         loop {
             let Some((from, name)) = self.next_problem_edge()? else {
                 return Ok(());
             };
             let edge = self.tree.nodes[from].edges_out[&name].clone();
-            let placed = self.place(&edge)?;
-            if placed.is_some() {
+            let (placed, tree_changed) = self.place(&edge)?;
+            if tree_changed {
                 // The tree changed shape, so an optional peer given up on
                 // earlier is retried against the new tree.
                 self.given_up.clear();
@@ -1037,7 +1041,11 @@ impl Resolver<'_> {
     /// shallowest legal slot. A node that can go nowhere is an error -- this
     /// resolver has no `--force` and no peer-conflict override, so a conflict
     /// is reported rather than papered over.
-    fn place(&mut self, edge: &Edge) -> Result<Option<usize>, ResolveError> {
+    ///
+    /// Returns the node the edge now points at, and whether the tree's shape
+    /// changed: an `Ok` or `Replace` inserts or detaches a node (`true`), a
+    /// `Keep` only points the edge at a node already in place (`false`).
+    fn place(&mut self, edge: &Edge) -> Result<(Option<usize>, bool), ResolveError> {
         // An optional peer whose range nothing on the registry satisfies is
         // skipped, not fatal: npm treats an optional peer as a constraint the
         // tree may leave unsatisfied, which is the whole point of
@@ -1051,7 +1059,7 @@ impl Resolver<'_> {
             Ok(dep) => dep,
             Err(ResolveError::NoMatch { .. }) if edge.kind == EdgeKind::PeerOptional => {
                 self.give_up_on_optional_peer(edge);
-                return Ok(None);
+                return Ok((None, false));
             }
             Err(e) => return Err(e),
         };
@@ -1079,7 +1087,7 @@ impl Resolver<'_> {
             // re-offering it.
             if edge.kind == EdgeKind::PeerOptional {
                 self.give_up_on_optional_peer(edge);
-                return Ok(None);
+                return Ok((None, false));
             }
             // Nothing could be placed. For a required peer edge this is npm's
             // ERESOLVE; for a registry dependency it means the tree cannot
@@ -1101,7 +1109,7 @@ impl Resolver<'_> {
             match index {
                 Some(index) => {
                     self.set_edge_target(edge, index);
-                    return Ok(Some(index));
+                    return Ok((Some(index), false));
                 }
                 None => {
                     return Err(ResolveError::NoMatch {
@@ -1124,7 +1132,7 @@ impl Resolver<'_> {
             self.detach_subtree(old);
         }
         self.set_edge_target(edge, index);
-        Ok(Some(index))
+        Ok((Some(index), true))
     }
 
     /// The node that satisfies `edge`: an existing satisfying node, a pinned

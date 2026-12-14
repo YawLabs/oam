@@ -113,6 +113,11 @@ pub struct Npmrc {
     /// Keys that were present and are known to be UNSUPPORTED, so a caller can
     /// warn about them by name instead of ignoring them silently.
     ignored: Vec<String>,
+    /// Registry keys (`registry`, `@scope:registry`) whose value was refused
+    /// while reading a user `.npmrc` leniently, by lowercased key name, so a
+    /// caller can warn about the skipped value with its own message rather
+    /// than the "not honoured" one `ignored` gets.
+    invalid: Vec<String>,
 }
 
 /// The config keys this module reads but deliberately does not implement.
@@ -158,8 +163,8 @@ impl Npmrc {
 
     /// Reads the user `.npmrc` text, tolerating a bad `registry=` /
     /// `@scope:registry=` value: the entry is skipped and its lowercased key
-    /// recorded in `ignored` (so the caller warns OAM-PKG0023 about it) instead
-    /// of failing the whole file. A user file's stale registry URL must not
+    /// recorded in `invalid` (so the caller can warn OAM-PKG0023 about the
+    /// skipped value) instead of failing the whole file. A user file's stale registry URL must not
     /// abort a run the project file's own `registry=` overrides anyway; every
     /// other error, [`NpmrcError::CredentialWithoutHost`] included, still
     /// fails.
@@ -204,11 +209,17 @@ impl Npmrc {
         ignored.sort();
         ignored.dedup();
 
+        let mut invalid = user.invalid;
+        invalid.extend(project.invalid);
+        invalid.sort();
+        invalid.dedup();
+
         Npmrc {
             registry: project.registry.or(user.registry),
             scoped,
             credentials,
             ignored,
+            invalid,
         }
     }
 
@@ -220,7 +231,7 @@ impl Npmrc {
     /// not an error -- most projects have neither.
     ///
     /// A bad `registry=` value in the USER file is tolerated (it is skipped
-    /// and reported through [`Npmrc::ignored_keys`]) rather than failing the
+    /// and reported through [`Npmrc::invalid_keys`]) rather than failing the
     /// whole read, because the project file is free to override `registry=`
     /// anyway; the PROJECT file remains strict.
     ///
@@ -289,6 +300,15 @@ impl Npmrc {
     pub fn ignored_keys(&self) -> &[String] {
         &self.ignored
     }
+
+    /// Registry keys whose configured value was refused and skipped (a bad
+    /// URL seen while reading a user `.npmrc`), by lowercased key name. The
+    /// registry key itself IS honoured, so these are not part of
+    /// [`Self::ignored_keys`]: a caller should warn that the value was
+    /// invalid rather than that the key is unsupported.
+    pub fn invalid_keys(&self) -> &[String] {
+        &self.invalid
+    }
 }
 
 /// The shared body of [`Npmrc::parse`] (lenient = false) and
@@ -316,7 +336,7 @@ fn parse_entries(
                 // leave the earlier one standing.
                 Err(_) if lenient => {
                     npmrc.registry = None;
-                    npmrc.ignored.push(key_lower.clone());
+                    npmrc.invalid.push(key_lower.clone());
                 }
                 Err(error) => return Err(error),
             }
@@ -329,7 +349,7 @@ fn parse_entries(
                 }
                 Err(_) if lenient => {
                     npmrc.scoped.remove(&scope);
-                    npmrc.ignored.push(key_lower.clone());
+                    npmrc.invalid.push(key_lower.clone());
                 }
                 Err(error) => return Err(error),
             }
@@ -358,6 +378,8 @@ fn parse_entries(
     });
     npmrc.ignored.sort();
     npmrc.ignored.dedup();
+    npmrc.invalid.sort();
+    npmrc.invalid.dedup();
     Ok(npmrc)
 }
 
@@ -1229,9 +1251,14 @@ mod tests {
                 .map(Credential::header),
             Some("Bearer tok")
         );
+        assert_eq!(
+            npmrc.invalid_keys(),
+            ["registry"],
+            "the bad user registry is reported as an invalid value, not as an unhonoured key"
+        );
         assert!(
-            npmrc.ignored_keys().iter().any(|key| key == "registry"),
-            "the bad user registry is reported: {:?}",
+            npmrc.ignored_keys().is_empty(),
+            "a bad registry value must not be reported as an unsupported key: {:?}",
             npmrc.ignored_keys()
         );
         let _ = std::fs::remove_dir_all(&dir);
