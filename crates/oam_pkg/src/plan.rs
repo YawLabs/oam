@@ -32,7 +32,7 @@
 //! usable, and refusing it here would be stricter than npm for no gain -- the
 //! reifier is what has to understand the entry shapes it reads.
 
-use crate::lockdoc::{LockDoc, ROOT_KEY};
+use crate::lockdoc::LockDoc;
 use crate::manifest::{DepKind, Manifest};
 
 /// Why a lockfile is not current, in the terms npm reports.
@@ -116,9 +116,6 @@ pub fn lockfile_is_current(manifest: &Manifest, lock: &LockDoc) -> Result<(), St
     let Some(root) = lock.root() else {
         return Err(Stale::NoRootEntry);
     };
-    if !lock.contains(ROOT_KEY) {
-        return Err(Stale::NoRootEntry);
-    }
 
     for kind in DepKind::ALL {
         // Every manifest dependency must be in the root entry with the same
@@ -249,21 +246,11 @@ pub fn lockfile_pins(lock: &LockDoc) -> Vec<(String, String)> {
     pins
 }
 
-/// The package name a `packages` key names: everything after the last
-/// `node_modules/`, with a scope kept whole. `""` (the root) names nothing.
-///
-/// Mirrors `oam_loader::install`'s `lockfile_key_package`, but works on the
-/// lossless document's keys rather than that crate's private reader.
+/// The package name a `packages` key names, delegating to
+/// [`crate::lockdoc::package_name_of_key`], the strict canonical key
+/// validator. `""` (the root) and a workspace directory name nothing.
 pub fn package_name_of_key(key: &str) -> Option<&str> {
-    if key.is_empty() {
-        return None;
-    }
-    let at = key.rfind("node_modules/")?;
-    let name = &key[at + "node_modules/".len()..];
-    if name.is_empty() {
-        return None;
-    }
-    Some(name)
+    crate::lockdoc::package_name_of_key(key)
 }
 
 #[cfg(test)]

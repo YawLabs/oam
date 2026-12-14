@@ -58,10 +58,15 @@
 //!
 //! # What is refused, by name
 //!
-//! Workspaces, `file:`/link dependencies, git and remote-tarball specs, and
-//! peer dependencies that genuinely conflict. Each is a shape this crate
-//! cannot model faithfully, and a half-handled one would produce a tree that
-//! looks right and resolves wrong.
+//! Workspaces, `file:`/link dependencies, git and remote-tarball specs,
+//! `npm:` aliases, and peer dependencies that genuinely conflict. Each is a
+//! shape this crate cannot model faithfully, and a half-handled one would
+//! produce a tree that looks right and resolves wrong.
+//!
+//! A root spec that names one of these is refused by the resolver and by
+//! `oam add` at the CLI. A *transitive* spec the resolver cannot model (git,
+//! tarball, `file:`, alias) is skipped rather than failing the resolve, and is
+//! recorded in [`resolve::Tree::skipped`] so callers can warn about it.
 //!
 //! Peers themselves ARE handled: [`resolve`] places a peer edge at or above
 //! its dependent, reads `peerDependenciesMeta` so an optional peer is a

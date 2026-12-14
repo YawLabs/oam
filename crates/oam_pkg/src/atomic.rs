@@ -67,7 +67,7 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     // Close the handle before renaming or removing: Windows refuses both on
     // an open file.
     drop(temp);
-    let renamed = written.and_then(|()| fs::rename(&temp_path, path));
+    let renamed = written.and_then(|()| rename_over(&temp_path, path));
     if let Err(error) = renamed {
         // The original error is the one worth reporting; a temporary that
         // cannot be removed either has nothing better to say.
@@ -78,25 +78,94 @@ pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
+/// Renames `temp` over `target`, retrying a transient sharing violation on
+/// Windows.
+///
+/// Windows refuses a rename while another process (an editor, an antivirus
+/// scanner, a watcher) has either file open, usually with
+/// ERROR_SHARING_VIOLATION (32) or an access denial surfaced as
+/// `PermissionDenied`. Both are normally brief, so retry a few times with a
+/// short, capped, accelerating pause before giving up with the last error.
+/// On every other platform the rename is attempted once.
+fn rename_over(temp: &Path, target: &Path) -> io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::time::Duration;
+
+        const ATTEMPTS: u32 = 8;
+        let mut last_error = None;
+        for attempt in 0..ATTEMPTS {
+            match fs::rename(temp, target) {
+                Ok(()) => return Ok(()),
+                Err(error) => {
+                    let sharing = error.kind() == io::ErrorKind::PermissionDenied
+                        || error.raw_os_error() == Some(32);
+                    if !sharing || attempt + 1 == ATTEMPTS {
+                        return Err(error);
+                    }
+                    last_error = Some(error);
+                }
+            }
+            let pause =
+                Duration::from_millis(10 * u64::from(attempt + 1)).min(Duration::from_millis(80));
+            std::thread::sleep(pause);
+        }
+        Err(last_error.unwrap_or_else(|| io::Error::other("rename failed without an error")))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(temp, target)
+    }
+}
+
 /// Creates a new, empty file next to the target. `create_new` makes the
 /// creation exclusive, so two writers can never share a temporary.
+///
+/// If every name in the first window is already taken, the leftovers of an
+/// earlier process with this pid (a recycled pid) are removed and the window
+/// is tried once more, so a full name window is not a permanent failure.
 fn create_temp(dir: &Path, file_name: &str) -> io::Result<(PathBuf, File)> {
     let pid = std::process::id();
+    let prefix = format!(".{file_name}.oam-{pid}-");
     let mut last_error = None;
-    for _ in 0..NAME_ATTEMPTS {
-        let serial = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let temp_path = dir.join(format!(".{file_name}.oam-{pid}-{serial}.tmp"));
-        match OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&temp_path)
-        {
-            Ok(file) => return Ok((temp_path, file)),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => last_error = Some(error),
-            Err(error) => return Err(error),
+    for pass in 0..2 {
+        for _ in 0..NAME_ATTEMPTS {
+            let serial = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let temp_path = dir.join(format!("{prefix}{serial}.tmp"));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)
+            {
+                Ok(file) => return Ok((temp_path, file)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                    last_error = Some(error)
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if pass == 0 {
+            remove_stale_temps(dir, &prefix);
         }
     }
     Err(last_error.unwrap_or_else(|| io::Error::other("no temporary file name was available")))
+}
+
+/// Removes `.<file_name>.oam-<pid>-<serial>.tmp` files left in `dir` by an
+/// earlier process that had this pid. Only this pid's and this file name's
+/// temporaries are touched: the prefix names both, so another pid's or
+/// another target's temporary is never removed.
+fn remove_stale_temps(dir: &Path, prefix: &str) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name.starts_with(prefix) && name.ends_with(".tmp") {
+            let _ = fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Flushes a directory's entries where the platform lets a directory be
@@ -208,6 +277,43 @@ mod tests {
         for squatter in &squatters {
             assert_eq!(fs::read(squatter).unwrap(), b"someone else's");
         }
+    }
+
+    // A full window of leftover temporaries from an earlier process with this
+    // pid must not be a permanent failure: the stale ones are cleared and the
+    // name is taken. Another pid's and another target's leftovers survive.
+    #[test]
+    fn stale_temporaries_of_this_pid_are_cleared_on_exhaustion() {
+        let scratch = Scratch::new("stale");
+        let pid = std::process::id();
+        let next = COUNTER.load(Ordering::Relaxed);
+        // Occupy several windows' worth of upcoming serials so the test does
+        // not depend on no other test drawing a serial in between.
+        let mut squatters = Vec::new();
+        for serial in next..next + u64::from(NAME_ATTEMPTS) * 4 {
+            let squatter = scratch.0.join(format!(".f.json.oam-{pid}-{serial}.tmp"));
+            fs::write(&squatter, b"stale").unwrap();
+            squatters.push(squatter);
+        }
+        let other_target = scratch.0.join(format!(".g.json.oam-{pid}-{next}.tmp"));
+        let other_process = scratch
+            .0
+            .join(format!(".f.json.oam-{}-{next}.tmp", pid.wrapping_add(1)));
+        fs::write(&other_target, b"keep").unwrap();
+        fs::write(&other_process, b"keep").unwrap();
+
+        let (temp_path, temp) = create_temp(&scratch.0, "f.json").unwrap();
+        drop(temp);
+        for squatter in &squatters {
+            if *squatter == temp_path {
+                continue; // cleared, then legitimately re-created by this call
+            }
+            assert!(!squatter.exists(), "the stale squatter is gone");
+        }
+        assert!(temp_path.exists(), "a fresh temporary was created");
+        assert_eq!(fs::read(&other_target).unwrap(), b"keep");
+        assert_eq!(fs::read(&other_process).unwrap(), b"keep");
+        fs::remove_file(&temp_path).unwrap();
     }
 
     #[test]

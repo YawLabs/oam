@@ -383,19 +383,16 @@ fn quote(text: &str) -> String {
 }
 
 /// A number the way JavaScript's `Number::toString` writes it, which is what
-/// `JSON.stringify` -- and so npm -- emits.
+/// `JSON.stringify` -- and so npm -- emits. Every number goes through `f64`
+/// first, because JS numbers are doubles: a `u64` above 2^53 is spelled as
+/// the double nearest it (18446744073709551615 becomes 18446744073709552000).
 fn js_number(n: &serde_json::Number) -> String {
-    if let Some(u) = n.as_u64() {
-        return u.to_string();
-    }
-    if let Some(i) = n.as_i64() {
-        return i.to_string();
-    }
     match n.as_f64() {
+        // `serde_json::Number::as_f64` is `Some` for every u64, i64 and f64
+        // it holds; a finite f64 is guaranteed without arbitrary precision.
         Some(f) if f.is_finite() => js_double(f),
         // Not reachable for a `serde_json::Number` built without arbitrary
-        // precision (it is always u64, i64 or a finite f64); with it, the
-        // number's own text is the faithful rendering.
+        // precision; with it, the number's own text is the faithful rendering.
         _ => n.to_string(),
     }
 }
@@ -1546,7 +1543,9 @@ mod tests {
         };
         assert_eq!(js("3"), "3");
         assert_eq!(js("-7"), "-7");
-        assert_eq!(js("18446744073709551615"), "18446744073709551615");
+        // JS parses the u64 max literal as a double: 18446744073709552000.
+        assert_eq!(js("18446744073709551615"), "18446744073709552000");
+        assert_eq!(js("9007199254740993"), "9007199254740992");
         assert_eq!(js("1.0"), "1");
         assert_eq!(js("-0.0"), "0");
         assert_eq!(js("1.5"), "1.5");

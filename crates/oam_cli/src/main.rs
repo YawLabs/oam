@@ -2848,7 +2848,10 @@ fn make_lockfile_current(
         &pins,
         &[],
     ) {
-        Ok(tree) => tree,
+        Ok(tree) => {
+            report_skipped_resolve(&tree, json);
+            tree
+        }
         Err(e) => {
             let code = match &e {
                 oam_pkg::resolve::ResolveError::Unsupported { .. } => "OAM-PKG0012",
@@ -2928,6 +2931,7 @@ fn empty_tree(root: &oam_pkg::resolve::RootManifest) -> oam_pkg::resolve::Tree {
             dev: false,
             optional: false,
         }],
+        skipped: Vec::new(),
     }
 }
 
@@ -2982,6 +2986,27 @@ fn report_ignored_npmrc_keys(project_dir: &Path, json: bool) {
                 format!(
                     ".npmrc sets {ignored}, which oam does not honour; the request goes out \
                      without it"
+                ),
+            ),
+            json,
+        );
+    }
+}
+
+/// Reports each transitive dependency spec the resolver could not model
+/// (git, tarball, file, alias): the lockfile leaves it out, so the user is
+/// told by name rather than silently given a tree missing a dependency.
+fn report_skipped_resolve(tree: &oam_pkg::resolve::Tree, json: bool) {
+    for skipped in &tree.skipped {
+        render(
+            &Diagnostic::new(
+                "OAM-PKG0024",
+                Severity::Warning,
+                Origin::Install,
+                format!(
+                    "{} depends on {}@{}, which oam cannot resolve ({}); it was left out of \
+                     the lockfile",
+                    skipped.requester, skipped.name, skipped.spec, skipped.reason
                 ),
             ),
             json,
@@ -3359,6 +3384,21 @@ fn add_command(packages: &[String], options: AddSaveOptions<'_>, json: bool) -> 
                     );
                     return ExitCode::FAILURE;
                 }
+                if matches!(spec.kind(), oam_pkg::spec::SpecKind::Alias(_)) {
+                    render(
+                        &Diagnostic::new(
+                            "OAM-PKG0015",
+                            Severity::Error,
+                            Origin::Install,
+                            format!(
+                                "{arg}: alias dependencies are not supported yet (registry \
+                                 versions, ranges and tags only). Nothing was changed."
+                            ),
+                        ),
+                        json,
+                    );
+                    return ExitCode::FAILURE;
+                }
                 requested.push((name.to_owned(), spec.raw_spec().to_owned()));
             }
             Err(e) => {
@@ -3477,7 +3517,10 @@ fn add_command(packages: &[String], options: AddSaveOptions<'_>, json: bool) -> 
     let mut source = oam_pkg::registry::ClientSource::new(&registry, &runtime, 2);
     let tree = match oam_pkg::resolve::resolve(&root, &mut source, &engine_env(), &pins, &explicit)
     {
-        Ok(tree) => tree,
+        Ok(tree) => {
+            report_skipped_resolve(&tree, json);
+            tree
+        }
         Err(e) => {
             let (code, message) = match &e {
                 oam_pkg::resolve::ResolveError::Unsupported { .. } => {
@@ -3846,7 +3889,10 @@ fn update_command(
         // NOTHING is explicit here: an update must not force a version, only
         // re-pick within the ranges. (The pins it drops are what move it.)
         match oam_pkg::resolve::resolve(&root, &mut source, &engine_env(), &pins, &[]) {
-            Ok(tree) => tree,
+            Ok(tree) => {
+                report_skipped_resolve(&tree, json);
+                tree
+            }
             Err(e) => {
                 let (code, message) = match &e {
                     oam_pkg::resolve::ResolveError::Unsupported { .. } => {
@@ -4098,8 +4144,10 @@ fn write_lockfile_from_tree(
     use serde_json::Value;
 
     // Drop every entry the tree no longer holds, so a version that was
-    // replaced does not leave a stale key behind.
-    let keep: std::collections::BTreeSet<String> = tree.keys().into_iter().collect();
+    // replaced does not leave a stale key behind. One `live_keys` pass feeds
+    // both this set and the entry loop below.
+    let live = tree.live_keys();
+    let keep: std::collections::BTreeSet<String> = live.iter().map(|(k, _)| k.clone()).collect();
     let stale: Vec<String> = lock
         .keys()
         .filter(|key| !keep.contains(*key))
@@ -4123,16 +4171,13 @@ fn write_lockfile_from_tree(
     });
     lock.set_value("", &Value::Object(root_entry))?;
 
-    for key in tree.keys() {
+    for (key, index) in &live {
         if key.is_empty() {
             continue;
         }
-        let Some(index) = tree.at_key(&key) else {
-            continue;
-        };
-        let node = &tree.nodes[index];
+        let node = &tree.nodes[*index];
         let written = entry(&EntryInput {
-            key: &key,
+            key,
             manifest: &node.manifest,
             name: Some(&node.name),
             integrity: node.integrity.as_deref(),
@@ -4142,7 +4187,7 @@ fn write_lockfile_from_tree(
             // Every flag is filled in by the reachability pass below.
             flags: EntryFlags::default(),
         });
-        lock.set_value(&key, &Value::Object(written))?;
+        lock.set_value(key, &Value::Object(written))?;
     }
 
     // Now that every entry exists, compute the flags over the finished graph.

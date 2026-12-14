@@ -33,8 +33,10 @@
 //! It does no I/O: like `remove`, the caller reads the documents, calls this,
 //! and writes.
 
-use crate::lockdoc::LockDoc;
-use crate::plan::{lockfile_pins, package_name_of_key};
+use std::collections::BTreeMap;
+
+use crate::lockdoc::{LockDoc, package_name_of_key};
+use crate::plan::lockfile_pins;
 use crate::resolve::Tree;
 
 // ── The change report ───────────────────────────────────────────────────
@@ -129,30 +131,54 @@ pub fn absent(manifest: &crate::manifest::Manifest, names: &[String]) -> Vec<Str
 
 // ── The report ──────────────────────────────────────────────────────────
 
-/// The version `lock` holds for each package name, for the change report.
+/// The version `before` holds for each non-root `packages` key.
 ///
-/// A lockfile can hold two entries for one name at different depths (a nested
-/// duplicate), so the collision has to be resolved rather than reported: the
-/// FIRST key in file order wins, and npm writes a hoisted copy before a nested
-/// one. Comparing every entry would read a duplicate appearing as a change,
-/// which it is not -- and the update that produced it did not move anything.
-fn versions_by_name(lock: &LockDoc) -> std::collections::BTreeMap<String, String> {
-    let mut versions: std::collections::BTreeMap<String, String> =
-        std::collections::BTreeMap::new();
+/// npm's lockfile key order is flat collation, not depth-first: a nested
+/// duplicate's key (`node_modules/a/node_modules/b`) can precede the hoisted
+/// one (`node_modules/b`), so the comparison is keyed by the full key rather
+/// than by name.
+fn versions_by_key(lock: &LockDoc) -> BTreeMap<String, String> {
+    let mut versions: BTreeMap<String, String> = BTreeMap::new();
+    for key in lock.keys() {
+        if key.is_empty() {
+            continue;
+        }
+        let Some(entry) = lock.get(key) else { continue };
+        if let Some(version) = entry.version() {
+            versions.insert(key.to_owned(), version.to_owned());
+        }
+    }
+    versions
+}
+
+/// The shallowest entry `lock` holds for each package name, as
+/// `(depth, version)`; a tie on depth goes to the lexicographically first key.
+///
+/// Used only when the tree has moved a package to a slot the lockfile did not
+/// record under the same key (a hoisted/nested reshuffle): the old version the
+/// report shows is the shallowest copy's. The depth is the count of
+/// `node_modules` segments, so a hoisted copy (`"node_modules/b"`, depth 1)
+/// wins over a nested one (`"node_modules/a/node_modules/b"`, depth 2) even
+/// when the nested key sorts first in the file.
+fn shallowest_by_name(lock: &LockDoc) -> BTreeMap<String, (usize, String)> {
+    let mut entries: Vec<(usize, String, String, String)> = Vec::new();
     for key in lock.keys() {
         let Some(entry) = lock.get(key) else { continue };
         let Some(name) = package_name_of_key(key) else {
             continue;
         };
-        if let Some(version) = entry.version() {
-            // The first key wins: `keys()` is in file order, and npm writes
-            // the hoisted copy before a nested one.
-            versions
-                .entry(name.to_owned())
-                .or_insert_with(|| version.to_owned());
-        }
+        let Some(version) = entry.version() else {
+            continue;
+        };
+        let depth = key.matches("node_modules").count();
+        entries.push((depth, key.to_owned(), name.to_owned(), version.to_owned()));
     }
-    versions
+    entries.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    let mut out: BTreeMap<String, (usize, String)> = BTreeMap::new();
+    for (depth, _key, name, version) in entries {
+        out.entry(name).or_insert((depth, version));
+    }
+    out
 }
 
 /// Compares the lockfile as it was against the tree as it now is, and reports
@@ -161,20 +187,39 @@ fn versions_by_name(lock: &LockDoc) -> std::collections::BTreeMap<String, String
 /// `before` is the lockfile read from disk before the resolve; `tree` is what
 /// the resolver produced. Both are read-only here, so a caller can build the
 /// report before deciding whether to write.
+///
+/// A live node is matched first by its full key, so a nested duplicate is
+/// compared against its own entry and not read as a change just because the
+/// shallowest copy of the name holds a different version. When the key is
+/// new (a copy moved slot), the shallowest old entry for the name decides
+/// whether anything moved at all.
 pub fn changes(before: &LockDoc, tree: &Tree) -> Vec<Changed> {
-    let old = versions_by_name(before);
+    let old_by_key = versions_by_key(before);
+    let old_shallowest_by_name = shallowest_by_name(before);
     let mut changes: Vec<Changed> = Vec::new();
     for index in tree.live() {
         let node = &tree.nodes[index];
         if node.is_root {
             continue;
         }
+        let key = node.key(&tree.nodes);
         let now = node.version.to_string();
-        match old.get(&node.name) {
-            Some(before) if *before == now => {}
-            Some(before) => changes.push(Changed {
+        if old_by_key.get(&key) == Some(&now) {
+            continue;
+        }
+        if let Some(old) = old_by_key.get(&key) {
+            changes.push(Changed {
                 name: node.name.clone(),
-                from: Some(before.clone()),
+                from: Some(old.clone()),
+                to: now,
+            });
+            continue;
+        }
+        match old_shallowest_by_name.get(&node.name) {
+            Some((_, old)) if *old == now => {}
+            Some((_, old)) => changes.push(Changed {
+                name: node.name.clone(),
+                from: Some(old.clone()),
                 to: now,
             }),
             None => changes.push(Changed {
@@ -229,6 +274,7 @@ mod tests {
                 dev: false,
                 optional: false,
             }],
+            skipped: Vec::new(),
         };
         for (name, version) in nodes {
             let index = tree.nodes.len();
@@ -247,6 +293,34 @@ mod tests {
             });
             tree.nodes[0].children.insert((*name).to_owned(), index);
         }
+        tree
+    }
+
+    /// A tree holding both copies of a duplicate: a hoisted `(name, version)`
+    /// at the top and a nested one under `parent` (`parent@1.0.0`).
+    fn duplicate_tree_of(hoisted: (&str, &str), parent: &str, nested: (&str, &str)) -> Tree {
+        use crate::resolve::Node;
+        use crate::semver::Version;
+        use std::collections::BTreeMap;
+        let mut tree = tree_of(&[hoisted, (parent, "1.0.0")]);
+        let parent_index = tree.nodes[0].children[parent];
+        let index = tree.nodes.len();
+        tree.nodes.push(Node {
+            name: nested.0.to_owned(),
+            version: Version::parse(nested.1).unwrap(),
+            manifest: serde_json::Value::Object(serde_json::Map::new()),
+            resolved: None,
+            integrity: None,
+            parent: Some(parent_index),
+            children: BTreeMap::new(),
+            edges_out: BTreeMap::new(),
+            is_root: false,
+            dev: false,
+            optional: false,
+        });
+        tree.nodes[parent_index]
+            .children
+            .insert(nested.0.to_owned(), index);
         tree
     }
 
@@ -366,20 +440,64 @@ mod tests {
         assert!(absent(&parsed, &["typescript".to_owned()]).is_empty());
     }
 
-    /// A nested duplicate does not read as a change: the shallowest version
-    /// is the one compared.
+    /// A nested duplicate does not read as a change: the lockfile's key order
+    /// is flat collation, so the nested key (`node_modules/a/node_modules/b`)
+    /// comes BEFORE the hoisted one (`node_modules/b`). Comparing by name
+    /// would pair the tree's hoisted `b@2` with the nested `b@1` and report a
+    /// phantom change; comparing by full key matches each entry to its own slot.
     #[test]
     fn a_nested_duplicate_is_not_a_change() {
         let before = lock(
             r#"{"lockfileVersion":3,"packages":{
                 "":{"name":"x"},
-                "node_modules/b":{"version":"2.0.0"},
-                "node_modules/a/node_modules/b":{"version":"1.0.0"}}}"#,
+                "node_modules/a/node_modules/b":{"version":"1.0.0"},
+                "node_modules/b":{"version":"2.0.0"}}}"#,
         );
         let tree = tree_of(&[("b", "2.0.0"), ("a", "1.0.0")]);
         assert!(
             changes(&before, &tree).iter().all(|c| c.name != "b"),
             "b's hoisted version is unchanged"
+        );
+    }
+
+    /// Two copies of the same name with DIFFERENT versions, both in the tree
+    /// at the slots the lockfile records, report nothing -- neither is a move.
+    #[test]
+    fn a_nested_duplicate_with_a_different_version_is_not_a_change() {
+        let before = lock(
+            r#"{"lockfileVersion":3,"packages":{
+                "":{"name":"x"},
+                "node_modules/a":{"version":"1.0.0"},
+                "node_modules/a/node_modules/b":{"version":"1.0.0"},
+                "node_modules/b":{"version":"2.0.0"}}}"#,
+        );
+        let tree = duplicate_tree_of(("b", "2.0.0"), "a", ("b", "1.0.0"));
+        assert!(
+            changes(&before, &tree).is_empty(),
+            "both copies stayed in their slots: {:?}",
+            changes(&before, &tree)
+        );
+    }
+
+    /// The nested copy moved to a different version: only the nested slot is
+    /// reported, with its own previous version -- not the hoisted copy's.
+    #[test]
+    fn a_nested_duplicate_that_moved_reports_its_own_previous_version() {
+        let before = lock(
+            r#"{"lockfileVersion":3,"packages":{
+                "":{"name":"x"},
+                "node_modules/a":{"version":"1.0.0"},
+                "node_modules/a/node_modules/b":{"version":"1.0.0"},
+                "node_modules/b":{"version":"2.0.0"}}}"#,
+        );
+        let tree = duplicate_tree_of(("b", "2.0.0"), "a", ("b", "1.5.0"));
+        assert_eq!(
+            changes(&before, &tree),
+            vec![Changed {
+                name: "b".to_owned(),
+                from: Some("1.0.0".to_owned()),
+                to: "1.5.0".to_owned(),
+            }]
         );
     }
 

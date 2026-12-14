@@ -615,7 +615,12 @@ fn from_url(raw_spec: &str) -> Result<SpecKind, SpecError> {
     let invalid = || SpecError::InvalidUrl {
         spec: raw_spec.to_owned(),
     };
-    let parsed = if raw_spec.starts_with("git+file://") {
+    // Case-folded like every other scheme check in this file (`is_url`,
+    // `is_file_spec`, `is_alias_spec`).
+    let git_file = raw_spec
+        .get(..11)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("git+file://"));
+    let parsed = if git_file {
         // A URL cannot hold a Windows path as it stands.
         parse_url(&raw_spec.replace('\\', "/"))
     } else {
@@ -708,6 +713,9 @@ mod tests {
         assert_eq!(kind("user/repo"), "git");
         assert_eq!(kind("github:user/repo#v1"), "git");
         assert_eq!(kind("git+https://example.com/repo.git"), "git");
+        // Scheme checks case-fold like every other URL check in this file.
+        assert_eq!(kind("GIT+FILE:///abs/repo"), "git");
+        assert_eq!(kind("git+file:///abs/repo"), "git");
         assert_eq!(
             kind("git+ssh://git@example.com:user/repo.git#semver:^1"),
             "git"

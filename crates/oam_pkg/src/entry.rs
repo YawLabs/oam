@@ -31,10 +31,17 @@
 //! # `name`
 //!
 //! Written only when it cannot be derived from the key: the root entry always,
-//! an alias (the key's last segment differs from the manifest's `name`), and a
-//! package whose directory name is not its name. A normal
-//! `node_modules/lodash` entry does not repeat `"name": "lodash"` -- npm omits
-//! it, and a lockfile that adds it is one npm rewrites on the next install.
+//! and a key whose directory differs from the manifest's `name` -- an alias
+//! shape, which the resolver refuses today -- writes the real name because
+//! npm's entry format requires it. A normal `node_modules/lodash` entry does
+//! not repeat `"name": "lodash"` -- npm omits it, and a lockfile that adds it
+//! is one npm rewrites on the next install.
+//!
+//! # `peerDependenciesMeta`
+//!
+//! [`optional_peer`] is the single reading of npm's
+//! `peerDependenciesMeta: { name: { optional: true } }` shared by the
+//! resolver and the removal flag walk.
 //!
 //! # Flags
 //!
@@ -239,30 +246,34 @@ fn meta_field(key: &str, value: &Value) -> Option<Value> {
     Some(value.clone())
 }
 
-/// Whether an entry needs an explicit `name`, per npm:
-/// the root always, and otherwise only when the manifest's name differs from
-/// the directory the key names.
+/// Whether an entry needs an explicit `name`, per npm: the root always, and
+/// otherwise only when the manifest's name differs from the directory the key
+/// names -- a key whose directory differs from the manifest's `name` is an
+/// alias shape, which the resolver refuses today, and writes the real name
+/// because npm's entry format requires it.
 fn needs_name(key: &str, name: &str) -> bool {
     if key.is_empty() {
         return true;
     }
-    match directory_name(key) {
+    match crate::lockdoc::package_name_of_key(key) {
         Some(dir) => dir != name,
-        // A key that names no directory (not a node_modules path) cannot supply
-        // the name, so it has to be written.
+        // A key that names no package directory (not a node_modules path)
+        // cannot supply the name, so it has to be written.
         None => true,
     }
 }
 
-/// The package directory a `packages` key names: the last path segment, with a
-/// scope's `@scope/name` kept whole.
-fn directory_name(key: &str) -> Option<&str> {
-    let at = key.rfind("node_modules/")?;
-    let rest = &key[at + "node_modules/".len()..];
-    if rest.is_empty() {
-        return None;
-    }
-    Some(rest)
+/// npm's `peerDependenciesMeta: { name: { optional: true } }`: the single
+/// reading of that shape shared by the resolver and the removal flag walk.
+///
+/// True only when `meta` is an object, `meta[name]` is an object, and its
+/// `optional` is boolean `true`. Anything else is false.
+pub fn optional_peer(meta: Option<&serde_json::Value>, name: &str) -> bool {
+    meta.and_then(serde_json::Value::as_object)
+        .and_then(|map| map.get(name))
+        .and_then(serde_json::Value::as_object)
+        .and_then(|entry| entry.get("optional"))
+        == Some(&Value::Bool(true))
 }
 
 #[cfg(test)]
@@ -342,8 +353,9 @@ mod tests {
         assert!(!entry.contains_key("resolved"));
     }
 
-    /// An alias (`"x": "npm:other@1"`) is keyed by the name it installs under,
-    /// so the manifest's real name must be written or the entry is ambiguous.
+    /// A key whose directory differs from the manifest's `name` is an alias
+    /// shape, which the resolver refuses today; the writer still writes the
+    /// manifest's real name there because npm's entry format requires it.
     #[test]
     fn an_alias_entry_writes_the_real_name() {
         let manifest = json!({ "name": "other", "version": "1.0.0" });
@@ -564,6 +576,47 @@ mod tests {
         let manifest = json!({ "name": "local", "version": "0.0.1" });
         let entry = entry(&input("local", &manifest));
         assert_eq!(entry.get("name").unwrap(), "local");
+    }
+
+    /// `needs_name`: the root always; a nested or scoped key supplies the
+    /// name when its package path matches; anything else needs it written.
+    #[test]
+    fn needs_name_follows_the_keys_package_path() {
+        assert!(needs_name("", "root"));
+        assert!(!needs_name("node_modules/ms", "ms"));
+        assert!(needs_name("node_modules/x", "ms"));
+        assert!(!needs_name("node_modules/@scope/bar", "@scope/bar"));
+        assert!(!needs_name("node_modules/a/node_modules/b", "b"));
+        assert!(!needs_name(
+            "node_modules/a/node_modules/@scope/b",
+            "@scope/b"
+        ));
+        assert!(needs_name("packages/app", "app"));
+        assert!(needs_name("node_modules/.bin", ".bin"));
+    }
+
+    /// `optional_peer`: true only for a boolean `optional: true` in an object
+    /// under the package's name in an object `peerDependenciesMeta`.
+    #[test]
+    fn optional_peer_reads_only_boolean_true() {
+        let meta = json!({
+            "a": { "optional": true },
+            "b": { "optional": false },
+            "c": { "optional": "true" },
+            "d": { "optional": 1 },
+            "e": {},
+            "f": true
+        });
+        assert!(optional_peer(Some(&meta), "a"));
+        assert!(!optional_peer(Some(&meta), "b"));
+        assert!(!optional_peer(Some(&meta), "c"));
+        assert!(!optional_peer(Some(&meta), "d"));
+        assert!(!optional_peer(Some(&meta), "e"));
+        assert!(!optional_peer(Some(&meta), "f"));
+        assert!(!optional_peer(Some(&meta), "absent"));
+        assert!(!optional_peer(Some(&json!(["a"])), "a"));
+        assert!(!optional_peer(Some(&Value::Null), "a"));
+        assert!(!optional_peer(None, "a"));
     }
 
     /// A bundled dependency is marked `inBundle`, which the corpus holds five

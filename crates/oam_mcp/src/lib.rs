@@ -926,6 +926,10 @@ const KNOWN_CODES: &[(&str, &str)] = &[
         "Warning: the project's `.npmrc` sets a key oam does not honour -- a proxy, a client certificate, `strict-ssl`, or a username/password pair. The request goes out without it, so a registry that requires one of those answers 401/403 rather than being reached. The honoured keys are `registry`, `@scope:registry`, `//host/:_authToken` and `//host/:_auth`.",
     ),
     (
+        "OAM-PKG0024",
+        "Warning: a transitive dependency's specifier is one oam cannot resolve yet -- a git repository, a remote tarball, a `file:` path, a workspace, or an `npm:` alias. The message names the package that asked for it and the spec. The dependency was left out of the lockfile; nothing else was skipped.",
+    ),
+    (
         "OAM-NATIVE0001",
         "Thrown as an Error's `code` at require() time, not an ODIF diagnostic: native .node addons are disabled by default, because a Node-built addon can deadlock the OS loader inside oam. Set OAM_ENABLE_NATIVE_ADDONS=1 to opt in to oam's N-API support (alpha). Catchable, so `try { require(native) } catch { /* JS fallback */ }` keeps working.",
     ),
