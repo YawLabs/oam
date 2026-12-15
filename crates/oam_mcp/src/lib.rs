@@ -879,7 +879,7 @@ const KNOWN_CODES: &[(&str, &str)] = &[
     ),
     (
         "OAM-PKG0012",
-        "`oam remove` refused: the project holds a shape the removal transform does not model -- a workspace, a `file:` link dependency, a lockfile entry that is not a node_modules path, or a lockfile with no root entry. The message names the shape. Nothing was changed, because a workspace member and an orphan are indistinguishable to the reachability walk, and guessing would delete a member.",
+        "`oam remove` refused: the project holds a shape the removal transform does not model -- a workspace, a `file:` link dependency, a lockfile entry that is not a node_modules path, or a lockfile with no root entry. Also raised by `oam add` and `oam update` (and a resolving `oam install`) when package.json declares `workspaces`, which the resolver does not model. The message names the shape. Nothing was changed, because a workspace member and an orphan are indistinguishable to the reachability walk, and guessing would delete a member.",
     ),
     (
         "OAM-PKG0013",
@@ -891,7 +891,7 @@ const KNOWN_CODES: &[(&str, &str)] = &[
     ),
     (
         "OAM-PKG0015",
-        "`oam add` was given a dependency spec oam cannot resolve yet: a git repository, a remote tarball, a `file:` path, a workspace, or a name that is not a valid package name. The message names the kind. Registry versions, ranges and tags work. Nothing was changed.",
+        "`oam add` was given a dependency spec oam cannot resolve yet: a git repository, a remote tarball, a `file:` path, an `npm:` alias, a `workspace:` spec, or a name that is not a valid package name. `oam add`, `oam update`, and a resolving `oam install` raise it for a top-level dependency too. The message names the kind. Registry versions, ranges and tags work. Nothing was changed.",
     ),
     (
         "OAM-PKG0016",
@@ -928,6 +928,10 @@ const KNOWN_CODES: &[(&str, &str)] = &[
     (
         "OAM-PKG0024",
         "Warning: a transitive dependency's specifier is one oam cannot resolve yet -- a git repository, a remote tarball, a `file:` path, a workspace, or an `npm:` alias. The message names the package that asked for it and the spec. The dependency was left out of the lockfile; nothing else was skipped.",
+    ),
+    (
+        "OAM-PKG0025",
+        "The project's `.npmrc` has a value oam refuses: a `registry=` or `@scope:registry=` that is not an absolute http(s) URL, or a credential key (`_authToken` / `_auth`) with no `//host/` scope. Nothing was changed and no request was sent, because falling back to the public registry on a typo would send the request, and no credential, to the wrong host. A bad `registry=` in the USER `~/.npmrc` is only a warning (OAM-PKG0023).",
     ),
     (
         "OAM-NATIVE0001",
@@ -1313,6 +1317,11 @@ mod tests {
         let pkg0024 = explain_code("OAM-PKG0024");
         assert!(pkg0024.contains("transitive"), "{pkg0024}");
         assert!(pkg0024.contains("left out of the lockfile"), "{pkg0024}");
+        let pkg0025 = explain_code("OAM-PKG0025");
+        assert!(pkg0025.contains(".npmrc"), "{pkg0025}");
+        assert!(pkg0025.contains("no request was sent"), "{pkg0025}");
+        let pkg0015 = explain_code("OAM-PKG0015");
+        assert!(pkg0015.contains("`npm:` alias"), "{pkg0015}");
         for code in [
             "OAM-TS0002",
             "OAM-TS0005",
