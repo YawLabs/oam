@@ -851,6 +851,22 @@ mod tests {
         assert!(parse_iso_seconds("2020-02-29").is_some(), "leap year");
         assert_eq!(parse_iso_seconds("2020-01-01T00:00:00-24:00"), None);
         assert_eq!(parse_iso_seconds("2020-01-01T00:00:00+02:60"), None);
+        // A bare-hour offset (`+HH`/`-HH`) means zero minutes, so it shifts
+        // exactly like the `:00` form.
+        assert_eq!(parse_iso_seconds("1970-01-01T02:00:00+02"), Some(0));
+        assert_eq!(parse_iso_seconds("1969-12-31T19:00:00-05"), Some(0));
+        // A malformed zone is rejected: nothing after the sign, or more than
+        // two hour digits.
+        assert_eq!(parse_iso_seconds("2020-01-01T00:00:00+"), None);
+        assert_eq!(parse_iso_seconds("2020-01-01T00:00:00+123:00"), None);
+        // A one-digit minute field is accepted and read as that many minutes:
+        // 2020-01-01T00:00:00Z is 1577836800, and +02:05 is 7500 s ahead.
+        assert_eq!(
+            parse_iso_seconds("2020-01-01T00:00:00+02:5"),
+            Some(1_577_836_800 - 7_500)
+        );
+        assert_eq!(parse_zone("+123:00"), None);
+        assert_eq!(parse_zone("+"), None);
         // A date alone is still midnight UTC.
         assert_eq!(parse_iso_seconds("1970-01-01"), Some(0));
     }

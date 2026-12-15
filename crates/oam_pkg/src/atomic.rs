@@ -368,6 +368,43 @@ mod tests {
         fs::remove_file(&in_flight).unwrap();
     }
 
+    // A direct call to the rename step: the temporary replaces an existing
+    // target and is gone afterwards.
+    #[test]
+    fn rename_over_replaces_an_existing_file() {
+        let scratch = Scratch::new("rename-over");
+        let temp = scratch.0.join("temp.tmp");
+        let target = scratch.0.join("package.json");
+        fs::write(&temp, b"new").unwrap();
+        fs::write(&target, b"old").unwrap();
+        rename_over(&temp, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert!(!temp.exists());
+    }
+
+    // A target held open for a moment must not fail the rename: the retry
+    // loop outlasts the brief sharing violation and then succeeds.
+    #[cfg(windows)]
+    #[test]
+    fn rename_over_retries_while_the_target_is_held_open() {
+        let scratch = Scratch::new("sharing");
+        let temp = scratch.0.join("temp.tmp");
+        let target = scratch.0.join("package.json");
+        fs::write(&temp, b"new").unwrap();
+        fs::write(&target, b"old").unwrap();
+        // `File::open` on Windows does not share delete access, so a rename
+        // over the target is refused while the handle is alive.
+        let handle = fs::File::open(&target).unwrap();
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(40));
+            drop(handle);
+        });
+        rename_over(&temp, &target).expect("the retry outlasts the open handle");
+        releaser.join().unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert!(!temp.exists());
+    }
+
     #[test]
     fn a_bare_file_name_writes_into_the_current_directory_form() {
         // `parent()` of a bare name is the empty path; it must be read as

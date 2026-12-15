@@ -1299,6 +1299,46 @@ mod tests {
         );
     }
 
+    /// A bad SCOPED registry key in a lenient (user) parse is skipped and
+    /// reported like a bad `registry=`: the scope entry is removed so the
+    /// scope falls back to the default registry, the key is named in
+    /// `invalid_keys` and NOT in `ignored_keys`, and a later good entry for
+    /// the same scope still wins.
+    #[test]
+    fn a_bad_scoped_registry_is_skipped_leniently() {
+        let npmrc = Npmrc::parse_lenient(
+            "registry=https://good.example.test\n@acme:registry=not-a-url\n",
+            &no_env,
+        )
+        .expect("a bad scoped registry is tolerated in a lenient parse");
+        assert_eq!(npmrc.registry(), Some("https://good.example.test"));
+        assert_eq!(
+            npmrc.registry_for("@acme/x"),
+            Some("https://good.example.test"),
+            "the bad scope entry is removed, so the scope falls back to the default"
+        );
+        assert_eq!(npmrc.invalid_keys(), ["@acme:registry"]);
+        assert!(
+            !npmrc.ignored_keys().contains(&"@acme:registry".to_string()),
+            "an invalid value is reported separately from an unsupported key: {:?}",
+            npmrc.ignored_keys()
+        );
+
+        // A later good entry for the same scope wins over the bad one.
+        let npmrc = Npmrc::parse_lenient(
+            "registry=https://good.example.test\n\
+             @acme:registry=not-a-url\n\
+             @acme:registry=https://private.example.test\n",
+            &no_env,
+        )
+        .expect("a later good scoped registry wins");
+        assert_eq!(
+            npmrc.registry_for("@acme/x"),
+            Some("https://private.example.test")
+        );
+        assert_eq!(npmrc.invalid_keys(), ["@acme:registry"]);
+    }
+
     /// One shared registry-URL rule: `http://a` is a valid base, hostless and
     /// query/fragment forms are refused.
     #[test]

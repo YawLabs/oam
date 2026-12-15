@@ -1833,6 +1833,150 @@ mod tests {
         assert!(a < nested, "a parent precedes its nested child");
     }
 
+    /// `live_keys` pairs each key with the index of the node that holds it,
+    /// in the same depth-then-key order `keys()` returns, and every index is
+    /// live -- the writer iterates this pairing rather than looking keys up
+    /// one by one.
+    #[test]
+    fn live_keys_pairs_each_key_with_its_live_node() {
+        let mut src = source(&[
+            ("a", &[("1.0.0", &[("b", "^1.0.0")])]),
+            ("b", &[("1.0.0", &[]), ("2.0.0", &[])]),
+        ]);
+        let tree = resolve(
+            &root(&[("a", "^1.0.0"), ("b", "^2.0.0")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[],
+            &[],
+        )
+        .unwrap();
+        let live = tree.live();
+        let pairs = tree.live_keys();
+        assert_eq!(
+            pairs.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(),
+            tree.keys(),
+            "same order as keys()"
+        );
+        for (key, index) in &pairs {
+            assert!(live.contains(index), "{key} points at a live node");
+            assert_eq!(
+                &tree.nodes[*index].key(&tree.nodes),
+                key,
+                "the index is the node that holds the key"
+            );
+        }
+    }
+
+    /// `can_replace` skips an edge from a DESCENDANT of the node being
+    /// replaced -- that descendant only exists because of the node, so it is
+    /// inside the replacement set -- while an edge from the root still has
+    /// to be satisfied.
+    #[test]
+    fn can_replace_skips_an_edge_from_a_descendant() {
+        let mut src = MapSource::new();
+        let mut resolver = Resolver {
+            tree: Tree {
+                nodes: vec![
+                    Node {
+                        name: "root".to_owned(),
+                        version: Version::parse("1.0.0").unwrap(),
+                        manifest: Value::Object(serde_json::Map::new()),
+                        resolved: None,
+                        integrity: None,
+                        parent: None,
+                        children: BTreeMap::new(),
+                        edges_out: BTreeMap::new(),
+                        is_root: true,
+                        dev: false,
+                        optional: false,
+                    },
+                    Node {
+                        name: "b".to_owned(),
+                        version: Version::parse("1.0.0").unwrap(),
+                        manifest: json!({"name": "b"}),
+                        resolved: None,
+                        integrity: None,
+                        parent: Some(0),
+                        children: BTreeMap::new(),
+                        edges_out: BTreeMap::new(),
+                        is_root: false,
+                        dev: false,
+                        optional: false,
+                    },
+                    Node {
+                        name: "c".to_owned(),
+                        version: Version::parse("1.0.0").unwrap(),
+                        manifest: json!({"name": "c"}),
+                        resolved: None,
+                        integrity: None,
+                        parent: Some(1),
+                        children: BTreeMap::new(),
+                        edges_out: BTreeMap::from([(
+                            "b".to_owned(),
+                            Edge {
+                                name: "b".to_owned(),
+                                spec: "^1.0.0".to_owned(),
+                                range: Some(Range::parse("^1.0.0").unwrap()),
+                                kind: EdgeKind::Prod,
+                                to: Some(1),
+                                from: 2,
+                            },
+                        )]),
+                        is_root: false,
+                        dev: false,
+                        optional: false,
+                    },
+                ],
+                skipped: Vec::new(),
+            },
+            source: &mut src,
+            env: EngineEnv::none(),
+            existing: BTreeSet::new(),
+            explicit: BTreeSet::new(),
+            given_up: BTreeSet::new(),
+            skipped: Vec::new(),
+        };
+        resolver.tree.nodes[0].children.insert("b".to_owned(), 1);
+        resolver.tree.nodes[1].children.insert("c".to_owned(), 2);
+        let dep = Node {
+            name: "b".to_owned(),
+            version: Version::parse("2.0.0").unwrap(),
+            manifest: json!({"name": "b"}),
+            resolved: None,
+            integrity: None,
+            parent: None,
+            children: BTreeMap::new(),
+            edges_out: BTreeMap::new(),
+            is_root: false,
+            dev: false,
+            optional: false,
+        };
+        // c (a descendant of b) depends on b@^1; replacing b with 2.0.0 does
+        // not have to satisfy c's edge -- it is inside the replacement set.
+        assert!(
+            resolver.can_replace(1, &dep),
+            "an edge from a descendant is skipped"
+        );
+        // An edge from the ROOT into b still blocks a replacement it does
+        // not satisfy: the root is not a descendant of b.
+        resolver.tree.nodes[0].edges_out.insert(
+            "b".to_owned(),
+            Edge {
+                name: "b".to_owned(),
+                spec: "^1.0.0".to_owned(),
+                range: Some(Range::parse("^1.0.0").unwrap()),
+                kind: EdgeKind::Prod,
+                to: Some(1),
+                from: 0,
+            },
+        );
+        assert!(
+            !resolver.can_replace(1, &dep),
+            "an edge from the root is outside the replacement set"
+        );
+    }
+
     /// A package that depends on a different version of itself resolves: the
     /// nested copy is placed rather than the resolver looping forever.
     #[test]

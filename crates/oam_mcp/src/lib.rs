@@ -1307,6 +1307,12 @@ mod tests {
         assert!(explain_code("OAM-TS2322").contains("TS2322"));
         assert!(explain_code("OAM-NOPE").contains("unknown code"));
         assert!(!explain_code("OAM-NOPE").contains("reserved"));
+        let pkg0023 = explain_code("OAM-PKG0023");
+        assert!(pkg0023.contains("registry"), "{pkg0023}");
+        assert!(pkg0023.contains("not a usable registry URL"), "{pkg0023}");
+        let pkg0024 = explain_code("OAM-PKG0024");
+        assert!(pkg0024.contains("transitive"), "{pkg0024}");
+        assert!(pkg0024.contains("left out of the lockfile"), "{pkg0024}");
         for code in [
             "OAM-TS0002",
             "OAM-TS0005",

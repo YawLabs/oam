@@ -1546,6 +1546,10 @@ mod tests {
         // JS parses the u64 max literal as a double: 18446744073709552000.
         assert_eq!(js("18446744073709551615"), "18446744073709552000");
         assert_eq!(js("9007199254740993"), "9007199254740992");
+        // Large negative integers go through the double too, exactly as JS's
+        // Number::toString spells them.
+        assert_eq!(js("-9223372036854775808"), "-9223372036854776000");
+        assert_eq!(js("-9007199254740993"), "-9007199254740992");
         assert_eq!(js("1.0"), "1");
         assert_eq!(js("-0.0"), "0");
         assert_eq!(js("1.5"), "1.5");

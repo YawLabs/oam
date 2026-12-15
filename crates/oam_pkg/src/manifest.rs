@@ -639,6 +639,22 @@ mod tests {
         );
     }
 
+    // `remove_dep_everywhere` checks all four sections, not only the one
+    // holding the name: a present non-object `peerDependencies` is refused by
+    // its own name (the last kind in `DepKind::ALL`) and nothing changes.
+    #[test]
+    fn remove_dep_everywhere_refuses_a_non_object_peer_section() {
+        let source = "{\"name\":\"x\",\"peerDependencies\":[\"y\"]}";
+        let mut manifest = Manifest::parse(source.as_bytes()).unwrap();
+        match manifest.remove_dep_everywhere("y") {
+            Err(ManifestError::SectionNotAnObject { section }) => {
+                assert_eq!(section, "peerDependencies");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(text(&manifest), source);
+    }
+
     #[test]
     fn empty_and_one_line_manifests() {
         let mut manifest = Manifest::parse(b"{}").unwrap();
