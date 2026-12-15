@@ -24,6 +24,141 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
 
 ## [Unreleased]
 
+### Fixed
+
+**Package commands (`oam add`, `oam install`, `oam update`)**
+
+- **A bad project `.npmrc` fails the command instead of silently using the public registry
+  (`OAM-PKG0025`).** `build_registry` and `report_ignored_npmrc_keys` both called
+  `Npmrc::layered(...).unwrap_or_default()`, so a strict failure -- a project `registry=` or
+  `@scope:registry=` that is not a usable URL, or a hostless `_authToken` / `_auth` in
+  either file -- fell back to `https://registry.npmjs.org` with no diagnostic. The layered
+  `.npmrc` is now read through a new `load_npmrc`, which renders `OAM-PKG0025` and fails the
+  command: nothing is written and no request is sent. `oam install` reads it before deciding
+  the lockfile is current, so a bad `.npmrc` fails even an install whose lockfile needs no
+  resolving.
+- **A transitive dependency whose spec oam cannot resolve is warned about (`OAM-PKG0024`)
+  instead of silently dropped.** The resolver records every transitive git, remote-tarball,
+  `file:`, `workspace:` or `npm:` alias spec it skips in a new `Tree::skipped` list (sorted
+  and deduplicated), and `oam add`, `oam update` and a resolving `oam install` warn once per
+  skipped edge with the requester, dependency, spec and reason; the dependency is left out
+  of the lockfile. `--json` emits one ODIF JSONL line per skipped spec. A root-level spec of
+  the same shape is still refused outright (`OAM-PKG0015`; `OAM-PKG0012` for `workspaces`).
+- **`oam add` refuses an `npm:` alias spec while parsing the arguments (`OAM-PKG0015`).**
+  It used to pass the `is_registry` filter and fail later inside the resolver, after the
+  lockfile had been read and the registry client built; the refusal now happens before
+  either.
+
+**`.npmrc`**
+
+- **A bad `registry=` / `@scope:registry=` in the USER `~/.npmrc` is skipped and warned, not
+  fatal (`OAM-PKG0023`).** The user file is parsed leniently: a registry value that is not
+  usable drops that entry (a scope falls back to the default registry) and is reported by
+  key with its own wording, `".npmrc sets {key} to a value that is not a usable registry
+  URL; that entry was skipped"`, distinct from the "key oam does not honour" warning. The
+  project file stays strict (above); a hostless credential in either file still fails with
+  `OAM-PKG0025`.
+- **A `.npmrc` that is not valid UTF-8 is read lossily instead of silently ignored.**
+  Non-UTF-8 bytes (a Latin-1 comment is common in `~/.npmrc`) made `read_to_string` fail,
+  dropping the whole file and its registry and credentials; the bytes are now decoded with
+  replacement, and the registry and tokens around a bad byte still read.
+- **`${VAR}` expansion in `.npmrc` matches npm 11 again.** Backslash parity is honoured
+  (`\${TOKEN}` stays the literal `${TOKEN}`; `\\${TOKEN}` expands to `\` plus the value), and
+  a malformed `${` (unclosed, empty name, `${?}`) is literal text the scan moves past, so an
+  inner `${TOKEN}` later in the same value still expands. Previously the scan stopped at
+  the first malformed `${` and left the rest of the value unexpanded.
+- **An empty hostless `_authToken=` / `_auth=` is refused** (no host to scope it to). The
+  host check now runs before the empty-value short-circuit; a host-scoped empty value
+  (`//host/:_authToken=`) is still no credential.
+- **`@scope:registry` lookup is case-insensitive**, so `@ACME:registry=` applies to
+  `@Acme/cli` (keys were already stored lowercased; only the lookup was case-sensitive).
+- **On Windows the user `.npmrc` is `~/.npmrc` only, as for npm: `XDG_CONFIG_HOME` is
+  ignored there**, with the home directory from `HOME` then `USERPROFILE`. Unix is
+  unchanged: an absolute `XDG_CONFIG_HOME` gives `$XDG_CONFIG_HOME/npm/npmrc` first.
+- **One registry-URL rule is shared by `.npmrc` and the registry client.** A base URL with
+  a query or fragment (`https://h?x=1`, `https://h#f`) is now refused in both -- `.npmrc`
+  as a bad value, `Registry::new` (the CLI's `OAM-PKG0016`, covering `--registry`) with
+  "a registry URL cannot carry a query or fragment" -- since a packument path appended to
+  either would change the URL's meaning. Previously neither refused it.
+
+**Registry client**
+
+- **A transient HTTP status honours `Retry-After`.** On a retryable status (5xx, 408, 429)
+  a `Retry-After` header in whole seconds replaces the fixed 500 ms pause: the wait is the
+  header's seconds, capped at 30 s, with `0` becoming a 50 ms floor so it cannot hot-loop.
+  An HTTP-date, a negative or non-numeric value, or no header falls back to 500 ms.
+- **The packument path follows the spec parser's package-name rule and URL escaping.** A
+  legacy name npm allows (`a*b`, `*`) is now requestable: the spec parser already accepted
+  it, and `escape_name` used to refuse it under a narrower hand-written character set.
+  Names the parser blocks (a leading `.`, `-` or `_`, `node_modules`, `favicon.ico`) are
+  refused there; the registry path uses `spec::registry_path`, so a scoped name still
+  escapes the scope's `/` as `%2f`.
+
+**Resolver, lockfile and filesystem**
+
+- **The highest satisfying lockfile pin is reused, by semver order.** When the lockfile
+  holds more than one satisfying version for a name (nested duplicates), the newest version
+  wins instead of the lexicographically first text: for `^1.0.0`, pins `1.3.0` and `1.30.0`
+  now reuse `1.30.0`, not `1.3.0`.
+- **Replacing a node ignores edges from its own descendants.** In `can_replace`, an edge
+  into the node being replaced from a node that only exists because of it is inside the
+  replacement set and no longer blocks the replacement; an edge from outside it (the root)
+  still blocks.
+- **An optional peer given up on earlier is retried when the tree changes shape.** Any
+  placement that inserts or replaces a node clears the resolver's give-up set, so a peer
+  that could not be placed is retried against the new tree; a placement that only re-points
+  an edge at an existing node does not clear it.
+- **`oam update` no longer reports phantom changes when a nested duplicate is in another
+  slot.** The change report compares each live node at its own `packages` key, falling back
+  to the shallowest old entry for the name only when the key is new. A lockfile where
+  `node_modules/a/node_modules/b` sorts before `node_modules/b` used to report a change (and
+  rewrite and reinstall) for a move that changed nothing; a nested copy that did move now
+  reports its own previous version, not the hoisted copy's.
+- **`oam remove` validates lockfile keys with the installer's package-key rule.** A key
+  that merely contains `node_modules/` is no longer accepted: `xnode_modules/y`,
+  `node_modules/../node_modules/x` and `node_modules/.bin` are refused (`OAM-PKG0012`,
+  nothing changed). Lockfile pins use the same strict rule, so a malformed key's version is
+  not reused as a pin.
+- **`oam remove` refuses a non-object dependency section before editing anything.** The
+  lockfile root entry's four dependency sections and `package.json`'s four dependency maps
+  are validated as objects up front (`OAM-PKG0012`), so `"dependencies": ["x"]` in either is
+  an error even when the removed name is not in that section.
+- **On Windows, a rename over a file another process briefly holds open is retried.** The
+  atomic write retries the rename up to 8 attempts, pausing 10 ms longer each time (10 ms,
+  20 ms, ... up to 70 ms), instead of failing at once, on `PermissionDenied` /
+  `ERROR_SHARING_VIOLATION`.
+- **A full window of stale temporary names no longer blocks a write.** When all 16
+  temporary names for a file are taken, temporaries left by this pid for the same target
+  and older than 60 s are swept and the window tried again; a fresh same-process temporary
+  in flight and other pids' or other targets' files are left alone.
+- **Numbers rebuilt into a lockfile entry are formatted as JavaScript writes them.** Every
+  number goes through `f64` as `JSON.stringify` does, so an integer above 2^53 in a copied
+  packument field is rounded when written (`18446744073709551615` ->
+  `18446744073709552000`); numbers in untouched files keep their raw text.
+
+**MCP and docs**
+
+- **`oam_explain` covers the new codes and the updated ones.** `OAM-PKG0024` and
+  `OAM-PKG0025` have explanations; `OAM-PKG0012` now names `oam add`, `oam update` and a
+  resolving `oam install` for `workspaces`; `OAM-PKG0015` names `npm:` aliases,
+  `workspace:` specs and the commands that raise it; and `OAM-PKG0023` covers the invalid
+  user-registry warning.
+- **`docs/cli-reference.md`** records the `npm:` alias refusal (`OAM-PKG0015`), the workspace
+  refusal code (`OAM-PKG0012`, not `0015`), the `.npmrc` user-file location on Unix and
+  Windows, the invalid-user-registry warning, `OAM-PKG0025`, and the `OAM-PKG0024` /
+  `OAM-PKG0015` split for transitive and root specs.
+
+**`oam_pkg` library API (no CLI path)**
+
+- `pick`'s `before` cutoff parses ISO-8601 timezone offsets (`+HH:MM`, `-HH:MM`, and bare
+  `+HH`/`-HH`), and rejects impossible dates (`2020-02-31`) and out-of-range or malformed
+  zones instead of rolling them over. No `oam` command passes a `before` cutoff today.
+- `save_spec` refuses `npm:` aliases as unsupported, like git/remote/file specs; a
+  `git+file://` scheme is matched case-insensitively before Windows backslash normalisation.
+- `LockDoc::sync_root_identity` and `Npmrc::has_credentials` were removed (no callers in the
+  workspace); `Tree::skipped` / `resolve::Skipped`, `Tree::live_keys`, `entry::optional_peer`
+  and `Npmrc::invalid_keys` were added.
+
 ## [0.24.0] - 2026-12-10
 
 ### Added
@@ -90,6 +225,21 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
   2) rather than silently meaning something new: the alias shipped in v0.21.1, so the word
   changes meaning three minor releases later. `oam update --dry-run` keeps the npm meaning
   (report the dependency changes it would make).
+- **The default V8 heap cap is 8 GiB (8192 MB), where Node's is 4 GiB.** `DEFAULT_HEAP_MB`
+  went 4096 -> 8192 (`crates/oam_engine/src/lib.rs:346`), so a process with `OAM_MAX_HEAP_MB`
+  unset and no applicable cgroup limit starts with `heap_size_limit` 8690597888 bytes (Node:
+  4395630592). It is a deliberate divergence for memory-hungry build and code-generation
+  workloads, and the cap is per isolate: a higher cap does not commit memory (startup RSS
+  measured flat at ~35 MB), but a program that fills the heap can grow RSS toward the cap,
+  and a process running N workers can reach N times it -- set `OAM_MAX_HEAP_MB` to a
+  per-isolate figure when running many. The Linux cgroup rule is unchanged in shape, with
+  its band now 128..8192 MB (a 512 MiB limit still derives 384 MB; a limit whose 75% is at
+  or above 8192 MB leaves the default in place, and one below 128 MB is declined).
+  `--max-old-space-size` and `OAM_MAX_HEAP_MB` still move the cap either way. The
+  default-source OOM label is now `default 8 GiB (node defaults to 4 GiB)`, and the
+  `OAM-RT-OOM` explanation, `docs/cli-reference.md` (`OAM_MAX_HEAP_MB`) and
+  `docs/node-divergences.md` section 5a say the same. *(Documented late -- shipped in
+  0.24.0; the heading was promoted before this commit landed.)*
 
 ### Removed
 
@@ -113,6 +263,104 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
   surviving package -- could not go through it. A new `LockDoc::set_value` accepts the root
   key and replaces an existing entry; the package commands use it. Found while wiring `oam
   update`; `oam add` and non-frozen `oam install` hit the same wall.
+- **`oam add foo` picks the newest satisfying version instead of keeping a satisfying
+  lockfile pin.** An explicit root request now skips the lockfile-pin reuse in the resolver
+  (npm's `explicitRequest`; `crates/oam_pkg/src/resolve.rs:1080-1090`), so naming a package
+  re-picks it from the registry. `oam update` passes no explicit names and keeps its
+  churn-avoiding pin reuse, and a transitive edge on the same name still keeps its pin.
+  *(Documented late -- shipped in 0.24.0.)*
+- **`oam install` reports ignored `.npmrc` keys (`OAM-PKG0023`) even when the lockfile is
+  already current.** The warning used to be rendered inside the registry build, which a
+  lockfile-current `oam install` returns before reaching -- though the tarball fetch still
+  went out without the `.npmrc`'s `proxy`/TLS settings. It now comes from
+  `report_ignored_npmrc_keys` (`crates/oam_cli/src/main.rs:2973`), called once at the top of
+  `oam install` and before the registry build in `oam add` and `oam update`. The message is
+  unchanged: `.npmrc sets {key}, which oam does not honour; the request goes out without
+  it`. *(Documented late -- shipped in 0.24.0.)*
+- **A dependency moved between dependency maps in `package.json` is reported as missing
+  from the map it moved to.** `lockfile_is_current` now checks every map's manifest side
+  before its root-extras pass (`crates/oam_pkg/src/plan.rs:123,164`), so moving a dependency
+  from `dependencies` to `devDependencies` says `{name} is in package.json's devDependencies
+  but not in the lockfile's root` instead of the false `{name} is in the lockfile's root
+  dependencies but no longer in package.json`. *(Documented late -- shipped in 0.24.0.)*
+- **A `funding` object in a package manifest is written whole into the lockfile entry.**
+  `oam_pkg::entry::meta_field` (`crates/oam_pkg/src/entry.rs:219-238`) now reduces only a
+  `license` object to its `type` string, as npm's `metaFieldFromPkg` does; any other meta
+  object with a `type` was being collapsed too, so `funding: {"type": "opencollective",
+  "url": ...}` was written into `package-lock.json` as `"opencollective"` (and a
+  `{"type": "github", ...}` as `"github"`). *(Documented late -- shipped in 0.24.0.)*
+- **A bare top-level `_authToken` / `_auth` in `.npmrc` is refused instead of silently
+  dropped.** `oam_pkg::npmrc::credential_of` (`crates/oam_pkg/src/npmrc.rs:511-548`) now
+  reports `NpmrcError::CredentialWithoutHost` for a credential key with no
+  `//<host>/` scope (as npm 9+ refuses it), with a fix-it hint: `.npmrc has a credential
+  key {key:?} with no host to scope it to; scope it to a registry as
+  //<registry-host>/:_authToken`. An empty bare value is still "no credential". At v0.24.0
+  the CLI's layered-`.npmrc` read swallows parse errors (fixed after 0.24.0, see the
+  `[Unreleased]` `OAM-PKG0025` entry), so this refusal is observable through the `oam_pkg`
+  library API. *(Documented late -- shipped in 0.24.0.)*
+- **The package-manager test suite runs, and a large-input robustness test finishes.**
+  `oam_pkg` had landed with its tests unexecuted; making them pass surfaced the code bugs
+  above and a set of fixture fixes. `[profile.dev.package.oam_pkg] opt-level = 1` is set
+  so `tests/robustness.rs`'s 120k-char inputs finish in ~2.5 minutes instead of over 10.
+  The semver regex engine reuses its scratch vectors across start positions and tries an
+  anchored (`^`) pattern only at position 0, with results pinned JS-exact by a unit test
+  (performance only). *(Documented late -- shipped in 0.24.0.)*
+
+**Test harness and conformance**
+
+- **`scripts/ci-local.sh`'s cargo-test hang ceiling is 60 minutes, not 15.** Raised to 30
+  minutes and then to 60 minutes the same day as the e2e suite grew;
+  `bounded_cargo_test` uses `timeout`/`gtimeout -k 30 3600`, and the header and both exit
+  124 messages say "60-min hang ceiling". *(Documented late -- shipped in 0.24.0.)*
+- **No cargo target may carry a name Windows UAC treats as an installer.**
+  `no_target_name_trips_windows_installer_detection`
+  (`crates/oam_cli/tests/target_names.rs:76`) fails on any test, bench, example or bin
+  target name containing `install`, `setup`, `update` or `patch` (case-insensitive),
+  because UAC refuses to launch an unmanifested exe with such a name (os error 740).
+  `oam_loader/tests/install_live_registry.rs` was renamed to
+  `tarball_cache_live_registry.rs`. *(Documented late -- shipped in 0.24.0.)*
+- **Node-suite receipts redact the child pid: `[process N]` becomes `[process <pid>]`.**
+  `xtask/src/node_suite.rs`'s `redact_pids` (`:787`, applied to both streams through
+  `redact_for_receipt` `:715`) rewrites node's `[process ${child.pid}]` tag. Without it a
+  failing child put a fresh pid into `CONFORMANCE-NODE.md` and
+  `conformance/node-suite-scorecard.json` on every run, so the receipt writer saw a change
+  every time and `ci-local.sh`'s `step_passed` withheld step 9's ledger mark, forcing the
+  node-suite step to re-run on every gate and release. *(Documented late -- shipped in
+  0.24.0.)*
+- **Conformance case 690 asserts only its 5 non-busy cells; its 15 busy cells are
+  characterized in `conformance/host-answers.json`.** A busy-waiting cell is decided by a
+  race between its busy window and a V8 GC task the busy-wait's own allocation posts, so
+  under the differential's parallelism it answered outside the host's measured set on node
+  and oam alike (measured: 31 of 64 runs non-zero across 9 busy cells on win32-arm64, 16
+  concurrent copies of the case; four levers tried and none decides the cell). The xtask
+  guard now pins the split (the matrix must keep at least one non-busy cell; each host
+  row's `arm`/`armBusy`/`bodyBusy` must equal the matrix), and
+  `docs/node-divergences.md` #69 records the mechanism and measurements.
+  *(Documented late -- shipped in 0.24.0.)*
+- **`docs/published-urls.txt` allows the five test-only hosts the `oam_pkg` fixtures
+  introduced:** `bitbucket.org` and `www.gitlab.com` (`oam_pkg` spec/hosted.rs tests), `r`,
+  `f` and `fund` (`oam_pkg` lockdoc.rs fixtures); none is a URL the binary can print.
+  *(Documented late -- shipped in 0.24.0.)*
+- **Unsafe-budget baseline:** `conformance/unsafe-budget.json` adds `oam_pkg: 0` and
+  `oam_test_registry: 0`; no existing count moves. *(Documented late -- shipped in 0.24.0.)*
+- **`oam_test_registry` stops a stalled reply mid-stream at 64 KiB granularity.** Each
+  write syscall is capped at `WRITE_CHUNK` (`crates/oam_test_registry/src/http.rs:87,194`)
+  so the test registry's shutdown flag is re-checked between chunks; test harness only.
+  *(Documented late -- shipped in 0.24.0.)*
+- **Release-gate flaky tests were fixed at the measurement, not the product:** the
+  `oam_ts` daemon poll loop is extracted as a private `wait_for_exit(wait, alive, kill)`
+  seam with probe and kill injected (`crates/oam_ts/src/daemon.rs:975`; the loop was
+  always correct -- the old test timed a `tasklist`/`ps` spawn); the undici
+  factory-timeout case reads `early` off the abort reason (`e.message !== 'total budget'`)
+  and the undici clock and drip rows use named margins (`FAST_ANSWER_MS` 250, servers that
+  never answer, `DRIP_GAP_MS` 50 / `DRIP_CHUNKS` 8 / `DRIP_TIMEOUT_MS` 200) in
+  `crates/oam_cli/tests/e2e.rs`; case 150's trickle margins are named constants
+  (`TRICKLE_GAP_MS` 20, `TRICKLE_CHUNKS` 64, `TRICKLE_TIMEOUT_MS` 1000); the pool
+  freshness test asserts a `FRESH_GATE / 2` floor and re-parks/retries on the pop's own
+  age, noting an inconclusive run rather than failing when the host expired the window
+  (`crates/oam_core/src/http_client/pool.rs`); the unix-only `.bin` sweep test fixture is
+  actually dangling and asserts the dangling-but-declared shim is kept
+  (`crates/oam_loader/src/install.rs`). *(Documented late -- shipped in 0.24.0.)*
 
 ## [0.23.1] - 2026-12-02
 
