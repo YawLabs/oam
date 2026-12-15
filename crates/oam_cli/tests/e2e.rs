@@ -52665,6 +52665,83 @@ fn npmrc_invalid_user_registry_warns_that_the_value_was_skipped() {
     );
 }
 
+/// A bad value in the PROJECT `.npmrc` is strict, not silently defaulted:
+/// `registry=not-a-url` fails `oam add` with OAM-PKG0025 before any request,
+/// and nothing is written. The user file's bad registry is only a warning
+/// (`npmrc_invalid_user_registry_warns_that_the_value_was_skipped` above);
+/// the project file's is an error, so a typo cannot quietly send the request
+/// to the public registry.
+#[test]
+fn npmrc_invalid_project_registry_fails_the_command() {
+    let dir = npmrc_project(
+        "npmrc-bad-project",
+        "registry=not-a-url\n",
+        r#"{"name":"npmrc-bad-project","version":"1.0.0"}"#,
+    );
+    let manifest_before = std::fs::read_to_string(dir.join("package.json")).unwrap();
+
+    let mut cmd = oam_command(&["add", "left-pad", "--no-install"]);
+    cmd.current_dir(&dir)
+        .env_remove("XDG_CONFIG_HOME")
+        .env("HOME", &dir)
+        .env("USERPROFILE", &dir);
+    let out = bounded_output(&mut cmd);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "a bad project .npmrc registry must fail the command: {stderr}"
+    );
+    assert!(
+        stderr.contains("OAM-PKG0025") && stderr.contains(".npmrc"),
+        "the refusal names the code and the file: {stderr}"
+    );
+    assert!(
+        stderr.contains("not a usable registry URL"),
+        "the message carries the parse reason: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package.json")).unwrap(),
+        manifest_before,
+        "a refused command leaves package.json byte-identical"
+    );
+    assert!(
+        !dir.join("package-lock.json").exists(),
+        "a refused command does not create a lockfile"
+    );
+}
+
+/// A hostless credential key in the PROJECT `.npmrc` is strict too: it is
+/// refused with OAM-PKG0025 before any request rather than silently dropped
+/// or sent to the wrong host.
+#[test]
+fn npmrc_hostless_project_credential_fails_the_command() {
+    let dir = npmrc_project(
+        "npmrc-hostless-project",
+        "_authToken=secret\n",
+        r#"{"name":"npmrc-hostless-project","version":"1.0.0"}"#,
+    );
+
+    let mut cmd = oam_command(&["add", "left-pad", "--no-install"]);
+    cmd.current_dir(&dir)
+        .env_remove("XDG_CONFIG_HOME")
+        .env("HOME", &dir)
+        .env("USERPROFILE", &dir);
+    let out = bounded_output(&mut cmd);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "a hostless project credential must fail the command: {stderr}"
+    );
+    assert!(
+        stderr.contains("OAM-PKG0025") && stderr.contains("_authToken"),
+        "the refusal names the code and the key: {stderr}"
+    );
+    assert!(
+        !dir.join("package-lock.json").exists(),
+        "a refused command does not create a lockfile"
+    );
+}
+
 /// A published package whose dependency range is a git spec does not fail
 /// `oam add`: the resolver skips the unmodellable transitive edge and the CLI
 /// warns about it as OAM-PKG0024, naming requester, dependency and spec. The
