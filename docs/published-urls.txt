@@ -47,6 +47,7 @@ https://oamjs.org/docs/errors     # the ODIF `docs` field on every diagnostic, a
 https://oamjs.org/docs/odif       # the ODIF envelope spec, cited by the oam_diagnostics module docs
 
 [hosts]
+a                    # oam_pkg npmrc.rs + registry.rs unit tests: the shortest valid host in the shared registry-URL rule fixtures (`http://a`); never printed or dialled
 api.anthropic.com    # js/ai.js: default baseURL for the Anthropic provider
 api.openai.com       # js/ai.js: default baseURL for the OpenAI provider
 bitbucket.org        # oam_pkg spec/hosted.rs: one of the git hosts `oam add` recognises (GitHost::Bitbucket); the URL forms are that module's unit-test fixtures, never printed
@@ -58,6 +59,7 @@ f                    # oam_pkg lockdoc.rs: a one-letter placeholder for a `fundi
 fund                 # oam_pkg lockdoc.rs: the other `funding` URL placeholder in lockfile fixtures; never dialled
 gate.test            # reserved example name (RFC 2606), in oam_core http_client/pool.rs unit tests; never dialled
 github.com           # oam_cli self_update: the release files `oam self-update` fetches (github.com/YawLabs/oam/releases); js/node_compat.js: node's issue tracker URL in a message (github.com/nodejs/node/issues)
+h                    # oam_pkg npmrc.rs + registry.rs unit tests: placeholder host in the shared registry-URL rule's query/fragment/trailing-slash refusal fixtures (`https://h/x/`, `https://h?x=1`, `https://h#f`); never printed or dialled
 localhost            # the bench URL corpus
 mimesniff.spec.whatwg.org  # js/node_compat.js util.MIMEType: the @see spec link in the code ported from node's lib/internal/mime.js; a comment, never printed
 nodejs.org           # js/node_compat.js: node's own mkdtemp "templates ending with X" warning, reproduced word for word; a page node publishes, not oam
