@@ -1,7 +1,7 @@
 {
   "schema": "oam-node-suite/1",
-  "commit": "301c6778+wip",
-  "oamVersion": "oam 0.24.0",
+  "commit": "4607b79a",
+  "oamVersion": "oam 0.25.0",
   "nodeVersion": "v26.13.1",
   "host": "windows-aarch64",
   "corpus": "test/parallel: assert, buffer, events, path, process, querystring, stream, string_decoder, timers, url, util",
@@ -524,5 +524,10 @@
       "reason": "Asserts a strict deep-equal on the process.versions KEY SET -- an ARRAY compare, so both membership and order are load-bearing. Measured on v26.13.1 against oam: after common/index.js gates the optional groups, the test demands of oam 'acorn', 'ares', 'llhttp', 'merve', 'nbytes', 'nghttp2', 'nghttp3', 'ngtcp2', 'simdjson', 'simdutf', 'uv', 'uvwasi', 'zlib' plus Node's own ABI counters 'modules' and 'napi' -- C libraries oam does not link and version numbers for an ABI it does not implement -- and, because common.hasIntl is true on oam (index.js:37, process.config.variables.v8_enable_i18n_support: V8's ICU is real), 'cldr' and 'tz' as well, versions that live in ICU data files oam cannot verify. It does NOT demand 'openssl'/'ncrypto', 'sqlite', 'libffi', 'undici', 'amaro' or 'lief': each of those groups is appended only behind a predicate derived from the very surface oam omits (index.js:69 hasCrypto = Boolean(process.versions.openssl); hasSQLite, hasFFI and the node_builtin_shareable_builtins / node_use_lief config checks the same way). The compare also fails in the other direction, which is the part that cannot be fixed by adding keys: oam publishes the dependency tree it ACTUALLY builds against, generated from Cargo.lock at build time (v8, tokio, hickory, rustls, ring, oxc, hyper, brotli, flate2, icu, url, ada, h2, reqwest, unicode, zstd), and every one of those beyond the seven the sets share -- 'node', 'v8', 'ada', 'brotli', 'icu', 'unicode', 'zstd' -- is an extra key the deep-equal rejects. Passing would mean deleting the real names and inventing the absent ones, i.e. having process.versions state something false about the binary. The honest surface is worth more than the test."
     }
   ],
-  "retriedPasses": []
+  "retriedPasses": [
+    {
+      "test": "test-process-beforeexit.js",
+      "attempts": 2
+    }
+  ]
 }
