@@ -41,8 +41,9 @@
 //! # What is not modelled
 //!
 //! The git, remote-tarball and `file:`/directory branches, because this crate
-//! refuses those specs before it gets here. An alias IS handled, since the
-//! resolver picks the aliased package and the manifest records `npm:<real>@<range>`.
+//! refuses those specs before it gets here. Aliases are not handled either:
+//! the resolver refuses `npm:` specs, so they are refused here by name like
+//! git, remote and file.
 
 use crate::semver::{Options, Range, Version, subset};
 use crate::spec::{Spec, SpecKind};
@@ -115,7 +116,7 @@ pub enum SaveSpecError {
 /// # Errors
 ///
 /// [`SaveSpecError::UnsupportedSpec`] for a spec this crate refuses anyway
-/// (git, remote, file), and [`SaveSpecError::BadRange`] when a range that
+/// (git, remote, file, alias), and [`SaveSpecError::BadRange`] when a range that
 /// parsed as a spec cannot be re-parsed as a range -- which would be a bug in
 /// the spec module, reported rather than papered over.
 pub fn save_spec(
@@ -132,31 +133,16 @@ pub fn save_spec(
         }
     })?;
 
-    // An alias records the real package name: `"x": "npm:real@^1.2.3"`. The
-    // range is computed from the INNER spec, which is what the resolver used,
-    // and the alias's own `fetch_spec` is `None` by design (there is nothing
-    // to ask the registry for under the outer name).
-    if let SpecKind::Alias(inner) = parsed.kind() {
-        let real = inner
-            .name()
-            .ok_or_else(|| SaveSpecError::UnsupportedSpec {
-                name: name.to_owned(),
-                spec: spec.to_owned(),
-                reason: "an alias must name a package".to_owned(),
-            })?
-            .to_owned();
-        if !inner.kind().is_registry() {
-            return Err(SaveSpecError::UnsupportedSpec {
-                name: name.to_owned(),
-                spec: spec.to_owned(),
-                reason: format!(
-                    "an alias of a {} dependency is not supported yet",
-                    inner.kind().name()
-                ),
-            });
-        }
-        let range = range_for(name, spec, inner, picked, prefix)?;
-        return Ok(format!("npm:{real}@{range}"));
+    // An alias is refused by name: `parsed.kind().is_registry()` is true for
+    // `SpecKind::Alias`, so the generic check below would not catch it. The
+    // resolver refuses aliases too (`resolve::make_edge`), so one cannot
+    // have been picked to save.
+    if matches!(parsed.kind(), SpecKind::Alias(_)) {
+        return Err(SaveSpecError::UnsupportedSpec {
+            name: name.to_owned(),
+            spec: spec.to_owned(),
+            reason: "alias dependencies are not supported yet".to_owned(),
+        });
     }
 
     // Everything else must be a registry spec: this crate does not resolve a
@@ -378,17 +364,22 @@ mod tests {
         assert_eq!(spec, "~1.2.3");
     }
 
-    /// An alias saves the real name and the inner range, with the same
-    /// prefix/subset rule applied to the inner spec.
+    /// An alias is refused by name, like git/remote/file: the resolver does
+    /// not resolve one, so there is nothing to save.
     #[test]
-    fn an_alias_saves_the_real_name() {
-        // `^1.0.0` with 1.4.0 resolved: the prefix is inside, so it is taken.
-        let spec = save_spec("x", "npm:other@^1.0.0", &v("1.4.0"), &SavePrefix::caret()).unwrap();
-        assert_eq!(spec, "npm:other@^1.4.0");
-
-        // An alias of an exact version takes the prefix too.
-        let spec = save_spec("x", "npm:other@1.2.3", &v("1.2.3"), &SavePrefix::caret()).unwrap();
-        assert_eq!(spec, "npm:other@^1.2.3");
+    fn an_alias_is_refused_by_name() {
+        for spec in ["npm:other@^1.0.0", "npm:other@1.2.3"] {
+            match save_spec("x", spec, &v("1.4.0"), &SavePrefix::caret()) {
+                Err(SaveSpecError::UnsupportedSpec { name, reason, .. }) => {
+                    assert_eq!(name, "x");
+                    assert!(
+                        reason.contains("alias"),
+                        "the reason must name aliases: {reason:?}"
+                    );
+                }
+                other => panic!("{spec:?} must be refused, got {other:?}"),
+            }
+        }
     }
 
     /// A spec this crate refuses is refused here too, by name.

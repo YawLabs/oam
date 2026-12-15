@@ -142,30 +142,25 @@ impl Registry {
     /// # Errors
     ///
     /// [`RegistryClientError::BadRegistryUrl`] when `base` is not an
-    /// absolute `http`/`https` URL: a relative one would silently resolve
-    /// against nothing, and `oam add` would report a confusing 404 instead of
-    /// a misconfiguration.
+    /// absolute `http`/`https` URL with a host and no query/fragment -- the
+    /// same rule [`crate::npmrc`] applies to a `registry=` entry
+    /// (`npmrc::validate_registry_url`), so the two cannot disagree. A
+    /// relative URL would silently resolve against nothing, and `oam add`
+    /// would report a confusing 404 instead of a misconfiguration.
     pub fn new(
         base: Option<&str>,
         client: reqwest::Client,
     ) -> Result<Registry, RegistryClientError> {
         let base = base.unwrap_or(DEFAULT_REGISTRY);
-        let trimmed = base.trim_end_matches('/');
-        if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-            return Err(RegistryClientError::BadRegistryUrl {
+        let trimmed = crate::npmrc::validate_registry_url(base).map_err(|reason| {
+            RegistryClientError::BadRegistryUrl {
                 url: base.to_owned(),
-                reason: "expected an absolute http:// or https:// URL".to_owned(),
-            });
-        }
-        if trimmed.len() <= "https://".len() {
-            return Err(RegistryClientError::BadRegistryUrl {
-                url: base.to_owned(),
-                reason: "no host".to_owned(),
-            });
-        }
+                reason,
+            }
+        })?;
         Ok(Registry {
             client,
-            base: trimmed.to_owned(),
+            base: trimmed,
             credential: None,
         })
     }
@@ -219,7 +214,16 @@ impl Registry {
     /// this.packument()`).
     ///
     /// A transient failure (5xx, 408, 429) is retried up to `retries` times
-    /// with a short backoff, matching the installer's policy.
+    /// with a short backoff, matching the installer's policy. A `Retry-After`
+    /// header carrying whole seconds replaces the default 500 ms pause for
+    /// that retry (capped at 30 seconds; see [`retry_after`]).
+    ///
+    /// # Panics
+    ///
+    /// This calls `rt.block_on`, so it must NOT be called from inside an
+    /// async tokio runtime context -- tokio panics there ("Cannot start a
+    /// runtime from within a runtime"). Callers pass a dedicated runtime that
+    /// they drive synchronously.
     ///
     /// # Errors
     ///
@@ -251,9 +255,14 @@ impl Registry {
     ) -> Result<Value, RegistryClientError> {
         let url = self.packument_url(name)?;
         let mut last: Option<RegistryClientError> = None;
+        // How long to wait before the NEXT attempt, from the previous error:
+        // `None` is a final error (stop now), `Some(pause)` is transient.
+        let mut wait: Option<Duration> = None;
         for attempt in 0..=retries {
-            if attempt > 0 {
-                std::thread::sleep(Duration::from_millis(500));
+            if attempt > 0
+                && let Some(pause) = wait.take()
+            {
+                std::thread::sleep(pause);
             }
             let outcome = rt.block_on(async {
                 let mut request = self
@@ -280,7 +289,7 @@ impl Registry {
                             message: format!("request to {url}: {e}"),
                             transient: true,
                         },
-                        true,
+                        Some(DEFAULT_RETRY_WAIT),
                     )
                 })?;
                 let status = resp.status();
@@ -290,16 +299,21 @@ impl Registry {
                             name: name.to_owned(),
                             registry: self.base.clone(),
                         },
-                        false,
+                        None,
                     ));
                 }
                 if !status.is_success() {
+                    let transient = status_is_transient(status);
+                    // A transient status honours `Retry-After` (whole seconds)
+                    // when the registry sends one; otherwise the default pause.
+                    let pause = transient
+                        .then(|| retry_after(resp.headers()).unwrap_or(DEFAULT_RETRY_WAIT));
                     return Err((
                         RegistryClientError::Http {
                             message: format!("HTTP {status} for {url}"),
-                            transient: status_is_transient(status),
+                            transient,
                         },
-                        status_is_transient(status),
+                        pause,
                     ));
                 }
                 // The encoding is read from the header, never guessed from
@@ -317,26 +331,28 @@ impl Registry {
                             name: name.to_owned(),
                             reason: format!("reading the body: {e}"),
                         },
-                        true,
+                        Some(DEFAULT_RETRY_WAIT),
                     )
                 })?;
                 // `decode_body` reports a plain `RegistryClientError`, but this
-                // closure's error type is `(RegistryClientError, bool)`: the
-                // bool is the transient flag the retry loop reads. A body that
-                // did not decode is marked transient like the read failure just
-                // above -- usually a truncated or mis-encoded response from a
-                // proxy, which a second request can clear, and at worst it
-                // costs the configured retries before the real error surfaces.
-                let decoded =
-                    decode_body(name, &bytes, encoding.as_deref()).map_err(|e| (e, true))?;
+                // closure's error type is `(RegistryClientError, Option<Duration>)`:
+                // `Some` is a transient failure with the pause before the next
+                // attempt, `None` is final. A body that did not decode is marked
+                // transient like the read failure just above -- usually a
+                // truncated or mis-encoded response from a proxy, which a
+                // second request can clear, and at worst it costs the
+                // configured retries before the real error surfaces.
+                let decoded = decode_body(name, &bytes, encoding.as_deref())
+                    .map_err(|e| (e, Some(DEFAULT_RETRY_WAIT)))?;
                 Ok(decoded)
             });
             match outcome {
                 Ok(value) => return Ok(value),
-                Err((e, transient)) => {
-                    if !transient {
+                Err((e, pause)) => {
+                    if pause.is_none() {
                         return Err(e);
                     }
+                    wait = pause;
                     last = Some(e);
                 }
             }
@@ -346,6 +362,31 @@ impl Registry {
             transient: true,
         }))
     }
+}
+
+/// The default pause before a retry when the registry asks for nothing better.
+const DEFAULT_RETRY_WAIT: Duration = Duration::from_millis(500);
+
+/// The longest `Retry-After` pause honoured, so a registry asking for an hour
+/// cannot hang a command for an hour.
+const MAX_RETRY_WAIT_SECS: u64 = 30;
+
+/// The shortest pause a `Retry-After: 0` becomes, so a zero-second request
+/// does not spin in a hot loop.
+const MIN_RETRY_WAIT: Duration = Duration::from_millis(50);
+
+/// The pause a `Retry-After` response header asks for, when it is a number of
+/// whole seconds (`Retry-After: 2` -> 2 s, capped at 30 s). An HTTP-date form,
+/// a missing header, or anything that is not a non-negative integer gives
+/// `None`, and the caller falls back to [`DEFAULT_RETRY_WAIT`]. A value of 0
+/// gives [`MIN_RETRY_WAIT`] rather than a tight retry loop.
+fn retry_after(headers: &reqwest::header::HeaderMap) -> Option<Duration> {
+    let value = headers.get(reqwest::header::RETRY_AFTER)?.to_str().ok()?;
+    let secs: u64 = value.trim().parse().ok()?;
+    if secs == 0 {
+        return Some(MIN_RETRY_WAIT);
+    }
+    Some(Duration::from_secs(secs.min(MAX_RETRY_WAIT_SECS)))
 }
 
 /// Decodes a response body: gunzip when the header said so, JSON otherwise.
@@ -398,46 +439,25 @@ fn status_is_transient(status: reqwest::StatusCode) -> bool {
 
 /// A package name as a registry URL path segment: npm escapes the scope's
 /// `/` as `%2f` and leaves the `@` alone, so `@types/node` becomes
-/// `@types%2fnode`. The name is validated first, because a name that needs
-/// different escaping (a `?`, a `#`, a space) must be refused rather than
-/// percent-encoded into a URL that means something else.
+/// `@types%2fnode`. The name goes through the crate's one package-name rule
+/// ([`crate::spec::validate_name`], install validity -- the same bar the
+/// resolver and `.npmrc`-driven commands apply), so a legacy name like `a*b`
+/// is requested as npm requests it while a name that would change the URL's
+/// meaning (`?`, `#`, space, extra `/`) is refused. The path form itself is
+/// [`crate::spec::registry_path`], not a second escaping rule.
 fn escape_name(name: &str) -> Result<String, RegistryClientError> {
-    let bad = |reason: &str| RegistryClientError::BadPackageName {
-        name: format!("{name} ({reason})"),
-    };
-    if name.is_empty() {
-        return Err(bad("empty"));
-    }
-    let (scope, bare) = match name.strip_prefix('@') {
-        None => (None, name),
-        Some(rest) => {
-            let Some((scope, bare)) = rest.split_once('/') else {
-                return Err(bad("a scoped name needs a `/`"));
-            };
-            if scope.is_empty() || bare.is_empty() {
-                return Err(bad("an empty scope or name"));
-            }
-            (Some(scope), bare)
-        }
-    };
-    if bare.contains('/') {
-        return Err(bad("more than one `/`"));
-    }
-    // Everything else must be a character npm allows in a name. This is the
-    // check that keeps a `?`, a `#`, a `%` or a space out of the path: those
-    // would either change the URL's meaning or need escaping npm does not do.
-    for part in [scope, Some(bare)].into_iter().flatten() {
-        let ok = part.chars().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '!' | '\'' | '(' | ')')
+    let validation = crate::spec::validate_name(name);
+    if !validation.valid_for_install() {
+        let reason = validation
+            .errors()
+            .first()
+            .map(|problem| problem.to_string())
+            .unwrap_or_else(|| "not a valid package name".to_owned());
+        return Err(RegistryClientError::BadPackageName {
+            name: format!("{name} ({reason})"),
         });
-        if !ok {
-            return Err(bad("a character that cannot go in a registry path"));
-        }
     }
-    Ok(match scope {
-        Some(scope) => format!("@{scope}%2f{bare}"),
-        None => bare.to_owned(),
-    })
+    Ok(crate::spec::registry_path(name))
 }
 
 /// A [`crate::resolve::ManifestSource`] over a registry: the production seam
@@ -460,6 +480,10 @@ pub struct ClientSource<'a> {
 
 impl<'a> ClientSource<'a> {
     /// A source fetching through `registry`, driven by `runtime`.
+    ///
+    /// `runtime` must be a dedicated runtime driven synchronously (as
+    /// [`Registry::packument`] is): building a source inside an async tokio
+    /// context is fine, but CALLING it there panics in `block_on`.
     pub fn new(
         registry: &'a Registry,
         runtime: &'a tokio::runtime::Runtime,
@@ -611,6 +635,53 @@ mod tests {
 
         // Not JSON at all.
         assert!(decode_body("demo", b"<html>", None).is_err());
+    }
+
+    /// The registry URL rule is the `.npmrc` one: a short host (`http://a`)
+    /// is accepted, a hostless URL and a query/fragment are refused.
+    #[test]
+    fn registry_new_uses_the_shared_url_rule() {
+        assert!(Registry::new(Some("http://a"), client()).is_ok());
+        for bad in ["https:///x", "https://h?x=1", "https://h#f"] {
+            match Registry::new(Some(bad), client()) {
+                Err(RegistryClientError::BadRegistryUrl { url, .. }) => assert_eq!(url, bad),
+                Err(other) => panic!("{bad:?} must be a BadRegistryUrl, got {other}"),
+                Ok(_) => panic!("{bad:?} must be refused"),
+            }
+        }
+    }
+
+    /// `Retry-After` is honoured as whole seconds, capped at 30 s; a
+    /// zero-second value has a small floor rather than a hot loop; a date, a
+    /// non-number, or an absent header falls back (returns `None`).
+    #[test]
+    fn retry_after_reads_whole_seconds_and_caps() {
+        use reqwest::header::HeaderMap;
+        let header = |value: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                reqwest::header::RETRY_AFTER,
+                reqwest::header::HeaderValue::from_str(value).unwrap(),
+            );
+            headers
+        };
+        assert_eq!(retry_after(&header("2")), Some(Duration::from_secs(2)));
+        assert_eq!(retry_after(&header("120")), Some(Duration::from_secs(30)));
+        assert_eq!(retry_after(&header("0")), Some(MIN_RETRY_WAIT));
+        assert_eq!(retry_after(&header("abc")), None);
+        assert_eq!(retry_after(&header("Wed, 21 Oct 2015 07:28:00 GMT")), None);
+        assert_eq!(retry_after(&HeaderMap::new()), None);
+        assert_eq!(retry_after(&header("-5")), None);
+    }
+
+    /// `escape_name` follows the crate's one name rule: a legacy name npm
+    /// allows (`a*b`, `*`) is requested as npm requests it, and the path is
+    /// `spec::registry_path`.
+    #[test]
+    fn escape_name_accepts_legacy_names() {
+        assert_eq!(escape_name("a*b").unwrap(), "a*b");
+        assert!(escape_name("*").is_ok());
+        assert_eq!(escape_name("@types/node").unwrap(), "@types%2fnode");
     }
 
     #[test]

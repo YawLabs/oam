@@ -923,7 +923,11 @@ const KNOWN_CODES: &[(&str, &str)] = &[
     ),
     (
         "OAM-PKG0023",
-        "Warning: the project's `.npmrc` sets a key oam does not honour -- a proxy, a client certificate, `strict-ssl`, or a username/password pair. The request goes out without it, so a registry that requires one of those answers 401/403 rather than being reached. The honoured keys are `registry`, `@scope:registry`, `//host/:_authToken` and `//host/:_auth`.",
+        "Warning: the project's `.npmrc` sets a key oam does not honour -- a proxy, a client certificate, `strict-ssl`, or a username/password pair. The request goes out without it, so a registry that requires one of those answers 401/403 rather than being reached. Also raised when a user `.npmrc` sets `registry` or `@scope:registry` to a value that is not a usable registry URL: that entry is skipped (the request falls back to the default registry) and the warning names it. The honoured keys are `registry`, `@scope:registry`, `//host/:_authToken` and `//host/:_auth`.",
+    ),
+    (
+        "OAM-PKG0024",
+        "Warning: a transitive dependency's specifier is one oam cannot resolve yet -- a git repository, a remote tarball, a `file:` path, a workspace, or an `npm:` alias. The message names the package that asked for it and the spec. The dependency was left out of the lockfile; nothing else was skipped.",
     ),
     (
         "OAM-NATIVE0001",
@@ -1303,6 +1307,12 @@ mod tests {
         assert!(explain_code("OAM-TS2322").contains("TS2322"));
         assert!(explain_code("OAM-NOPE").contains("unknown code"));
         assert!(!explain_code("OAM-NOPE").contains("reserved"));
+        let pkg0023 = explain_code("OAM-PKG0023");
+        assert!(pkg0023.contains("registry"), "{pkg0023}");
+        assert!(pkg0023.contains("not a usable registry URL"), "{pkg0023}");
+        let pkg0024 = explain_code("OAM-PKG0024");
+        assert!(pkg0024.contains("transitive"), "{pkg0024}");
+        assert!(pkg0024.contains("left out of the lockfile"), "{pkg0024}");
         for code in [
             "OAM-TS0002",
             "OAM-TS0005",

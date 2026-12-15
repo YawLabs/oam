@@ -47,7 +47,10 @@ pub enum DepKind {
 }
 
 impl DepKind {
-    /// All four, in the order npm processes them.
+    /// All four, in a fixed order used for deterministic reporting and
+    /// iteration of the four maps. This is NOT npm's dependency-load order
+    /// (npm loads peer, prod, optional, dev, which `resolve` and `remove`
+    /// apply separately).
     pub const ALL: [DepKind; 4] = [
         DepKind::Prod,
         DepKind::Optional,
@@ -333,8 +336,23 @@ impl Manifest {
 
     /// Removes `name` from every dependency map that lists it -- what an
     /// uninstall does. Returns the maps it was removed from. Nothing changes
-    /// unless every one of those maps can be edited.
+    /// unless every dependency section is an object (one that is present but
+    /// not an object, e.g. `"dependencies": ["x"]`, is refused with
+    /// [`ManifestError::SectionNotAnObject`]) and every one of the maps the
+    /// name is in can be edited.
     pub fn remove_dep_everywhere(&mut self, name: &str) -> Result<Vec<DepKind>, ManifestError> {
+        // A section that is not an object is refused even when `kinds_of`
+        // would skip it, and all four are checked before any edit.
+        for kind in DepKind::ALL {
+            if self
+                .field(kind.key())
+                .is_some_and(|node| node.as_object().is_none())
+            {
+                return Err(ManifestError::SectionNotAnObject {
+                    section: kind.key(),
+                });
+            }
+        }
         let kinds = self.kinds_of(name);
         for kind in &kinds {
             self.check_editable(*kind, name)?;
@@ -590,6 +608,28 @@ mod tests {
         assert_eq!(text(&manifest), source);
         assert_eq!(manifest.kinds_of("ms"), []);
 
+        // `remove_dep_everywhere` refuses a present non-object section too,
+        // even for a name that is in none of them, and leaves the file alone.
+        let unsectioned = "{\n  \"dependencies\": [\"x\"],\n  \"devDependencies\": {\n    \"ms\": \"1\"\n  }\n}\n";
+        let mut manifest = Manifest::parse(unsectioned.as_bytes()).unwrap();
+        match manifest.remove_dep_everywhere("x") {
+            Err(ManifestError::SectionNotAnObject { section }) => {
+                assert_eq!(section, "dependencies");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(manifest.to_bytes(), unsectioned.as_bytes());
+        // The same refusal for a name that IS in an editable map: nothing is
+        // removed from `devDependencies`.
+        match manifest.remove_dep_everywhere("ms") {
+            Err(ManifestError::SectionNotAnObject { section }) => {
+                assert_eq!(section, "dependencies");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(manifest.to_bytes(), unsectioned.as_bytes());
+        assert_eq!(manifest.kinds_of("ms"), [DepKind::Dev]);
+
         let parse = |text: &str| Manifest::parse(text.as_bytes());
         assert!(matches!(parse("[]"), Err(ManifestError::NotAnObject)));
         assert!(matches!(parse("\"x\""), Err(ManifestError::NotAnObject)));
@@ -597,6 +637,22 @@ mod tests {
             parse("{,}").unwrap_err().to_string(),
             "package.json is not valid JSON: unexpected character ',' at line 1, column 2"
         );
+    }
+
+    // `remove_dep_everywhere` checks all four sections, not only the one
+    // holding the name: a present non-object `peerDependencies` is refused by
+    // its own name (the last kind in `DepKind::ALL`) and nothing changes.
+    #[test]
+    fn remove_dep_everywhere_refuses_a_non_object_peer_section() {
+        let source = "{\"name\":\"x\",\"peerDependencies\":[\"y\"]}";
+        let mut manifest = Manifest::parse(source.as_bytes()).unwrap();
+        match manifest.remove_dep_everywhere("y") {
+            Err(ManifestError::SectionNotAnObject { section }) => {
+                assert_eq!(section, "peerDependencies");
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(text(&manifest), source);
     }
 
     #[test]

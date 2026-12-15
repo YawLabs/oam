@@ -18,7 +18,7 @@ overview, plus the environment variables, which `--help` does not list.
 | `oam install --frozen-lockfile` | The CI mode: require the lockfile to exist and match `package.json`, and refuse to resolve or write it. A missing lockfile is `OAM-PKG0019`; a stale one is `OAM-PKG0020`, and the message names the difference. |
 | `oam install --precompile` | `oam install`, plus transpile the TypeScript shipped inside installed packages into `node_modules/.oam/precompile/` so the first run pays no transpile cost. Walks every package in the lockfile — a warm (already-installed) tree is populated or refreshed too, and entries invalidate automatically when a package's source, oam's transpiler, or the effective JSX settings change. |
 | `oam remove <pkg>...` | Remove packages from `package.json` and the lockfile, then reconcile `node_modules`. Drops each name from every dependency section, prunes the packages nothing depends on any more **without re-hoisting** (as npm does), and recomputes the `dev` / `optional` / `devOptional` / `peer` flags. `--no-install` edits the two documents only; `--dry-run` reports without writing. A name that is not a dependency is a warning, not a failure. Refused, with nothing changed, for a workspace or a `file:` link dependency. Writes are atomic and the lockfile is written before `package.json`, so an interrupted run is recoverable with `oam install`. |
-| `oam add <pkg>...` | Add packages from the registry. Resolves each spec (`name`, `name@1.2.3`, `name@^1.2.0`, `name@next`), writes npm's `save-prefix` range into `package.json` (`^` by default; `--save-exact` for a bare version), rewrites the lockfile from the resolved tree, and installs. `-D` / `-O` / `--save-peer` choose the dependency map. A version already pinned in the lockfile that still satisfies its range is reused, so adding one package does not churn the rest. `--registry` overrides the default; `--no-install` and `--dry-run` behave as for `remove`. Registry packages only for now: git, remote-tarball and `file:` specs, and workspaces, are refused by name. |
+| `oam add <pkg>...` | Add packages from the registry. Resolves each spec (`name`, `name@1.2.3`, `name@^1.2.0`, `name@next`), writes npm's `save-prefix` range into `package.json` (`^` by default; `--save-exact` for a bare version), rewrites the lockfile from the resolved tree, and installs. `-D` / `-O` / `--save-peer` choose the dependency map. A version already pinned in the lockfile that still satisfies its range is reused, so adding one package does not churn the rest. `--registry` overrides the default; `--no-install` and `--dry-run` behave as for `remove`. Registry packages only for now: git, remote-tarball and `file:` specs, `npm:` alias specs, and workspaces, are refused by name (`OAM-PKG0015`). |
 | `oam update [pkg...]` | Update packages to the newest version their ranges already allow. Re-resolves each named package -- or every package, when none is named -- to the best version allowed by `package.json` and by the packages that depend on it, rewrites the lockfile, and installs. A range is never crossed (`^1.2.0` moves from 1.2.3 to the newest 1.x, never to 2.x) and `package.json` is never edited; widen a range with `oam add <pkg>@<range>`. A package already at the newest version its range allows leaves the lockfile byte-identical. A name that is not a dependency is a warning, not a failure. `--registry` overrides the default; `--no-install` and `--dry-run` behave as for `remove`. A trusted package whose version moves is named before the install, since the trust list is keyed by name alone. To update the oam binary itself use `oam self-update`: `oam update` was that command's alias through v0.23.1, and `oam update --version` is now refused with a hint pointing there (`OAM-PKG0022`). |
 | `oam trust` | Manage the trust list for package lifecycle scripts. |
 | `oam compile <file>` | Embed a **pre-bundled** JS file into a standalone executable. Bundle it yourself first (esbuild/rollup); this does not bundle. |
@@ -44,8 +44,11 @@ overrides it outright. Honoured keys:
 | `//host[:port]/path/:_auth=<base64>` | Sent as `Authorization: Basic <base64>`, npm's older spelling. |
 
 Layering is npm's: the nearest `.npmrc` at or above the project directory
-**wins over** the user file (`$XDG_CONFIG_HOME/npm/npmrc`, else `~/.npmrc`),
-and `${VAR}` in either file expands against the environment. There is no
+**wins over** the user file, and `${VAR}` in either file expands against the
+environment. On Unix the user file is `$XDG_CONFIG_HOME/npm/npmrc` (when that
+variable names an absolute path) first, else `~/.npmrc` -- an oam addition:
+npm itself ignores `XDG_CONFIG_HOME`. On Windows (like npm) it is
+`~/.npmrc`, with the home directory from `HOME` then `USERPROFILE`. There is no
 default form: npm has no `${VAR-default}`, an unset `${VAR}` stays the literal
 text `${VAR}` rather than becoming empty, and `${VAR?}` is the blank fallback.
 
@@ -63,6 +66,14 @@ never goes out silently misconfigured: `proxy`, `https-proxy`, `noproxy`,
 `strict-ssl`, `always-auth`, `cafile`, `ca`, `cert`, `key`, `username`,
 `_password`, and the `fetch-retries*` knobs. A registry that needs one of them
 answers 401/403 rather than being reached.
+
+One spec family the resolver does not model is warned rather than fatal: when
+a transitive dependency asks for one (a git repository, a remote tarball, a
+`file:` path, or an `npm:` alias), oam names the requester and the spec in an
+`OAM-PKG0024` warning and leaves that dependency out of the lockfile. At the
+top level the same shapes (including an `npm:` alias, which `oam add` also
+refuses by name) are refused outright with `OAM-PKG0015` and nothing is
+changed.
 
 Every check -- `oam check`, and the one `oam run --check=warn` or
 `--check=block` makes -- also sees oam's own declarations for the `oam:` modules

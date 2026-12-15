@@ -84,8 +84,15 @@ pub fn valid(version: &str, loose: bool) -> Option<String> {
 ///
 /// The answer comes from comparing comparator bounds, not from enumerating
 /// versions, and follows the prerelease mode of `a`; parse both ranges with
-/// the same [`Options`].
+/// the same [`Options`]. A mismatched pair is a caller bug: the assertion
+/// catches it in debug builds, and in release it gives an asymmetric answer
+/// (the prerelease mode of `a` alone decides).
 pub fn intersects(a: &Range, b: &Range) -> bool {
+    debug_assert_eq!(
+        a.options(),
+        b.options(),
+        "intersects needs both ranges parsed with the same Options"
+    );
     algebra::intersects(a, b, a.options().include_prerelease)
 }
 
@@ -96,8 +103,15 @@ pub fn intersects(a: &Range, b: &Range) -> bool {
 /// Follows the prerelease mode of `sub`; parse both ranges with the same
 /// [`Options`]. Without prereleases included, `>=1.2.3-rc` is not a subset
 /// of `>=1.0.0`: the first admits prereleases of 1.2.3 and the second does
-/// not.
+/// not. A mismatched pair is a caller bug: the assertion catches it in debug
+/// builds, and in release it gives an asymmetric answer (the prerelease mode
+/// of `sub` alone decides).
 pub fn subset(sub: &Range, dom: &Range) -> bool {
+    debug_assert_eq!(
+        sub.options(),
+        dom.options(),
+        "subset needs both ranges parsed with the same Options"
+    );
     algebra::subset(sub, dom, sub.options().include_prerelease)
 }
 

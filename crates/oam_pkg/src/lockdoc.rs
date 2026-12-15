@@ -48,8 +48,11 @@
 //! `{ "type": .., "url": .. }`. Setting a field to a value of the other kind
 //! moves it.
 //!
-//! Only *inserted* members are positioned. An existing file whose keys are in
-//! some other order is left in that order.
+//! An existing file whose keys are in some other order is left in that order
+//! by the [`EntryMut`] field setters, which only position a newly inserted
+//! field. [`LockDoc::set_value`] and [`canonical_node`] rebuild the whole
+//! entry (and the whole `packages` map is re-positioned) in npm's canonical
+//! order.
 
 use std::path::{Path, PathBuf};
 
@@ -317,7 +320,10 @@ pub enum Flag {
     /// through no production edge.
     DevOptional,
     /// `extraneous`: present in `packages` but reachable from no edge at all
-    /// (npm's writer emits this flag alone, suppressing the others).
+    /// (npm's writer emits this flag alone, suppressing the others). The
+    /// production writer never writes it -- stale unreachable nodes are
+    /// dropped by the writer's keep filter -- but
+    /// `remove::entry_dep_flags` reports it from an existing lockfile.
     Extraneous,
     /// `peer`: reachable only as a peer dependency.
     Peer,
@@ -781,56 +787,6 @@ impl LockDoc {
         self.top()?.get("version")?.as_str()
     }
 
-    fn set_top_text(&mut self, field: &str, value: Option<&str>) -> Result<(), LockError> {
-        EntryMut {
-            object: self.top_mut()?,
-        }
-        .set_text(field, value)
-    }
-
-    /// Brings the lockfile's two copies of the project's identity in line
-    /// with `package.json`, as npm writes them:
-    ///
-    /// * top-level `name` is the manifest's name, or the project directory's
-    ///   name when the manifest has none; top-level `version` is the
-    ///   manifest's version, absent when the manifest has none;
-    /// * the root entry (`packages[""]`) carries the manifest's `name` and
-    ///   `version` exactly when the manifest does.
-    ///
-    /// Values that already match are not rewritten.
-    pub fn sync_root_identity(
-        &mut self,
-        manifest_name: Option<&str>,
-        manifest_version: Option<&str>,
-        directory_name: &str,
-    ) -> Result<(), LockError> {
-        // Validate everything that can fail before the first write: the
-        // only failure below is an unsortable key already in the file.
-        if let Some(top) = self.top() {
-            for (key, value) in top.iter() {
-                canon_key(key, value.is_object())?;
-            }
-        }
-        match self.root() {
-            Some(root) => {
-                for name in root.field_names() {
-                    collate::en_key(name)?;
-                }
-            }
-            // The root entry will be created, and placed among these.
-            None => {
-                for key in self.keys() {
-                    collate::en_key(key)?;
-                }
-            }
-        }
-        self.set_top_text("name", Some(manifest_name.unwrap_or(directory_name)))?;
-        self.set_top_text("version", manifest_version)?;
-        let mut root = self.root_mut()?;
-        root.set_name(manifest_name)?;
-        root.set_version(manifest_version)
-    }
-
     // ── Entries ─────────────────────────────────────────────────────────
 
     /// Number of entries in `packages`, the root entry included.
@@ -990,6 +946,11 @@ impl LockDoc {
     ///   it writes are almost always already present; requiring a caller to
     ///   delete them first would just move the same work into the caller and
     ///   invite a window where the lockfile is half-edited.
+    ///
+    /// It REPLACES an existing entry and never merges: fields the writer's
+    /// entry builder does not emit (hand-added fields) are dropped on rewrite.
+    /// The lockfile writer uses this to rebuild every surviving entry from the
+    /// registry manifest.
     ///
     /// `entry` must be a JSON object, and the key must be one the lockfile
     /// can hold. Nothing is written on any error.
@@ -1328,8 +1289,6 @@ mod tests {
             .unwrap();
         assert!(!root.remove_dep(DepKind::Prod, "absent").unwrap());
         assert!(!root.remove_dep(DepKind::Dev, "ms").unwrap());
-        lock.sync_root_identity(Some("demo"), Some("1.0.0"), "ignored")
-            .unwrap();
         assert_eq!(text(&lock), source);
     }
 
@@ -1591,7 +1550,6 @@ mod tests {
             "{\n  \"lockfileVersion\": 3,\n  \"requires\": true,\n  \"packages\": {}\n}\n"
         );
         assert!(lock.is_empty());
-        lock.sync_root_identity(None, None, "my-dir").unwrap();
         lock.root_mut()
             .unwrap()
             .set_dep(DepKind::Prod, "ms", "2.1.3")
@@ -1604,7 +1562,6 @@ mod tests {
         assert_eq!(
             text(&lock),
             r#"{
-  "name": "my-dir",
   "lockfileVersion": 3,
   "requires": true,
   "packages": {
@@ -1623,14 +1580,13 @@ mod tests {
 }
 "#
         );
-        assert_eq!((lock.name(), lock.version()), (Some("my-dir"), None));
-        // A manifest that gains a name and version: both copies follow.
-        lock.sync_root_identity(Some("@me/app"), Some("0.1.0"), "my-dir")
-            .unwrap();
-        assert_eq!(
-            (lock.name(), lock.version()),
-            (Some("@me/app"), Some("0.1.0"))
-        );
+        assert_eq!((lock.name(), lock.version()), (None, None));
+        // The root entry carries the project's name and version in npm order.
+        {
+            let mut root = lock.root_mut().unwrap();
+            root.set_name(Some("@me/app")).unwrap();
+            root.set_version(Some("0.1.0")).unwrap();
+        }
         let root = lock.root().unwrap();
         assert_eq!(
             (root.name(), root.version()),
@@ -1647,11 +1603,14 @@ mod tests {
                 .unwrap()
                 .keys()
                 .collect::<Vec<_>>(),
-            ["name", "version", "lockfileVersion", "requires", "packages"]
+            ["lockfileVersion", "requires", "packages"]
         );
-        // ... and losing them again removes them from both.
-        lock.sync_root_identity(None, None, "my-dir").unwrap();
-        assert_eq!((lock.name(), lock.version()), (Some("my-dir"), None));
+        // Clearing them removes them from the root entry.
+        {
+            let mut root = lock.root_mut().unwrap();
+            root.set_name(None).unwrap();
+            root.set_version(None).unwrap();
+        }
         assert_eq!(
             lock.root().unwrap().field_names().collect::<Vec<_>>(),
             ["dependencies"]

@@ -10,14 +10,18 @@
 //! * `//host/path/:_auth` -- a base64 `user:password`, npm's older spelling.
 //! * `${VAR}` / `${VAR?}` -- environment expansion, npm's own: set expands,
 //!   unset without `?` stays LITERAL `${VAR}`, unset with `?` becomes empty.
+//!   Backslash escaping matches npm (`\${VAR}` is literal, `\\${VAR}`
+//!   expands with one backslash left); npm has no `${VAR-default}` form.
 //!
 //! # Layering, and which value wins
 //!
 //! npm reads a project `.npmrc` (the nearest one walking up from the project
-//! directory) and a user one (`$XDG_CONFIG_HOME/npm/npmrc`, else
-//! `~/.npmrc`), and the PROJECT file wins. Environment expansion happens per
-//! file, before the merge, so a `${TOKEN}` in the project file resolves the
-//! same way whether or not the user file set it.
+//! directory) and a user one (`~/.npmrc`; on Unix, `$XDG_CONFIG_HOME/npm/npmrc`
+//! when that variable is an absolute path -- npm 11 itself ignores
+//! `XDG_CONFIG_HOME`, this is oam's documented Unix divergence), and the
+//! PROJECT file wins. Environment expansion happens per file, before the
+//! merge, so a `${TOKEN}` in the project file resolves the same way whether or
+//! not the user file set it.
 //!
 //! [`Npmrc::layered`] does that merge; [`Npmrc::parse`] reads one file's text.
 //!
@@ -109,6 +113,11 @@ pub struct Npmrc {
     /// Keys that were present and are known to be UNSUPPORTED, so a caller can
     /// warn about them by name instead of ignoring them silently.
     ignored: Vec<String>,
+    /// Registry keys (`registry`, `@scope:registry`) whose value was refused
+    /// while reading a user `.npmrc` leniently, by lowercased key name, so a
+    /// caller can warn about the skipped value with its own message rather
+    /// than the "not honoured" one `ignored` gets.
+    invalid: Vec<String>,
 }
 
 /// The config keys this module reads but deliberately does not implement.
@@ -149,48 +158,21 @@ impl Npmrc {
     /// [`NpmrcError::CredentialWithoutHost`] for a credential key that names
     /// no host.
     pub fn parse(text: &str, env: &dyn Fn(&str) -> Option<String>) -> Result<Npmrc, NpmrcError> {
-        let mut npmrc = Npmrc::default();
-        for (key, raw) in ini_entries(text) {
-            let value = expand(&raw, env);
-            let key_lower = key.to_ascii_lowercase();
-            if key_lower == "registry" {
-                npmrc.registry = Some(check_registry_url("registry", &value)?);
-                continue;
-            }
-            if let Some(scope) = scope_of_registry_key(&key_lower) {
-                let url = check_registry_url(&key, &value)?;
-                npmrc.scoped.insert(scope, url);
-                continue;
-            }
-            if let Some(credential) = credential_of(&key, &value)? {
-                npmrc.credentials.push(credential);
-                continue;
-            }
-            if UNSUPPORTED_KEYS.contains(&key_lower.as_str()) {
-                npmrc.ignored.push(key_lower);
-            }
-        }
-        // A repeated key in ONE file takes npm's ini rule: the LAST wins. A
-        // `Vec` plus a stable sort would keep the FIRST (a stable sort
-        // preserves input order among equal keys and `credential_for` takes
-        // the first match), which is the opposite of npm -- so collapse to a
-        // map keyed by prefix, where a later insert overwrites an earlier one.
-        let mut by_prefix: BTreeMap<String, Credential> = BTreeMap::new();
-        for credential in npmrc.credentials.drain(..) {
-            by_prefix.insert(credential.prefix.clone(), credential);
-        }
-        npmrc.credentials = by_prefix.into_values().collect();
-        // Longest prefix first, so `Credential::get` can take the first match
-        // and get npm's rule (a specific key beats a general one).
-        npmrc.credentials.sort_by(|a, b| {
-            b.prefix
-                .len()
-                .cmp(&a.prefix.len())
-                .then_with(|| a.prefix.cmp(&b.prefix))
-        });
-        npmrc.ignored.sort();
-        npmrc.ignored.dedup();
-        Ok(npmrc)
+        parse_entries(text, env, false)
+    }
+
+    /// Reads the user `.npmrc` text, tolerating a bad `registry=` /
+    /// `@scope:registry=` value: the entry is skipped and its lowercased key
+    /// recorded in `invalid` (so the caller can warn OAM-PKG0023 about the
+    /// skipped value) instead of failing the whole file. A user file's stale registry URL must not
+    /// abort a run the project file's own `registry=` overrides anyway; every
+    /// other error, [`NpmrcError::CredentialWithoutHost`] included, still
+    /// fails.
+    fn parse_lenient(
+        text: &str,
+        env: &dyn Fn(&str) -> Option<String>,
+    ) -> Result<Npmrc, NpmrcError> {
+        parse_entries(text, env, true)
     }
 
     /// Merges a user config UNDER a project one, as npm does: the project file
@@ -227,20 +209,31 @@ impl Npmrc {
         ignored.sort();
         ignored.dedup();
 
+        let mut invalid = user.invalid;
+        invalid.extend(project.invalid);
+        invalid.sort();
+        invalid.dedup();
+
         Npmrc {
             registry: project.registry.or(user.registry),
             scoped,
             credentials,
             ignored,
+            invalid,
         }
     }
 
     /// Reads the user config, then the project one, and merges them.
     ///
     /// The project file is the nearest `.npmrc` walking up from
-    /// `project_dir`; the user file is `$XDG_CONFIG_HOME/npm/npmrc` when that
-    /// variable is an absolute path, else `<home>/.npmrc`. A missing file is
+    /// `project_dir`; the user file is `<home>/.npmrc` (see
+    /// [`user_npmrc_path`] for the home and Unix XDG rules). A missing file is
     /// not an error -- most projects have neither.
+    ///
+    /// A bad `registry=` value in the USER file is tolerated (it is skipped
+    /// and reported through [`Npmrc::invalid_keys`]) rather than failing the
+    /// whole read, because the project file is free to override `registry=`
+    /// anyway; the PROJECT file remains strict.
     ///
     /// `env` supplies both the expansion variables and the paths, so a test
     /// can build a whole config world without touching the process.
@@ -249,7 +242,7 @@ impl Npmrc {
         env: &dyn Fn(&str) -> Option<String>,
     ) -> Result<Npmrc, NpmrcError> {
         let user = match user_npmrc_path(env) {
-            Some(path) => read_npmrc(&path, env)?,
+            Some(path) => read_npmrc_lenient(&path, env)?,
             None => Npmrc::default(),
         };
         let project = match project_npmrc_path(project_dir) {
@@ -263,12 +256,14 @@ impl Npmrc {
     /// one, else the default.
     ///
     /// The scope is everything up to and including the first `/` of a scoped
-    /// name (`@acme/cli` -> `@acme`). Returns `None` when the config names no
-    /// registry at all, so a caller can fall back to
-    /// [`crate::registry::DEFAULT_REGISTRY`].
+    /// name (`@acme/cli` -> `@acme`), matched CASE-INSENSITIVELY: scoped
+    /// registry keys are stored lowercased (npm's ini keys are lowercased),
+    /// so `@ACME:registry=` applies to `@Acme/cli` as well. Returns `None` at
+    /// the default level when the config names no registry at all, so a caller
+    /// can fall back to [`crate::registry::DEFAULT_REGISTRY`].
     pub fn registry_for(&self, name: &str) -> Option<&str> {
         if let Some(scope) = scope_of_name(name)
-            && let Some(url) = self.scoped.get(&scope)
+            && let Some(url) = self.scoped.get(&scope.to_ascii_lowercase())
         {
             return Some(url);
         }
@@ -301,24 +296,128 @@ impl Npmrc {
             .find(|credential| target.starts_with(&credential.prefix))
     }
 
-    /// Whether any credential is configured (for a caller that wants to say
-    /// "no token was sent" rather than "the registry said no").
-    pub fn has_credentials(&self) -> bool {
-        !self.credentials.is_empty()
-    }
-
     /// Config keys that were present and are not honoured, by name.
     pub fn ignored_keys(&self) -> &[String] {
         &self.ignored
     }
+
+    /// Registry keys whose configured value was refused and skipped (a bad
+    /// URL seen while reading a user `.npmrc`), by lowercased key name. The
+    /// registry key itself IS honoured, so these are not part of
+    /// [`Self::ignored_keys`]: a caller should warn that the value was
+    /// invalid rather than that the key is unsupported.
+    pub fn invalid_keys(&self) -> &[String] {
+        &self.invalid
+    }
 }
 
+/// The shared body of [`Npmrc::parse`] (lenient = false) and
+/// [`Npmrc::parse_lenient`] (lenient = true).
+///
+/// A repeated key in ONE file takes npm's ini rule: the LAST wins. A `Vec`
+/// plus a stable sort would keep the FIRST (a stable sort preserves input
+/// order among equal keys and `credential_for` takes the first match), which
+/// is the opposite of npm -- so credentials collapse to a map keyed by prefix,
+/// where a later insert overwrites an earlier one.
+fn parse_entries(
+    text: &str,
+    env: &dyn Fn(&str) -> Option<String>,
+    lenient: bool,
+) -> Result<Npmrc, NpmrcError> {
+    let mut npmrc = Npmrc::default();
+    for (key, raw) in ini_entries(text) {
+        let value = expand(&raw, env);
+        let key_lower = key.to_ascii_lowercase();
+        if key_lower == "registry" {
+            match check_registry_url(&key_lower, &value) {
+                Ok(url) => npmrc.registry = Some(url),
+                // A skipped bad value still counts as the last one seen: a
+                // later `registry=` wins as usual, and this bad entry does not
+                // leave the earlier one standing.
+                Err(_) if lenient => {
+                    npmrc.registry = None;
+                    npmrc.invalid.push(key_lower.clone());
+                }
+                Err(error) => return Err(error),
+            }
+            continue;
+        }
+        if let Some(scope) = scope_of_registry_key(&key_lower) {
+            match check_registry_url(&key, &value) {
+                Ok(url) => {
+                    npmrc.scoped.insert(scope, url);
+                }
+                Err(_) if lenient => {
+                    npmrc.scoped.remove(&scope);
+                    npmrc.invalid.push(key_lower.clone());
+                }
+                Err(error) => return Err(error),
+            }
+            continue;
+        }
+        if let Some(credential) = credential_of(&key, &value)? {
+            npmrc.credentials.push(credential);
+            continue;
+        }
+        if UNSUPPORTED_KEYS.contains(&key_lower.as_str()) {
+            npmrc.ignored.push(key_lower);
+        }
+    }
+    // Longest prefix first, so `Credential::get` can take the first match and
+    // get npm's rule (a specific key beats a general one).
+    let mut by_prefix: BTreeMap<String, Credential> = BTreeMap::new();
+    for credential in npmrc.credentials.drain(..) {
+        by_prefix.insert(credential.prefix.clone(), credential);
+    }
+    npmrc.credentials = by_prefix.into_values().collect();
+    npmrc.credentials.sort_by(|a, b| {
+        b.prefix
+            .len()
+            .cmp(&a.prefix.len())
+            .then_with(|| a.prefix.cmp(&b.prefix))
+    });
+    npmrc.ignored.sort();
+    npmrc.ignored.dedup();
+    npmrc.invalid.sort();
+    npmrc.invalid.dedup();
+    Ok(npmrc)
+}
+
+/// Reads the PROJECT `.npmrc` strictly.
 fn read_npmrc(path: &Path, env: &dyn Fn(&str) -> Option<String>) -> Result<Npmrc, NpmrcError> {
-    match std::fs::read_to_string(path) {
-        Ok(text) => Npmrc::parse(&text, env),
-        // A file that cannot be read is treated as absent: npm does the same,
-        // and a permissions problem on a user config must not break an
-        // unrelated install.
+    read_npmrc_with(path, env, false)
+}
+
+/// Reads the USER `.npmrc` tolerantly (see [`Npmrc::parse_lenient`]).
+fn read_npmrc_lenient(
+    path: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+) -> Result<Npmrc, NpmrcError> {
+    read_npmrc_with(path, env, true)
+}
+
+/// Reads an `.npmrc` (lenient = [`Npmrc::parse_lenient`], else
+/// [`Npmrc::parse`]). The bytes are decoded lossily so a comment in some
+/// non-UTF-8 encoding (a Latin-1 remark in `~/.npmrc` is common) does not
+/// silently drop the whole file. Only a missing file (and any other read
+/// failure -- npm treats an unreadable config the same) is treated as absent:
+/// a permissions problem or a file removed mid-read must not break an
+/// unrelated install.
+fn read_npmrc_with(
+    path: &Path,
+    env: &dyn Fn(&str) -> Option<String>,
+    lenient: bool,
+) -> Result<Npmrc, NpmrcError> {
+    match std::fs::read(path) {
+        Ok(bytes) => {
+            let text = String::from_utf8_lossy(&bytes);
+            if lenient {
+                Npmrc::parse_lenient(&text, env)
+            } else {
+                Npmrc::parse(&text, env)
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Npmrc::default()),
         Err(_) => Ok(Npmrc::default()),
     }
 }
@@ -340,13 +439,17 @@ pub fn project_npmrc_path(start: &Path) -> Option<PathBuf> {
     None
 }
 
-/// The user `.npmrc`: `$XDG_CONFIG_HOME/npm/npmrc` when that variable is an
-/// absolute path, else `<home>/.npmrc` with `<home>` from `HOME` then
-/// `USERPROFILE`.
+/// The user `.npmrc`, resolved as npm 11 does: `<home>/.npmrc` with `<home>`
+/// from `HOME`, then `USERPROFILE` (measured: npm 11 ignores
+/// `XDG_CONFIG_HOME` entirely, and on Windows `USERPROFILE` fills in when
+/// `HOME` is unset while `HOME` wins when both are set -- the same order as
+/// below).
 ///
-/// An EMPTY or relative `XDG_CONFIG_HOME` counts as unset, as the XDG spec
-/// says -- `XDG_CONFIG_HOME=` taken as written would put the "user" config in
-/// whatever directory oam happens to run in.
+/// The one divergence: on Unix (`!cfg!(windows)`) an absolute
+/// `XDG_CONFIG_HOME` is honoured FIRST, giving
+/// `$XDG_CONFIG_HOME/npm/npmrc` -- oam's documented Unix behaviour. On Windows
+/// `XDG_CONFIG_HOME` is ignored, matching npm; an EMPTY or relative value is
+/// unset, as the XDG spec says.
 fn user_npmrc_path(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
     let absolute = |key: &str| {
         env(key)
@@ -354,6 +457,7 @@ fn user_npmrc_path(env: &dyn Fn(&str) -> Option<String>) -> Option<PathBuf> {
             .map(PathBuf::from)
             .filter(|dir| dir.is_absolute())
     };
+    #[cfg(not(windows))]
     if let Some(xdg) = absolute("XDG_CONFIG_HOME") {
         return Some(xdg.join("npm").join("npmrc"));
     }
@@ -417,8 +521,9 @@ fn unquote(value: &str) -> String {
     value.to_owned()
 }
 
-/// npm's `${VAR}` / `${VAR?}` expansion, measured against
-/// `@npmcli/config/lib/env-replace.js` (npm 11):
+/// npm's `${VAR}` / `${VAR?}` expansion, a faithful port of npm 11's
+/// `@npmcli/config/lib/env-replace.js` and its regex
+/// `(?<!\\)(\\*)\$\{([^${}?]+)(\?)?\}`:
 ///
 /// * `${VAR}` becomes the variable's value when SET, and the LITERAL text
 ///   `${VAR}` when unset -- npm replaces with `$\{name}` (the backslash is
@@ -428,54 +533,74 @@ fn unquote(value: &str) -> String {
 ///   misconfiguration is visible instead of silently sending nothing.
 /// * `${VAR?}` becomes the value when set, and the EMPTY string when unset --
 ///   the `?` modifier is npm's way to ask for a blank fallback.
+/// * A `${` that is not a complete `name}` / `name?}` (no closing `}`, an
+///   empty name, or a `?` not followed by `}`) is literal text and the scan
+///   moves on from just after it -- so an inner `${TOKEN}` later in the same
+///   text still expands.
+/// * Backslash escaping matches npm: `k` backslashes immediately before
+///   `${` mean the expression is escaped when `k` is odd (`(k-1)/2`
+///   backslashes are emitted and the `${...}` stays literal) and expanded
+///   when `k` is even (`k/2` backslashes are emitted before the value).
 /// * A `$` not followed by `{` is a literal `$`.
 ///
 /// npm has NO `${VAR-default}` form: starting to support one would diverge
 /// from every lockfile npm writes and every `.npmrc` npm reads.
 fn expand(text: &str, env: &dyn Fn(&str) -> Option<String>) -> String {
+    let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    while let Some(open) = rest.find("${") {
-        out.push_str(&rest[..open]);
-        let after = &rest[open + 2..];
-        // npm's name class is `[^${}?]+`: a `?` or a brace ends the name, so
-        // the first of either closes the expression.
-        let end = after.find(['}', '?', '$', '{']);
-        let Some(end) = end else {
-            // No `}` at all: the `${` is literal, as npm's regex (which
-            // requires a closing `}`) leaves it.
-            out.push_str(&rest[open..]);
-            return out;
+    let mut cursor = 0;
+    let mut search = 0;
+    while let Some(found) = text[search..].find("${") {
+        let pos = search + found;
+        // `k` backslashes immediately before the `${`; `base` is where the
+        // escape run starts (never before the start of the text).
+        let mut k = 0;
+        while pos > k && bytes[pos - k - 1] == b'\\' {
+            k += 1;
+        }
+        let base = pos - k;
+        // The name is 1+ characters from `[^${}?]`; it ends at the first of
+        // `$`, `{`, `}` or `?`, which must be `}` or `?}` for a match.
+        let name_start = pos + 2;
+        let mut name_end = name_start;
+        while name_end < bytes.len() && !matches!(bytes[name_end], b'$' | b'{' | b'}' | b'?') {
+            name_end += 1;
+        }
+        let (end, modifier) = if name_end > name_start && bytes[name_end..].starts_with(b"}") {
+            (name_end + 1, false)
+        } else if name_end > name_start && bytes[name_end..].starts_with(b"?}") {
+            (name_end + 2, true)
+        } else {
+            // Not a match here: leave the `${` in place and keep scanning
+            // from just after it, so an inner `${...}` can still match.
+            search = pos + 2;
+            continue;
         };
-        if after.as_bytes()[end] != b'}' {
-            // The name ended at a `?` (or a stray brace/dollar). Only `?}` is
-            // npm's modifier; anything else is a literal `${` that the regex
-            // would not have matched.
-            if after[end..].starts_with("?}") {
-                let name = &after[..end];
-                // `${VAR?}` blanks an unset variable.
-                if let Some(value) = env(name) {
-                    out.push_str(&value);
-                }
-                rest = &after[end + 2..];
-                continue;
+        let name = &text[name_start..name_end];
+        out.push_str(&text[cursor..base]);
+        if k % 2 == 1 {
+            // Escaped: the run before `base` is already emitted; emit the
+            // unescaped half of it, then the ORIGINAL literal expression (not
+            // expanded, whether or not it is set).
+            for _ in 0..(k - 1) / 2 {
+                out.push('\\');
             }
-            out.push_str(&rest[open..]);
-            return out;
-        }
-        let name = &after[..end];
-        match env(name) {
-            // Unset: npm leaves the expression as literal text, not empty.
-            None => {
-                out.push_str("${");
-                out.push_str(name);
-                out.push('}');
+            out.push_str(&text[pos..end]);
+        } else {
+            for _ in 0..k / 2 {
+                out.push('\\');
             }
-            Some(value) => out.push_str(&value),
+            match env(name) {
+                Some(value) => out.push_str(&value),
+                None if modifier => {} // `${VAR?}` blanks an unset variable
+                // Unset: npm leaves the expression as literal text, not empty.
+                None => out.push_str(&text[pos..end]),
+            }
         }
-        rest = &after[end + 1..];
+        cursor = end;
+        search = end;
     }
-    out.push_str(rest);
+    out.push_str(&text[cursor..]);
     out
 }
 
@@ -509,32 +634,17 @@ fn scope_of_name(name: &str) -> Option<String> {
 /// context that has no host). The prefix is normalized to end with `/` so a
 /// prefix match stops at a segment boundary.
 fn credential_of(key: &str, value: &str) -> Result<Option<Credential>, NpmrcError> {
-    // A bare `_authToken` / `_auth` (no `//host/:` prefix at all) has an empty
-    // prefix, so it falls through to the host check below and is refused --
-    // npm 9+ refuses it too (ERR_INVALID_AUTH), rather than guessing which
-    // registry it belongs to.
     let (prefix, kind) = key.rsplit_once(':').unwrap_or(("", key));
     let kind_lower = kind.to_ascii_lowercase();
-    let header = match kind_lower.as_str() {
-        "_authtoken" => {
-            if value.is_empty() {
-                // An empty token is "no token", not a header with nothing in
-                // it; npm treats it the same way.
-                return Ok(None);
-            }
-            format!("Bearer {value}")
-        }
-        "_auth" => {
-            if value.is_empty() {
-                return Ok(None);
-            }
-            // `_auth` is already base64 (`user:password`); npm sends it as a
-            // Basic header verbatim.
-            format!("Basic {value}")
-        }
-        _ => return Ok(None),
-    };
-    // The prefix has to be host-scoped: `//host/[path/]`.
+    if !matches!(kind_lower.as_str(), "_authtoken" | "_auth") {
+        return Ok(None);
+    }
+    // The host check runs FIRST, before looking at the value: a bare
+    // `_authToken=` / `_auth=` (no `//host/:` prefix at all) is refused even
+    // when the value is empty -- npm 9+ refuses a hostless credential key with
+    // ERR_INVALID_AUTH rather than guessing which registry it belongs to, and
+    // an empty value does not make the key legitimate. A host-scoped empty
+    // value (`//host/:_authToken=`) falls through to `Ok(None)` below.
     let Some(host) = prefix.strip_prefix("//") else {
         return Err(NpmrcError::CredentialWithoutHost {
             key: key.to_owned(),
@@ -545,6 +655,24 @@ fn credential_of(key: &str, value: &str) -> Result<Option<Credential>, NpmrcErro
             key: key.to_owned(),
         });
     }
+    let header = match kind_lower.as_str() {
+        "_authtoken" => {
+            if value.is_empty() {
+                // An empty token is "no token", not a header with nothing in
+                // it; npm treats it the same way.
+                return Ok(None);
+            }
+            format!("Bearer {value}")
+        }
+        _ => {
+            if value.is_empty() {
+                return Ok(None);
+            }
+            // `_auth` is already base64 (`user:password`); npm sends it as a
+            // Basic header verbatim.
+            format!("Basic {value}")
+        }
+    };
     let mut normalized = format!("//{host}");
     if !normalized.ends_with('/') {
         normalized.push('/');
@@ -589,21 +717,42 @@ fn host_prefix_of(url: &str) -> Option<String> {
     Some(prefix)
 }
 
-/// Validates a registry URL: absolute http(s) with a host, no trailing slash.
-fn check_registry_url(key: &str, value: &str) -> Result<String, NpmrcError> {
+/// The one registry-URL rule, shared by `.npmrc` parsing and
+/// [`crate::registry::Registry::new`] so the two can never disagree.
+///
+/// Returns the trimmed URL (trailing `/` removed) or a reason string. Rules:
+///
+/// * the URL starts with `https://` or `http://`;
+/// * the host -- everything after the scheme up to the first `/`, `?` or `#`
+///   -- is non-empty (`https:///x` has no host);
+/// * the URL carries no query or fragment: a base registry URL with a `?` or
+///   `#` would have a packument path appended after it and mean something else
+///   (`https://h?x=1/lodash` puts `lodash` in the QUERY).
+pub(crate) fn validate_registry_url(value: &str) -> Result<String, String> {
     let trimmed = value.trim_end_matches('/');
-    let bad = || NpmrcError::BadRegistryUrl {
-        key: key.to_owned(),
-        value: value.to_owned(),
-    };
-    let rest = trimmed
+    let Some(rest) = trimmed
         .strip_prefix("https://")
         .or_else(|| trimmed.strip_prefix("http://"))
-        .ok_or_else(bad)?;
-    if rest.is_empty() || rest.starts_with('/') {
-        return Err(bad());
+    else {
+        return Err("expected an absolute http:// or https:// URL".to_owned());
+    };
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    if host_end == 0 {
+        return Err("no host".to_owned());
+    }
+    if rest.contains(['?', '#']) {
+        return Err("a registry URL cannot carry a query or fragment".to_owned());
     }
     Ok(trimmed.to_owned())
+}
+
+/// Validates a registry URL for an `.npmrc` entry, naming the key and value on
+/// failure.
+fn check_registry_url(key: &str, value: &str) -> Result<String, NpmrcError> {
+    validate_registry_url(value).map_err(|_| NpmrcError::BadRegistryUrl {
+        key: key.to_owned(),
+        value: value.to_owned(),
+    })
 }
 
 #[cfg(test)]
@@ -941,9 +1090,10 @@ mod tests {
         );
         std::fs::remove_dir_all(&root).ok();
 
-        // XDG when absolute, else home. "Absolute" is per platform: on
-        // Windows `/xdg` is root-relative (no drive) and is NOT absolute, so
-        // the fixtures carry a drive there.
+        // XDG when absolute on Unix; on Windows npm ignores XDG_CONFIG_HOME
+        // entirely (measured), so a fixture that sets it still resolves to
+        // home. "Absolute" is per platform: on Windows `/xdg` is root-relative
+        // (no drive) and is NOT absolute, so the fixtures carry a drive there.
         let (xdg_dir, home_dir) = if cfg!(windows) {
             ("C:/xdg", "C:/home")
         } else {
@@ -952,13 +1102,36 @@ mod tests {
         let home_npmrc = Some(PathBuf::from(home_dir).join(".npmrc"));
         let xdg_vars = [("XDG_CONFIG_HOME", xdg_dir), ("HOME", home_dir)];
         let xdg = env_of(&xdg_vars);
-        assert_eq!(
-            user_npmrc_path(&xdg),
-            Some(PathBuf::from(xdg_dir).join("npm").join("npmrc"))
-        );
+        if cfg!(windows) {
+            assert_eq!(
+                user_npmrc_path(&xdg),
+                home_npmrc,
+                "on Windows XDG_CONFIG_HOME is ignored (npm 11 does the same)"
+            );
+        } else {
+            assert_eq!(
+                user_npmrc_path(&xdg),
+                Some(PathBuf::from(xdg_dir).join("npm").join("npmrc"))
+            );
+        }
         let home_vars = [("HOME", home_dir)];
         let home = env_of(&home_vars);
         assert_eq!(user_npmrc_path(&home), home_npmrc);
+        // HOME wins over USERPROFILE when both are set, and USERPROFILE is
+        // the fallback when HOME is unset -- the order npm resolves `~` in.
+        let both_vars = [("HOME", home_dir), ("USERPROFILE", "C:/profile")];
+        let both = env_of(&both_vars);
+        assert_eq!(user_npmrc_path(&both), home_npmrc);
+        // USERPROFILE is the Windows fallback (its path is drive-rooted, so
+        // the absolute-path filter only accepts it there).
+        if cfg!(windows) {
+            let profile_vars = [("USERPROFILE", "C:/profile")];
+            let profile = env_of(&profile_vars);
+            assert_eq!(
+                user_npmrc_path(&profile),
+                Some(PathBuf::from("C:/profile").join(".npmrc"))
+            );
+        }
         // A relative XDG is ignored, as the spec says.
         let relative_vars = [("XDG_CONFIG_HOME", "xdg"), ("HOME", home_dir)];
         let relative = env_of(&relative_vars);
@@ -986,5 +1159,210 @@ mod tests {
         );
         assert_eq!(host_prefix_of("ftp://host/x"), None);
         assert_eq!(host_prefix_of("https:///x"), None);
+    }
+
+    /// `${...}` expansion ported from npm 11's env-replace.js. Every expected
+    /// value below was measured against the real npm 11 module; the two
+    /// unclosed-brace rows (`${TOKEN`, `a${MISSING`) ACTUALLY stay unclosed in
+    /// npm (its regex requires the closing `}`), which is what is pinned here.
+    #[test]
+    fn environment_expansion_matches_npm() {
+        let env = env_of(&[("TOKEN", "abc"), ("EMPTY", "")]);
+        let cases = [
+            ("${TOKEN}", "abc"),
+            ("${MISSING}", "${MISSING}"),
+            ("${MISSING?}", ""),
+            ("${}${TOKEN}", "${}abc"),
+            ("${typo ${TOKEN}", "${typo abc"),
+            ("${?}${TOKEN}", "${?}abc"),
+            ("${${TOKEN}", "${abc"),
+            ("${TOKEN", "${TOKEN"),
+            ("a${MISSING", "a${MISSING"),
+            ("\\${TOKEN}", "${TOKEN}"),
+            ("\\\\${TOKEN}", "\\abc"),
+            ("\\${TOKEN", "\\${TOKEN"),
+            ("${EMPTY}x", "x"),
+            ("${TOKEN?}", "abc"),
+        ];
+        for (input, want) in cases {
+            assert_eq!(expand(input, &env), want, "{input:?}");
+        }
+    }
+
+    /// A user `.npmrc` with a Latin-1 comment must not silently disappear: the
+    /// bytes are decoded lossily, so the registry and token still read.
+    #[test]
+    fn a_non_utf8_user_npmrc_is_still_read() {
+        let dir = std::env::temp_dir().join(format!(
+            "oam-npmrc-latin1-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".npmrc");
+        let mut bytes = b"# caf\xe9 comment\nregistry=https://r.example.test\n\
+             //h.example.test/:_authToken=tok\n"
+            .to_vec();
+        bytes.push(0xff);
+        bytes.push(b'\n');
+        std::fs::write(&path, &bytes).unwrap();
+        let npmrc = read_npmrc(&path, &no_env).unwrap();
+        assert_eq!(npmrc.registry(), Some("https://r.example.test"));
+        assert_eq!(
+            npmrc
+                .credential_for("https://h.example.test/x")
+                .map(Credential::header),
+            Some("Bearer tok")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A bad `registry=` in the USER file is skipped and reported instead of
+    /// aborting the whole read, so a project file's own `registry=` still wins
+    /// and the user's tokens survive; the project file stays strict.
+    #[test]
+    fn a_bad_user_registry_is_tolerated_and_reported() {
+        let dir = std::env::temp_dir().join(format!(
+            "oam-npmrc-lenient-{}-{}",
+            std::process::id(),
+            line!()
+        ));
+        let home = dir.join("home");
+        let project = dir.join("project");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            home.join(".npmrc"),
+            "registry=not-a-url\n//h.example.test/:_authToken=tok\n",
+        )
+        .unwrap();
+        std::fs::write(
+            project.join(".npmrc"),
+            "registry=https://project.example.test\n",
+        )
+        .unwrap();
+        let home_str = home.to_string_lossy().into_owned();
+        let env = move |key: &str| (key == "HOME").then(|| home_str.clone());
+        let npmrc = Npmrc::layered(&project, &env).unwrap();
+        assert_eq!(npmrc.registry(), Some("https://project.example.test"));
+        assert_eq!(
+            npmrc
+                .credential_for("https://h.example.test/x")
+                .map(Credential::header),
+            Some("Bearer tok")
+        );
+        assert_eq!(
+            npmrc.invalid_keys(),
+            ["registry"],
+            "the bad user registry is reported as an invalid value, not as an unhonoured key"
+        );
+        assert!(
+            npmrc.ignored_keys().is_empty(),
+            "a bad registry value must not be reported as an unsupported key: {:?}",
+            npmrc.ignored_keys()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The host check runs before the empty-value check: a bare hostless
+    /// credential key is refused even when empty (npm 9+ ERR_INVALID_AUTH),
+    /// while a host-scoped empty value is simply no credential.
+    #[test]
+    fn an_empty_credential_value_still_requires_a_host() {
+        match Npmrc::parse("_authToken=\n", &no_env) {
+            Err(NpmrcError::CredentialWithoutHost { key }) => assert_eq!(key, "_authToken"),
+            other => panic!("expected a hostless refusal, got {other:?}"),
+        }
+        match Npmrc::parse("_auth=\n", &no_env) {
+            Err(NpmrcError::CredentialWithoutHost { key }) => assert_eq!(key, "_auth"),
+            other => panic!("expected a hostless refusal, got {other:?}"),
+        }
+        let npmrc = Npmrc::parse("//h.example.test/:_authToken=\n", &no_env).unwrap();
+        assert!(
+            npmrc.credential_for("https://h.example.test/x").is_none(),
+            "an empty token on a scoped host is no credential"
+        );
+    }
+
+    /// Scoped registry lookup is case-insensitive: keys are lowercased on
+    /// store, so `@ACME:registry=` applies to `@Acme/cli`.
+    #[test]
+    fn a_scoped_registry_is_matched_case_insensitively() {
+        let npmrc = Npmrc::parse("@ACME:registry=https://private.example.test\n", &no_env).unwrap();
+        assert_eq!(
+            npmrc.registry_for("@Acme/cli"),
+            Some("https://private.example.test")
+        );
+        assert_eq!(
+            npmrc.registry_for("@acme/cli"),
+            Some("https://private.example.test")
+        );
+    }
+
+    /// A bad SCOPED registry key in a lenient (user) parse is skipped and
+    /// reported like a bad `registry=`: the scope entry is removed so the
+    /// scope falls back to the default registry, the key is named in
+    /// `invalid_keys` and NOT in `ignored_keys`, and a later good entry for
+    /// the same scope still wins.
+    #[test]
+    fn a_bad_scoped_registry_is_skipped_leniently() {
+        let npmrc = Npmrc::parse_lenient(
+            "registry=https://good.example.test\n@acme:registry=not-a-url\n",
+            &no_env,
+        )
+        .expect("a bad scoped registry is tolerated in a lenient parse");
+        assert_eq!(npmrc.registry(), Some("https://good.example.test"));
+        assert_eq!(
+            npmrc.registry_for("@acme/x"),
+            Some("https://good.example.test"),
+            "the bad scope entry is removed, so the scope falls back to the default"
+        );
+        assert_eq!(npmrc.invalid_keys(), ["@acme:registry"]);
+        assert!(
+            !npmrc.ignored_keys().contains(&"@acme:registry".to_string()),
+            "an invalid value is reported separately from an unsupported key: {:?}",
+            npmrc.ignored_keys()
+        );
+
+        // A later good entry for the same scope wins over the bad one.
+        let npmrc = Npmrc::parse_lenient(
+            "registry=https://good.example.test\n\
+             @acme:registry=not-a-url\n\
+             @acme:registry=https://private.example.test\n",
+            &no_env,
+        )
+        .expect("a later good scoped registry wins");
+        assert_eq!(
+            npmrc.registry_for("@acme/x"),
+            Some("https://private.example.test")
+        );
+        assert_eq!(npmrc.invalid_keys(), ["@acme:registry"]);
+    }
+
+    /// One shared registry-URL rule: `http://a` is a valid base, hostless and
+    /// query/fragment forms are refused.
+    #[test]
+    fn the_registry_url_rule_is_shared() {
+        assert_eq!(validate_registry_url("http://a"), Ok("http://a".to_owned()));
+        assert_eq!(
+            validate_registry_url("https://h/x/"),
+            Ok("https://h/x".to_owned())
+        );
+        assert!(validate_registry_url("https:///x").is_err());
+        assert!(validate_registry_url("https://h?x=1").is_err());
+        assert!(validate_registry_url("https://h#f").is_err());
+        for bad in [
+            "registry=registry.example.test",
+            "registry=/npm",
+            "registry=https://",
+            "registry=https:///x",
+            "registry=https://h?x=1",
+            "registry=https://h#x",
+        ] {
+            match Npmrc::parse(bad, &no_env) {
+                Err(NpmrcError::BadRegistryUrl { .. }) => {}
+                other => panic!("{bad:?} must be refused, got {other:?}"),
+            }
+        }
     }
 }

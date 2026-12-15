@@ -240,7 +240,8 @@ impl Graph {
     ///
     /// Refuses, before touching anything, the shapes this transform does not
     /// model: no root entry, a `workspaces` field, a `link` entry, or a key
-    /// that is neither the root nor a `node_modules/` path.
+    /// that is neither the root nor a valid package path
+    /// ([`crate::lockdoc::package_name_of_key`]).
     fn build(lock: &LockDoc) -> Result<Graph, RemoveError> {
         let keys: Vec<String> = lock.keys().map(str::to_string).collect();
         let index_of: HashMap<String, usize> = keys
@@ -269,7 +270,11 @@ impl Graph {
             if *key == ROOT_KEY {
                 continue;
             }
-            if key.contains("node_modules/") {
+            // The installer's own key rule: a key must be a real
+            // `node_modules/<name>` path, not merely a string that contains
+            // `node_modules/` somewhere (which would admit `xnode_modules/y`
+            // or a `..` segment).
+            if crate::lockdoc::package_name_of_key(key).is_some() {
                 continue;
             }
             return Err(RemoveError::Unsupported {
@@ -359,19 +364,12 @@ impl Graph {
     /// The `(name, kind)` pairs an entry's dependency maps produce, in npm's
     /// load order, so a name listed twice keeps the last kind.
     fn dep_kinds(entry: EntryRef<'_>, is_top: bool) -> Vec<(String, EdgeKind)> {
-        let optional_peer = |name: &str| {
-            entry
-                .field("peerDependenciesMeta")
-                .and_then(Node::as_object)
-                .and_then(|meta| meta.get(name))
-                .and_then(Node::as_object)
-                .and_then(|flags| flags.get("optional"))
-                .and_then(Node::as_bool)
-                == Some(true)
-        };
+        // One reading view of `peerDependenciesMeta` per entry, shared by
+        // every peer name; the optional-peer rule itself lives in `entry`.
+        let meta = entry.field("peerDependenciesMeta").map(Node::to_value);
         let mut out = Vec::new();
         for (name, _) in entry.deps(DepKind::Peer) {
-            let kind = if optional_peer(name) {
+            let kind = if crate::entry::optional_peer(meta.as_ref(), name) {
                 EdgeKind::PeerOptional
             } else {
                 EdgeKind::Peer
@@ -600,11 +598,28 @@ pub fn remove(
     // Validate the lockfile's shape FIRST, before either file is edited, so a
     // refusal leaves both of them exactly as they were. `root_mut` below
     // would otherwise *create* a missing root entry, turning the "no root
-    // entry" refusal into silent damage.
+    // entry" refusal into silent damage. The root entry's four dependency
+    // sections are checked as objects here too: `remove_dep` below would
+    // refuse a non-object section (FieldNotAnObject), but only after the
+    // manifest had already been edited.
     Graph::build(lock)?;
+    let root_entry = lock.root().ok_or_else(|| RemoveError::Unsupported {
+        what: "the lockfile has no root entry (packages[\"\"])".to_string(),
+    })?;
+    for kind in DepKind::ALL {
+        if root_entry
+            .field(kind.key())
+            .is_some_and(|section| section.as_object().is_none())
+        {
+            return Err(RemoveError::Lock(LockError::FieldNotAnObject {
+                field: kind.key().to_string(),
+            }));
+        }
+    }
 
-    // 1. The manifest, and the root entry that mirrors it. Both are edited
-    //    first so a refusal from either leaves nothing half-applied.
+    // 1. The manifest, and the root entry that mirrors it. The root edit
+    //    cannot refuse: its dependency sections were checked as objects
+    //    above, so it never fails after the manifest has been changed.
     let mut to_drop: Vec<String> = Vec::new();
     for name in names {
         let kinds = manifest.remove_dep_everywhere(name)?;
@@ -1067,5 +1082,84 @@ mod tests {
             case.after_lock
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The lockfile key rule is the installer's (`package_name_of_key`), not
+    /// "contains `node_modules/`": a workspace-style key under a real
+    /// directory still passes, while `xnode_modules/y` and a `..` segment are
+    /// refused.
+    #[test]
+    fn lockfile_keys_must_be_real_node_modules_paths() {
+        // A workspace-style key with a genuine node_modules tail passes the
+        // key rule (the root entry here has no `workspaces` field).
+        let workspace_style = r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "dependencies": { "a": "^1.0.0" } },
+    "packages/a/node_modules/x": { "version": "1.0.0" }
+  }
+}
+"#;
+        let lock = LockDoc::parse(workspace_style.as_bytes()).unwrap();
+        assert!(Graph::build(&lock).is_ok());
+
+        for bad in ["xnode_modules/y", "node_modules/../node_modules/x"] {
+            let text = format!(
+                r#"{{
+  "lockfileVersion": 3,
+  "packages": {{
+    "": {{ "dependencies": {{ "a": "^1.0.0" }} }},
+    "node_modules/a": {{ "version": "1.0.0" }},
+    "{bad}": {{ "version": "1.0.0" }}
+  }}
+}}
+"#
+            );
+            let mut manifest =
+                Manifest::parse(br#"{"name":"x","dependencies":{"a":"^1.0.0"}}"#).unwrap();
+            let mut lock = LockDoc::parse(text.as_bytes()).unwrap();
+            let before = String::from_utf8(lock.to_bytes()).unwrap();
+            let manifest_before = String::from_utf8(manifest.to_bytes()).unwrap();
+            let names = vec!["a".to_string()];
+            match remove(&mut manifest, &mut lock, &names) {
+                Err(RemoveError::Unsupported { what }) => {
+                    assert!(what.contains("node_modules path"), "names the rule: {what}");
+                }
+                other => panic!("{bad:?} must be refused, got {other:?}"),
+            }
+            assert_eq!(String::from_utf8(lock.to_bytes()).unwrap(), before);
+            assert_eq!(
+                String::from_utf8(manifest.to_bytes()).unwrap(),
+                manifest_before
+            );
+        }
+    }
+
+    /// A root entry whose dependency section is not an object is refused
+    /// BEFORE the manifest is edited, so a refusal leaves both unchanged.
+    #[test]
+    fn a_non_object_root_section_errors_before_the_manifest_changes() {
+        let text = r#"{
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "dependencies": ["x"] },
+    "node_modules/x": { "version": "1.0.0" }
+  }
+}
+"#;
+        let mut manifest =
+            Manifest::parse(br#"{"name":"x","dependencies":{"x":"^1.0.0"}}"#).unwrap();
+        let mut lock = LockDoc::parse(text.as_bytes()).unwrap();
+        let manifest_before = manifest.to_bytes();
+        let lock_before = lock.to_bytes();
+        let names = vec!["x".to_string()];
+        match remove(&mut manifest, &mut lock, &names) {
+            Err(RemoveError::Lock(LockError::FieldNotAnObject { field })) => {
+                assert_eq!(field, "dependencies");
+            }
+            other => panic!("expected a FieldNotAnObject refusal, got {other:?}"),
+        }
+        assert_eq!(manifest.to_bytes(), manifest_before);
+        assert_eq!(lock.to_bytes(), lock_before);
     }
 }

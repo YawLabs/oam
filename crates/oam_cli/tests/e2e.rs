@@ -38343,6 +38343,40 @@ fn add_refuses_a_file_dependency_by_name() {
 }
 
 #[test]
+fn add_refuses_an_alias_spec_by_name() {
+    // No network is needed: an npm: alias is refused before any request.
+    let manifest = write_temp(
+        "add-alias/package.json",
+        r#"{"name":"add-alias","version":"1.0.0"}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    let manifest_before = std::fs::read_to_string(dir.join("package.json")).unwrap();
+
+    let mut cmd = oam_command(&["add", "x@npm:other@^1"]);
+    cmd.current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"));
+    let out = bounded_output(&mut cmd);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "an alias spec must be refused: {stderr}"
+    );
+    assert!(
+        stderr.contains("OAM-PKG0015") && stderr.contains("alias"),
+        "the refusal names the alias kind; stderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package.json")).unwrap(),
+        manifest_before,
+        "a refusal must leave package.json byte-identical"
+    );
+    assert!(
+        !dir.join("package-lock.json").exists(),
+        "a refusal must not create a lockfile"
+    );
+}
+
+#[test]
 fn add_refuses_a_relative_registry_url() {
     // A relative registry would silently resolve against nothing, so it is
     // refused before any request is made.
@@ -52577,6 +52611,157 @@ fn npmrc_unsupported_key_warns() {
         std::fs::read_to_string(dir.join("package-lock.json")).unwrap(),
         lock_text,
         "no dependency means no reason to touch the lockfile"
+    );
+}
+
+/// A `registry=` value in the USER `~/.npmrc` that is not a usable URL is
+/// skipped, not fatal, and warned as OAM-PKG0023 with wording distinct from an
+/// unsupported key. Same current lockfile shape as `npmrc_unsupported_key_warns`
+/// so the warning renders before any registry is built and no network is used.
+#[test]
+fn npmrc_invalid_user_registry_warns_that_the_value_was_skipped() {
+    let home = scratch_dir("npmrc-invalid-home");
+    std::fs::write(home.join(".npmrc"), "registry=not-a-url\n").unwrap();
+
+    let dir = npmrc_project(
+        "npmrc-invalid",
+        "registry=http://127.0.0.1:9\n",
+        r#"{"name":"npmrc-invalid","version":"1.0.0"}"#,
+    );
+    let lock_text = r#"{
+  "name": "npmrc-invalid",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": { "": { "name": "npmrc-invalid", "version": "1.0.0" } }
+}"#;
+    write_temp("npmrc-invalid/package-lock.json", lock_text);
+
+    let mut cmd = oam_command(&["install", "--frozen-lockfile"]);
+    cmd.current_dir(&dir)
+        .env("HOME", &home)
+        .env("USERPROFILE", &home)
+        .env_remove("XDG_CONFIG_HOME");
+    let out = bounded_output(&mut cmd);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "an invalid user registry must be a warning, not a failure: {stderr}"
+    );
+    assert!(
+        stderr.contains("OAM-PKG0023"),
+        "an invalid .npmrc registry value must be named by code: {stderr}"
+    );
+    assert!(
+        stderr.contains("registry"),
+        "the warning must name the key: {stderr}"
+    );
+    assert!(
+        stderr.contains("not a usable registry URL"),
+        "the warning must use the invalid-value wording: {stderr}"
+    );
+    assert!(
+        !stderr.contains("does not honour"),
+        "an invalid value is skipped, not an unsupported key: {stderr}"
+    );
+}
+
+/// A published package whose dependency range is a git spec does not fail
+/// `oam add`: the resolver skips the unmodellable transitive edge and the CLI
+/// warns about it as OAM-PKG0024, naming requester, dependency and spec. The
+/// lockfile holds the parent and not the skipped dependency. A second run with
+/// `--json` emits the same warning as an ODIF JSONL line on stderr.
+///
+/// `--no-install` keeps the run off the tarball fetch/extract path, so no
+/// `node_modules` is expected; only the manifest and lockfile are checked.
+#[test]
+fn add_warns_about_a_skipped_transitive_spec() {
+    use oam_test_registry::{PackageVersion, Registry as FakeRegistry, Universe};
+    let mut universe = Universe::new();
+    universe
+        .publish(
+            "parent",
+            PackageVersion::new("1.0.0")
+                .dependency("x", "git+https://example.test/x.git")
+                .file("index.js", "1"),
+        )
+        .unwrap();
+    let fake = FakeRegistry::start(universe).expect("start the fake registry");
+
+    let manifest = write_temp(
+        "add-skip/package.json",
+        r#"{"name":"add-skip","version":"1.0.0"}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    let registry_url = fake.url();
+
+    let mut cmd = oam_command(&["add", "parent", "--registry", &registry_url, "--no-install"]);
+    cmd.current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"));
+    let out = bounded_output(&mut cmd);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "a skipped transitive spec is a warning, not a failure: {stderr}"
+    );
+    for needle in [
+        "OAM-PKG0024",
+        "parent",
+        "x",
+        "git+https://example.test/x.git",
+    ] {
+        assert!(
+            stderr.contains(needle),
+            "the warning must mention {needle:?}: {stderr}"
+        );
+    }
+    let manifest_text = std::fs::read_to_string(dir.join("package.json")).unwrap();
+    assert!(
+        manifest_text.contains("\"parent\""),
+        "package.json gained the dependency: {manifest_text}"
+    );
+    let lock_text = std::fs::read_to_string(dir.join("package-lock.json"))
+        .expect("oam add must write the lockfile");
+    assert!(
+        lock_text.contains("node_modules/parent"),
+        "the lockfile holds the parent: {lock_text}"
+    );
+    assert!(
+        !lock_text.contains("node_modules/x"),
+        "the skipped dependency must be left out of the lockfile: {lock_text}"
+    );
+
+    // --json: the warning is one ODIF JSONL line on stderr.
+    let manifest_json = write_temp(
+        "add-skip-json/package.json",
+        r#"{"name":"add-skip-json","version":"1.0.0"}"#,
+    );
+    let dir_json = manifest_json.parent().unwrap();
+    let mut cmd = oam_command(&[
+        "add",
+        "parent",
+        "--registry",
+        &registry_url,
+        "--no-install",
+        "--json",
+    ]);
+    cmd.current_dir(dir_json)
+        .env("OAM_CACHE_DIR", dir_json.join("oam-cache"));
+    let out_json = bounded_output(&mut cmd);
+    let stderr_json = String::from_utf8_lossy(&out_json.stderr);
+    assert!(
+        out_json.status.success(),
+        "the --json add must succeed; stderr: {stderr_json}"
+    );
+    let diag = stderr_json
+        .lines()
+        .filter(|l| l.starts_with('{'))
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l).ok())
+        .find(|v| v["code"] == "OAM-PKG0024")
+        .unwrap_or_else(|| panic!("no OAM-PKG0024 JSONL line on stderr: {stderr_json}"));
+    let text = diag.to_string();
+    assert!(
+        text.contains("parent") && text.contains("git+https://example.test/x.git"),
+        "the JSONL diagnostic names requester and spec: {diag}"
     );
 }
 

@@ -34,9 +34,9 @@
 //! simply sorts normally, which is what npm does when `avoid` is unset.
 //!
 //! The returned manifest is the packument's own version object, unmodified:
-//! npm runs `npm-normalize-package-bin` over it on the way out, which oam
-//! does when it writes the lockfile entry instead (the `bin` field it reads
-//! is already normalized by `link_bins`).
+//! npm runs `npm-normalize-package-bin` over it on the way out; oam does not
+//! normalize `bin` at all. `entry.rs` copies the field verbatim, and
+//! `oam_loader`'s `link_bins` accepts both the string and the object forms.
 
 use std::collections::BTreeMap;
 
@@ -222,7 +222,8 @@ fn candidates(name: &str, packument: &Value) -> Result<Vec<Candidate>, PickError
     Ok(out)
 }
 
-/// A packument's `dist-tags`, lowercased keys as npm's are.
+/// A packument's `dist-tags`, keys kept exactly as the registry sent them:
+/// npm looks a dist-tag up by its exact key.
 fn dist_tags(packument: &Value) -> BTreeMap<String, String> {
     packument
         .get("dist-tags")
@@ -341,7 +342,16 @@ pub fn pick(
         };
     }
 
-    let range_text = if is_tag(text) { "*" } else { text };
+    // A named tag returned above (its version, or `UnknownTag`), so for a
+    // non-empty spec `text` is a version or range. An empty spec is the
+    // implicit `latest`, which the shortcut below reads off `dist-tags`, so
+    // its range is `*`.
+    let range_text = if wanted.is_empty() {
+        "*"
+    } else {
+        debug_assert!(!is_tag(text), "every tag case returned above");
+        text
+    };
     let options = Options::LOOSE;
     let range = Range::parse_with(range_text, options).map_err(|_| PickError::NoMatch {
         name: name.to_owned(),
@@ -454,8 +464,10 @@ fn within_before(packument: &Value, version: &str, before: Option<&str>) -> bool
 }
 
 /// Seconds since the Unix epoch for an ISO-8601 timestamp, or `None` when it
-/// is not one. Handles the `YYYY-MM-DDTHH:MM:SS(.fff)?Z` shape a registry
-/// serves; a date alone is midnight UTC.
+/// is not one. Handles the `YYYY-MM-DDTHH:MM:SS(.fff)?(Z|+HH:MM|-HH:MM)` shape
+/// a registry serves (also a bare `+HH`/`-HH`); a date alone is midnight UTC.
+/// An impossible calendar date (`2020-02-31`) or an out-of-range offset is
+/// rejected rather than rolled over.
 fn parse_iso_seconds(text: &str) -> Option<i64> {
     let text = text.trim();
     let (date, rest) = match text.split_once(['T', 't', ' ']) {
@@ -466,15 +478,37 @@ fn parse_iso_seconds(text: &str) -> Option<i64> {
     let year: i64 = parts.next()?.parse().ok()?;
     let month: i64 = parts.next()?.parse().ok()?;
     let day: i64 = parts.next()?.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    if !(1..=12).contains(&month) {
         return None;
     }
-    let (hour, minute, second) = match rest {
-        None => (0, 0, 0),
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let month_days = match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if !(1..=month_days).contains(&day) {
+        return None;
+    }
+    let (hour, minute, second, offset) = match rest {
+        None => (0, 0, 0, 0),
         Some(rest) => {
-            let rest = rest.trim_end_matches(['Z', 'z']);
-            let rest = rest.split(['+']).next().unwrap_or(rest);
-            let mut time = rest.split(':');
+            let rest = rest.trim();
+            // Split off the zone designator: `Z`/`z` is UTC, `+HH:MM`/`-HH:MM`
+            // (or bare `+HH`/`-HH`) is a numeric offset from UTC. Local time
+            // in offset +HH:MM means UTC = local - offset.
+            let (time, offset) = if let Some(stripped) = rest.strip_suffix(['Z', 'z']) {
+                (stripped, 0)
+            } else if let Some(at) = rest.rfind(['+', '-']) {
+                let (time, zone) = rest.split_at(at);
+                (time, parse_zone(zone)?)
+            } else {
+                // No zone designator: read as UTC, as before.
+                (rest, 0)
+            };
+            let mut time = time.split(':');
             let hour: i64 = time.next()?.parse().ok()?;
             let minute: i64 = time.next().unwrap_or("0").parse().ok()?;
             let second: i64 = time
@@ -485,7 +519,7 @@ fn parse_iso_seconds(text: &str) -> Option<i64> {
                 .unwrap_or("0")
                 .parse()
                 .ok()?;
-            (hour, minute, second)
+            (hour, minute, second, offset)
         }
     };
     // Days from civil date (Howard Hinnant's algorithm), valid for the
@@ -497,7 +531,31 @@ fn parse_iso_seconds(text: &str) -> Option<i64> {
     let doy = (153 * mp + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146097 + doe - 719468;
-    Some(days * 86400 + hour * 3600 + minute * 60 + second)
+    Some(days * 86400 + hour * 3600 + minute * 60 + second - offset)
+}
+
+/// Seconds a `+HH:MM`/`-HH:MM` zone suffix is ahead of UTC, or `None` when it
+/// is malformed or out of range (hours at most 23, minutes at most 59).
+fn parse_zone(zone: &str) -> Option<i64> {
+    let sign = match *zone.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let body = &zone[1..];
+    let (hh, mm) = match body.split_once(':') {
+        Some((hh, mm)) => (hh, mm),
+        None => (body, "0"),
+    };
+    if hh.is_empty() || hh.len() > 2 || mm.len() > 2 {
+        return None;
+    }
+    let hours: i64 = hh.parse().ok()?;
+    let minutes: i64 = mm.parse().ok()?;
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    Some(sign * (hours * 3600 + minutes * 60))
 }
 
 #[cfg(test)]
@@ -771,6 +829,46 @@ mod tests {
         assert!(
             parse_iso_seconds("2020-06-01T00:00:00Z") < parse_iso_seconds("2021-06-01T12:00:00Z")
         );
+    }
+
+    /// Numeric timezone offsets are honoured (UTC = local - offset) and
+    /// impossible calendar dates are rejected rather than rolled over.
+    #[test]
+    fn iso_parsing_handles_offsets_and_rejects_impossible_dates() {
+        assert_eq!(parse_iso_seconds("1970-01-01T02:00:00+02:00"), Some(0));
+        // -05:00 is behind UTC, so its local evening is later in UTC.
+        assert_eq!(
+            parse_iso_seconds("1969-12-31T19:00:00-05:00"),
+            Some(0),
+            "-05:00 shifts forward"
+        );
+        assert_eq!(
+            parse_iso_seconds("2020-01-01T00:00:00Z"),
+            Some(1_577_836_800)
+        );
+        assert_eq!(parse_iso_seconds("2020-02-31"), None);
+        assert_eq!(parse_iso_seconds("2021-02-29"), None);
+        assert!(parse_iso_seconds("2020-02-29").is_some(), "leap year");
+        assert_eq!(parse_iso_seconds("2020-01-01T00:00:00-24:00"), None);
+        assert_eq!(parse_iso_seconds("2020-01-01T00:00:00+02:60"), None);
+        // A bare-hour offset (`+HH`/`-HH`) means zero minutes, so it shifts
+        // exactly like the `:00` form.
+        assert_eq!(parse_iso_seconds("1970-01-01T02:00:00+02"), Some(0));
+        assert_eq!(parse_iso_seconds("1969-12-31T19:00:00-05"), Some(0));
+        // A malformed zone is rejected: nothing after the sign, or more than
+        // two hour digits.
+        assert_eq!(parse_iso_seconds("2020-01-01T00:00:00+"), None);
+        assert_eq!(parse_iso_seconds("2020-01-01T00:00:00+123:00"), None);
+        // A one-digit minute field is accepted and read as that many minutes:
+        // 2020-01-01T00:00:00Z is 1577836800, and +02:05 is 7500 s ahead.
+        assert_eq!(
+            parse_iso_seconds("2020-01-01T00:00:00+02:5"),
+            Some(1_577_836_800 - 7_500)
+        );
+        assert_eq!(parse_zone("+123:00"), None);
+        assert_eq!(parse_zone("+"), None);
+        // A date alone is still midnight UTC.
+        assert_eq!(parse_iso_seconds("1970-01-01"), Some(0));
     }
 
     /// A prerelease version is not chosen for a plain range unless the range

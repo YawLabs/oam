@@ -420,3 +420,109 @@ fn a_guarded_registry_without_a_token_fails_on_status() {
         other => panic!("expected an HTTP status failure, got {other:?}"),
     }
 }
+
+/// A 429 with `Retry-After` is transient like any other retryable status, and
+/// the header's whole seconds replace the default 500 ms pause before the
+/// retry -- observed as real elapsed time on the wire. The retry is sent with
+/// the same `Accept`, gets the normal answer, and the package resolves.
+///
+/// Only the one-second case is timed here: the 30 s cap on a larger
+/// `Retry-After` is covered by `retry_after_reads_whole_seconds_and_caps` in
+/// `registry.rs`, and sleeping 30 s in a live test is not worth repeating it.
+#[test]
+fn a_rate_limited_429_with_retry_after_is_retried_and_succeeds() {
+    let fake = FakeRegistry::start_with(
+        universe(),
+        Behaviors::new().inject(
+            Route::packument("left-pad"),
+            Fault::RateLimited {
+                retry_after_secs: 1,
+            },
+            1,
+        ),
+    )
+    .expect("start the registry");
+    let registry = Registry::new(Some(&fake.url()), client()).expect("a registry");
+    let rt = runtime();
+
+    let start = std::time::Instant::now();
+    let packument = registry
+        .packument(&rt, "left-pad", 2)
+        .expect("a 429 is retried");
+    let elapsed = start.elapsed();
+
+    assert_eq!(
+        packument.get("name").and_then(|n| n.as_str()),
+        Some("left-pad")
+    );
+    assert!(
+        elapsed >= std::time::Duration::from_millis(900),
+        "the Retry-After: 1 pause was waited out: {elapsed:?}"
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "the retry did not hang: {elapsed:?}"
+    );
+
+    // Exactly two packument requests: the injected 429 and the retry. A 429 is
+    // not a 404, so the corgi fallback never runs.
+    let requests = fake.requests_matching(&Route::Packuments);
+    assert_eq!(
+        requests.len(),
+        2,
+        "one 429 and one retry: {:?}",
+        requests.iter().map(|r| r.status).collect::<Vec<_>>()
+    );
+    assert_eq!(requests[0].status, 429, "the first request hit the fault");
+    assert_eq!(requests[1].status, 200, "the retry got the normal answer");
+    assert_eq!(
+        requests[0].accept(),
+        requests[1].accept(),
+        "the retry is sent with the same Accept as the first request"
+    );
+}
+
+/// A transient failure followed by a final one stops at the final one: the
+/// injected 500 is consumed first (faults are taken before the token check),
+/// the 500 triggers one default pause, and the 401 on the retry ends the loop
+/// at once even with retries left.
+#[test]
+fn a_final_error_after_a_transient_one_returns_immediately() {
+    let fake = FakeRegistry::start_with(
+        universe(),
+        Behaviors::new()
+            .inject(Route::packument("left-pad"), Fault::ServerError, 1)
+            .require_token(Route::Packuments, "needed"),
+    )
+    .expect("start the registry");
+    let registry = Registry::new(Some(&fake.url()), client()).expect("a registry");
+    let rt = runtime();
+
+    let start = std::time::Instant::now();
+    let outcome = registry.packument(&rt, "left-pad", 3);
+    let elapsed = start.elapsed();
+
+    match outcome {
+        Err(RegistryClientError::Http { transient, message }) => {
+            assert!(!transient, "401 is final: {message}");
+            assert!(message.contains("401"), "{message}");
+        }
+        other => panic!("expected a non-transient Http error, got {other:?}"),
+    }
+    assert!(
+        elapsed < std::time::Duration::from_secs(2),
+        "the 401 returned after one retry, not a retry storm: {elapsed:?}"
+    );
+
+    // Exactly two requests: the 500 and the 401. A loop that kept spending its
+    // remaining retries on a final status would show more.
+    let requests = fake.requests_matching(&Route::Packuments);
+    assert_eq!(
+        requests.len(),
+        2,
+        "the 401 ended the loop: {:?}",
+        requests.iter().map(|r| r.status).collect::<Vec<_>>()
+    );
+    assert_eq!(requests[0].status, 500, "the first request hit the fault");
+    assert_eq!(requests[1].status, 401, "the retry hit the token check");
+}
