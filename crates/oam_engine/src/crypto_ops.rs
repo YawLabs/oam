@@ -30,14 +30,77 @@ use rsa::signature::SignatureEncoding;
 use sha2::Digest;
 use std::collections::HashMap;
 
+/// Backend for the plain (non-HMAC) SHA-1 / SHA-256 / SHA-384 / SHA-512
+/// hashers. On Windows arm64 these are ring's BoringSSL ARMv8 SHA assembly:
+/// sha2's own `asm` feature cannot link there (LNK1181, see Cargo.toml), which
+/// left createHash('sha256') on the soft backend. Every other host keeps
+/// RustCrypto's sha1/sha2 unchanged (x86 uses SHA-NI intrinsics, and non-Windows
+/// aarch64 enables sha2's `asm` via Cargo.toml). Both backends expose the same
+/// five operations so the `Hasher` enum and its callers stay identical.
+#[cfg(all(target_arch = "aarch64", target_os = "windows"))]
+mod plain_digest {
+    pub(super) type Sha1 = ring::digest::Context;
+    pub(super) type Sha256 = ring::digest::Context;
+    pub(super) type Sha384 = ring::digest::Context;
+    pub(super) type Sha512 = ring::digest::Context;
+
+    pub(super) fn sha1() -> Sha1 {
+        ring::digest::Context::new(&ring::digest::SHA1_FOR_LEGACY_USE_ONLY)
+    }
+    pub(super) fn sha256() -> Sha256 {
+        ring::digest::Context::new(&ring::digest::SHA256)
+    }
+    pub(super) fn sha384() -> Sha384 {
+        ring::digest::Context::new(&ring::digest::SHA384)
+    }
+    pub(super) fn sha512() -> Sha512 {
+        ring::digest::Context::new(&ring::digest::SHA512)
+    }
+    pub(super) fn update(h: &mut ring::digest::Context, data: &[u8]) {
+        h.update(data);
+    }
+    pub(super) fn finalize(h: ring::digest::Context) -> Vec<u8> {
+        h.finish().as_ref().to_vec()
+    }
+}
+
+#[cfg(not(all(target_arch = "aarch64", target_os = "windows")))]
+mod plain_digest {
+    use sha2::Digest;
+
+    pub(super) type Sha1 = sha1::Sha1;
+    pub(super) type Sha256 = sha2::Sha256;
+    pub(super) type Sha384 = sha2::Sha384;
+    pub(super) type Sha512 = sha2::Sha512;
+
+    pub(super) fn sha1() -> Sha1 {
+        Sha1::new()
+    }
+    pub(super) fn sha256() -> Sha256 {
+        Sha256::new()
+    }
+    pub(super) fn sha384() -> Sha384 {
+        Sha384::new()
+    }
+    pub(super) fn sha512() -> Sha512 {
+        Sha512::new()
+    }
+    pub(super) fn update<D: Digest>(h: &mut D, data: &[u8]) {
+        Digest::update(h, data);
+    }
+    pub(super) fn finalize<D: Digest>(h: D) -> Vec<u8> {
+        h.finalize().to_vec()
+    }
+}
+
 #[derive(Clone)]
 pub(crate) enum Hasher {
     Md5(md5::Md5),
-    Sha1(sha1::Sha1),
+    Sha1(plain_digest::Sha1),
     Sha224(sha2::Sha224),
-    Sha256(sha2::Sha256),
-    Sha384(sha2::Sha384),
-    Sha512(sha2::Sha512),
+    Sha256(plain_digest::Sha256),
+    Sha384(plain_digest::Sha384),
+    Sha512(plain_digest::Sha512),
     HmacMd5(hmac::Hmac<md5::Md5>),
     HmacSha1(hmac::Hmac<sha1::Sha1>),
     HmacSha224(hmac::Hmac<sha2::Sha224>),
@@ -53,11 +116,11 @@ impl Hasher {
     fn new(algorithm: &str) -> Option<Self> {
         Some(match algorithm {
             "md5" => Hasher::Md5(md5::Md5::new()),
-            "sha1" => Hasher::Sha1(sha1::Sha1::new()),
+            "sha1" => Hasher::Sha1(plain_digest::sha1()),
             "sha224" => Hasher::Sha224(sha2::Sha224::new()),
-            "sha256" => Hasher::Sha256(sha2::Sha256::new()),
-            "sha384" => Hasher::Sha384(sha2::Sha384::new()),
-            "sha512" => Hasher::Sha512(sha2::Sha512::new()),
+            "sha256" => Hasher::Sha256(plain_digest::sha256()),
+            "sha384" => Hasher::Sha384(plain_digest::sha384()),
+            "sha512" => Hasher::Sha512(plain_digest::sha512()),
             _ => return None,
         })
     }
@@ -78,11 +141,11 @@ impl Hasher {
     pub(crate) fn update(&mut self, data: &[u8]) {
         match self {
             Hasher::Md5(h) => Digest::update(h, data),
-            Hasher::Sha1(h) => Digest::update(h, data),
+            Hasher::Sha1(h) => plain_digest::update(h, data),
             Hasher::Sha224(h) => Digest::update(h, data),
-            Hasher::Sha256(h) => Digest::update(h, data),
-            Hasher::Sha384(h) => Digest::update(h, data),
-            Hasher::Sha512(h) => Digest::update(h, data),
+            Hasher::Sha256(h) => plain_digest::update(h, data),
+            Hasher::Sha384(h) => plain_digest::update(h, data),
+            Hasher::Sha512(h) => plain_digest::update(h, data),
             Hasher::HmacMd5(h) => Mac::update(h, data),
             Hasher::HmacSha1(h) => Mac::update(h, data),
             Hasher::HmacSha224(h) => Mac::update(h, data),
@@ -95,11 +158,11 @@ impl Hasher {
     pub(crate) fn finalize(self) -> Vec<u8> {
         match self {
             Hasher::Md5(h) => h.finalize().to_vec(),
-            Hasher::Sha1(h) => h.finalize().to_vec(),
+            Hasher::Sha1(h) => plain_digest::finalize(h),
             Hasher::Sha224(h) => h.finalize().to_vec(),
-            Hasher::Sha256(h) => h.finalize().to_vec(),
-            Hasher::Sha384(h) => h.finalize().to_vec(),
-            Hasher::Sha512(h) => h.finalize().to_vec(),
+            Hasher::Sha256(h) => plain_digest::finalize(h),
+            Hasher::Sha384(h) => plain_digest::finalize(h),
+            Hasher::Sha512(h) => plain_digest::finalize(h),
             Hasher::HmacMd5(h) => h.finalize().into_bytes().to_vec(),
             Hasher::HmacSha1(h) => h.finalize().into_bytes().to_vec(),
             Hasher::HmacSha224(h) => h.finalize().into_bytes().to_vec(),
