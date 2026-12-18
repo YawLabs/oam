@@ -24,6 +24,34 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`crypto.createHash('sha256')` (and SHA-1/384/512) uses hardware SHA on Windows arm64.**
+  The sha2 `asm` feature cannot link on `aarch64-pc-windows-msvc`, so Windows arm64 ran the
+  soft Rust backend while macOS arm64 and x86 used hardware SHA. The plain SHA-1/256/384/512
+  digests now route through ring's digest (BoringSSL's ARMv8 assembly) on that target only;
+  MD5, SHA-224, the HMACs and every other host stay on RustCrypto. The `crypto-hash`
+  benchmark row on Windows arm64 was 146.64 ms against bun's 25.46 ms before this.
+- **HTTP/1 connection reuse waits 250 us instead of 1 ms before handing out a just-parked
+  pooled connection (#155).** The 1 ms `FRESH_GATE` was sized on the original 0..5 ms sweep;
+  re-swept 2026-12-18: #155's three e2e tests pass 5 runs of 5 at 250 us and the pool unit
+  test 10 of 10. Back-to-back fetches on one pooled loopback connection went from 1.21 to
+  about 0.50 ms per request (node 0.28-0.42, bun 0.09-0.11). Not re-swept: TLS, WAN, and the
+  400-fresh-origins loop.
+
+### Changed
+
+- **Benchmark harness.** The three `mcp-*` rows are sampled round-robin across runtimes
+  (only `cold-start` stays block-sampled); a new `oam_sdk` row measures the oam binary
+  running the same `@modelcontextprotocol/sdk` server the node/bun rows use; the
+  `ts-cold-start` fixture is erasable-only TypeScript and the node reference row runs on
+  Node 26 again (no flag first, since Node 26 dropped `--experimental-transform-types`);
+  bench refuses a node or bun that does not match `.node-version` / `.bun-version`
+  (`OAM_ALLOW_VERSION_MISMATCH=1` downgrades to a warning); remote rows take their commit
+  stamp from a `.oam-build-commit` file injected into the synced tarball; the benchmark
+  sweep's local and remote legs provision the pinned Node and Bun and detect
+  `BENCH_HARDWARE_CLASS` when it is unset.
+
 ## [0.25.0] - 2026-12-15
 
 ### Fixed
