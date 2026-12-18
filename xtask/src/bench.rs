@@ -1552,6 +1552,7 @@ const NODE_TS_FLAG_ATTEMPTS: [&str; 2] = [
 
 /// Which TypeScript mode runs the fixture under the installed node, probed
 /// against the real fixture, cheapest mode first:
+///
 ///   1. no flag (`node entry.ts`) -- Node 22.18+/24/25/26 strip types
 ///      natively, and the fixture is erasable-only so this is what a current
 ///      node uses;
@@ -1559,6 +1560,7 @@ const NODE_TS_FLAG_ATTEMPTS: [&str; 2] = [
 ///   3. `--experimental-transform-types` -- only for a node with neither of
 ///      the above (an enum-bearing fixture would need it; this one has no
 ///      enum, so it is the last resort).
+///
 /// Returns `Ok(NODE_TS_NATIVE)` for the no-flag run, else the flag string.
 /// `Err` carries the last mode's reason for the console line.
 fn probe_node_ts_flag(node: &Runtime, entry: &Path) -> std::result::Result<String, String> {
