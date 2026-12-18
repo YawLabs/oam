@@ -117,7 +117,25 @@ type H2Sender = http2::SendRequest<ReqBody>;
 /// connection, lost no POST and read none twice -- the same as node, 0.22.0
 /// and this wait. The gate stays: it is what #155's tables were measured
 /// with, and a slower link or a busier host widens the race it covers.
-const FRESH_GATE: Duration = Duration::from_millis(1);
+///
+/// RE-SWEPT 2026-12-18 (Windows arm64, oam 0.25.0 + this change): 250 us is
+/// the new window. Evidence: #155's three e2e tests (`a_post_written_after_
+/// a_just_pooled_connections_fin_is_not_lost`, `a_get_hop_after_a_302_and_
+/// fin_is_read_exactly_once`, `the_fin_gate_holds_over_tls_for_a_get_hop_and_
+/// a_post_after_a_fin`) in the debug test binary passed 5 runs out of 5 (0
+/// failures, 15 test executions); `a_just_parked_entry_delays_the_checkout_
+/// by_the_fresh_gate` passed 10 runs out of 10 at this window (one failure
+/// before that sweep happened while other builds were saturating the box --
+/// it is a timing test and was alone in failing); the benchmark's http
+/// fixture (node:http loopback server, 200 sequential fetch) went from
+/// 1.21 ms/req back-to-back at 1 ms to 0.50-0.52 ms/req at 250 us (node
+/// 0.28-0.42, bun 0.09-0.11), and with a 2 ms pause between requests oam
+/// (2.347 ms/req) tracks node (2.189) -- the gate is now a small part of
+/// the per-request cost, not the whole of it. NOT re-swept: TLS, WAN, and
+/// the 400-fresh-origins loop; a slower link or a busier host widens the
+/// race this window covers. 0 us was tried in the aborted run before this
+/// one with no recorded sweep, so it is not claimed here.
+const FRESH_GATE: Duration = Duration::from_micros(250);
 
 /// How long a connection has to sit idle before it has shown it is staying
 /// open, for an origin that has closed one right after answering on it
@@ -1647,14 +1665,15 @@ mod tests {
             old.is_some(),
             "the second parked entry must be available to the checkout once the gate is past"
         );
-        // The gate stays at a swept window (>=500us: the sweep's floor was
-        // 1ms, and 0 reproduced the #155 gap). A constant dropped to zero
-        // fails here, not on an expectation derived from the same constant
-        // it would be testing.
+        // The gate stays at a swept window (>=250us; the 2026-12-18 re-sweep
+        // set 250us as the floor, and 0 reproduced the #155 gap in the
+        // original sweep). A constant dropped below the floor fails here, not
+        // on an expectation derived from the same constant it would be
+        // testing.
         assert!(
-            FRESH_GATE >= Duration::from_micros(500),
-            "FRESH_GATE must stay at a swept window of at least 500us (the #155 sweep's \
-             floor is 1ms; 0 measured at the gap), got {FRESH_GATE:?}"
+            FRESH_GATE >= Duration::from_micros(250),
+            "FRESH_GATE must stay at a swept window of at least 250us (the 2026-12-18 \
+             re-sweep's floor; the original sweep measured 0 at the #155 gap), got {FRESH_GATE:?}"
         );
         // And the checkout must actually sleep the window out -- on an
         // admissible measurement only (see the retry loop above). The first
