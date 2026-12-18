@@ -3652,12 +3652,13 @@ not streamed. Pinned against Node by `fetch_streams_a_readable_stream_or_async_i
   loop has read the FIN. oam's redirect loop still has no event-loop tick between the 3xx and
   the hop, and a checkout takes the connection whose response just completed; #155's fix is
   therefore in the pool: `reuse_h1` pops the entry FIRST (so no concurrent checkout can swap
-  a younger one in mid-wait), sleeps until it is `FRESH_GATE` -- 1 ms, tokio's timer rounding
-  -- re-reads the sender, and drops the entry if its dispatcher read the FIN during the wait,
+  a younger one in mid-wait), waits until it is `FRESH_GATE` -- 250 us since the 2026-12-18
+  re-sweep, waited out by yielding to the reactor (not a timer) -- re-reads the sender, and
+  drops the entry if its dispatcher read the FIN during the wait,
   dialing fresh instead of writing into the close. It is a timing heuristic, not a guarantee:
-  a FIN still in flight after 1 ms can be raced, and the e2e guard
+  a FIN still in flight after 250 us can be raced, and the e2e guard
   `a_post_written_after_a_just_pooled_connections_fin_is_not_lost` tolerates 2 losses per
-  400. Over TLS 1 ms is not enough -- the close is a close_notify record a busy server sends
+  400. Over TLS 250 us is not enough -- the close is a close_notify record a busy server sends
   a turn or more of its event loop after the answer, and 102-135 of 1,000 `GET` + `302`
   hops were read twice against a node TLS server where plain TCP and node's own client
   measure 0 -- so since 0.19.1 the pool also learns (#312), for http and https alike: an

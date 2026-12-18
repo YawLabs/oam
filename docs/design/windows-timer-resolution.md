@@ -184,3 +184,8 @@ mostly idle MCP sidecar, and buy nothing that is currently measurable.
 
 Related: #506 (the gate's tick, fixed), #510 (the fix), #155 (the gate's
 reason to exist), #301 (the gate itself), #507 (this decision).
+
+Amended 2026-12-18: `FRESH_GATE` is now 250 us, not 1 ms (re-swept on Windows
+arm64; see the constant in `crates/oam_core/src/http_client/pool.rs`). The
+analysis above is unchanged -- the 1 ms figures are the decision's own
+measurements -- but "the gate stays" no longer means "the gate stays at 1 ms".

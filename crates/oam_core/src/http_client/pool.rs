@@ -148,7 +148,8 @@ const FRESH_GATE: Duration = Duration::from_micros(250);
 /// Why there is such a rule. A server that answers and closes in one go --
 /// a 3xx then `end()`, an answer on the last request of a keep-alive budget
 /// -- leaves a pooled connection whose close is still on its way, and
-/// [`FRESH_GATE`] only covers a close that takes about a millisecond. Over
+/// [`FRESH_GATE`] only covers a close that takes about `FRESH_GATE` long (the
+/// 2026-12-18 re-sweep shrank it from a millisecond to 250 us). Over
 /// TLS it takes longer: the close is a close_notify record the server sends
 /// a turn or more of its event loop after the answer, and those turns are
 /// long while it is busy with other handshakes. Measured against a node
