@@ -2507,6 +2507,10 @@ mod tests {
         if from_git == "unknown" {
             return; // not a git checkout here; nothing to compare against
         }
+        // Writing a file into the repo root makes the tree dirty, so the
+        // second call can legitimately gain a `+wip` suffix. What must not
+        // change is the commit: the stray stamp's "deadbee" must never win.
+        let strip_wip = |s: &str| s.strip_suffix("+wip").unwrap_or(s).to_string();
         // A stamp file at the repo root must not win when git answered.
         let stamp = repo.join(COMMIT_STAMP_FILE);
         let existed = stamp.is_file();
@@ -2518,8 +2522,13 @@ mod tests {
             let _ = std::fs::remove_file(&stamp);
         }
         assert_eq!(
-            with_stamp, from_git,
+            strip_wip(&with_stamp),
+            strip_wip(&from_git),
             "a stray .oam-build-commit must not override git's answer"
+        );
+        assert!(
+            !with_stamp.contains("deadbee"),
+            "the stamp file's content leaked into the commit: {with_stamp}"
         );
     }
 
