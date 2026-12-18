@@ -31,8 +31,9 @@
 #     build        -- release build for the HOST triple -> dist/oam-<triple>
 #                     + release-binary smoke
 #     bench        -- cargo run -p xtask -- bench --release --compare
-#                     (pinned node for the comparison columns; missing bun
-#                     just drops that column -- best-effort install attempted)
+#                     (pinned node and pinned bun for the comparison columns;
+#                     an unavailable pinned bun drops that column -- see
+#                     scripts/lib/bun-pin.sh)
 #     io-uring-ab  -- Linux-only same-binary A/B (bench.yml io-uring-ab parity)
 #     gc           -- reclaim accreted cargo output (scripts/gc-target.sh):
 #                     incremental/ wholesale + a reachability sweep of the
@@ -73,6 +74,15 @@
 # reason. Mechanism and rationale: scripts/lib/node-pin.sh.
 # OAM_ALLOW_NODE_MISMATCH=1 (which the orchestrators do NOT forward) downgrades
 # that to a warning for a dispatch run by hand on the host.
+#
+# Pinned Bun: the bench's bun column runs against exactly the Bun in
+# .bun-version, provisioned from github.com/oven-sh/bun into
+# ~/.cache/oam-bun/bun-v<version>-<platform> (sha256-verified against the
+# tag's SHASUMS256.txt) and put FIRST on PATH by use_pinned_bun. It is an
+# optional comparison column, not an oracle: when it cannot be provisioned the
+# dispatch warns, strips any other bun off PATH (the bench harness bails on a
+# bun version mismatch) and runs without that column. Mechanism:
+# scripts/lib/bun-pin.sh.
 #
 # Cache layout: everything stays repo-relative (xtask resolves the oam binary
 # at `<repo>/target/<profile>/oam` and self-builds there, ignoring
@@ -237,6 +247,56 @@ use_pinned_node() {
     return 0
   fi
   die "could not put the pinned Node (.node-version) first on PATH -- reason above. The oracle must be that exact Node on every leg: fix the host (outbound HTTPS to nodejs.org, curl or wget, sha256sum or shasum) rather than fall back to its own node."
+}
+
+# use_pinned_bun: put the pinned Bun (.bun-version) first on PATH for the rest
+# of this shell, provisioning it on first use. Unlike the Node oracle this is
+# only a comparison column: failure warns, strips any other bun off PATH so the
+# bench harness cannot pick up a version it refuses, and returns 0 so the bench
+# runs without that column.
+use_pinned_bun() {
+  local lib="scripts/lib/bun-pin.sh"
+  if [ ! -f "$lib" ]; then
+    warn "$lib is missing -- the bun column is dropped"
+    return 0
+  fi
+  # shellcheck source=lib/bun-pin.sh
+  . "$lib"
+  if bun_pin_use "."; then
+    note "bun $(bun --version) at $(command -v bun) (pinned by .bun-version)"
+    return 0
+  fi
+  warn "pinned Bun (.bun-version) unavailable (reason above) -- the bun column is dropped"
+  bun_pin_strip_host \
+    || warn "a host bun still resolves after stripping PATH -- the bench harness may bail on the bun version mismatch"
+  return 0
+}
+
+# bench_hardware_class: a plain class-of-machine string for BENCH_HARDWARE_CLASS
+# (CPU model plus installed memory, never a hostname). macOS: sysctl's
+# machdep.cpu.brand_string and hw.memsize ("Apple M1, 8 GB"); Linux: the first
+# `model name` in /proc/cpuinfo and MemTotal from /proc/meminfo. Non-zero when
+# neither could be read (the bench then records "unknown").
+bench_hardware_class() {
+  local cpu="" mem="" bytes kb
+  case "$(uname -s 2>/dev/null)" in
+    Darwin)
+      cpu="$(sysctl -n machdep.cpu.brand_string 2>/dev/null | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+      bytes="$(sysctl -n hw.memsize 2>/dev/null | tr -dc '0-9')"
+      if [ -n "$bytes" ]; then mem="$(( (bytes + 536870912) / 1073741824 )) GB"; fi
+      ;;
+    Linux)
+      cpu="$(awk -F: '/^model name[[:space:]]*:/ { sub(/^[[:space:]]+/, "", $2); sub(/[[:space:]]+$/, "", $2); print $2; exit }' /proc/cpuinfo 2>/dev/null | tr -d '\r')"
+      kb="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null | tr -dc '0-9')"
+      if [ -n "$kb" ]; then mem="$(( (kb + 524288) / 1048576 )) GB"; fi
+      ;;
+    *) return 1 ;;
+  esac
+  if [ -n "$cpu" ] && [ -n "$mem" ]; then printf '%s, %s' "$cpu" "$mem"
+  elif [ -n "$cpu" ]; then printf '%s' "$cpu"
+  elif [ -n "$mem" ]; then printf '%s' "$mem"
+  else return 1
+  fi
 }
 
 remote_prep() {
@@ -512,14 +572,13 @@ build_mac_x64() {
 
 run_bench() {
   use_pinned_node
-  # bun is optional (a missing bun just drops that column) -- try the official
-  # installer once, non-blocking, matching bench.yml's install step.
-  if ! command -v bun >/dev/null 2>&1; then
-    export PATH="$HOME/.bun/bin:$PATH"
-    if ! command -v bun >/dev/null 2>&1; then
-      warn "bun not on PATH -- attempting install (non-blocking)"
-      (curl -fsSL https://bun.sh/install | bash) >/dev/null 2>&1 \
-        || warn "bun install failed -- bench runs without the bun column"
+  use_pinned_bun
+  # Hardware context for the bench rows when the caller did not name a class.
+  if [ -z "${BENCH_HARDWARE_CLASS+x}" ]; then
+    local hw=""
+    if hw="$(bench_hardware_class)"; then
+      export BENCH_HARDWARE_CLASS="$hw"
+      note "BENCH_HARDWARE_CLASS=$hw (detected)"
     fi
   fi
   node --version || true

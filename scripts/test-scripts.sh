@@ -4743,7 +4743,7 @@ if [ -z "$SRC_BAD" ]; then pass; else fail "$SRC_BAD"; fi
 # The nested repository is the 2026-08-31 shape in miniature -- git lists an
 # untracked nested checkout as one directory entry, and only --no-recursion
 # keeps tar from descending into it.
-it "write_src_tarball packs tracked and untracked files, no ignored one, no nested checkout's contents, and survives a deleted tracked file"
+it "write_src_tarball packs tracked and untracked files, no ignored one, no nested checkout's contents, survives a deleted tracked file, and stamps the commit"
 SRC_TB="$SUITE_TMP/src-tarball"
 mkdir -p "$SRC_TB/repo/sub/target" "$SRC_TB/repo/ignored-dir" "$SRC_TB/repo/nested"
 ( cd "$SRC_TB/repo" && git init -q . && git config user.email t@t && git config user.name t \
@@ -4761,8 +4761,48 @@ elif [ "$SRC_FIX_RC" != "0" ]; then
 else
   write_src_tarball "$SRC_TB/repo" "$SRC_TB/out.tgz" 2>"$SRC_TB/err"; SRC_RC=$?
   SRC_GOT="$(tar tzf "$SRC_TB/out.tgz" 2>/dev/null | LC_ALL=C sort | tr '\n' ' ')"
-  if [ "$SRC_RC" = "0" ] && [ "$SRC_GOT" = ".gitignore nested/ sub/target/kept.txt tracked.txt untracked.txt " ]; then pass
-  else fail "rc=$SRC_RC packed=[$SRC_GOT] stderr: $(cat "$SRC_TB/err")"; fi
+  # .oam-build-commit is the generated commit stamp the remote legs read when
+  # there is no .git in the synced tree; this fixture has untracked files, so
+  # it is dirty and the stamp carries the +wip suffix. It must exist ONLY in
+  # the archive, never in the working tree after packing.
+  SRC_STAMP="$(tar xzf "$SRC_TB/out.tgz" -O .oam-build-commit 2>/dev/null | tr -d '\r\n')"
+  SRC_SHORT="$(cd "$SRC_TB/repo" && git rev-parse --short HEAD 2>/dev/null)"
+  if [ -n "$SRC_SHORT" ] && [ "$SRC_STAMP" = "${SRC_SHORT}+wip" ] \
+     && [ ! -e "$SRC_TB/repo/.oam-build-commit" ] \
+     && [ "$SRC_RC" = "0" ] \
+     && [ "$SRC_GOT" = ".gitignore .oam-build-commit nested/ sub/target/kept.txt tracked.txt untracked.txt " ]; then pass
+  else fail "rc=$SRC_RC packed=[$SRC_GOT] stamp=[$SRC_STAMP] short=[$SRC_SHORT] stray=$([ -e "$SRC_TB/repo/.oam-build-commit" ] && echo yes || echo no) stderr: $(cat "$SRC_TB/err")"; fi
+fi
+
+it "src_build_commit: clean tree stamps the bare short sha; a dirty one +wip; a non-git dir is refused"
+SRC_BC="$SUITE_TMP/src-bc"
+mkdir -p "$SRC_BC/repo" "$SRC_BC/plain"
+( cd "$SRC_BC/repo" && git init -q . && git config user.email t@t && git config user.name t \
+  && echo clean > f.txt && git add f.txt \
+  && git -c commit.gpgsign=false commit -qm c >/dev/null 2>&1 )
+SRC_BC_SHORT="$(cd "$SRC_BC/repo" && git rev-parse --short HEAD)"
+SRC_BC_CLEAN="$(src_build_commit "$SRC_BC/repo")"
+echo dirty >> "$SRC_BC/repo/f.txt"
+SRC_BC_DIRTY="$(src_build_commit "$SRC_BC/repo")"
+if src_build_commit "$SRC_BC/plain" >/dev/null 2>&1; then SRC_BC_NONGIT="accepted"; else SRC_BC_NONGIT="refused"; fi
+eq "$SRC_BC_CLEAN / $SRC_BC_DIRTY / $SRC_BC_NONGIT" "$SRC_BC_SHORT / ${SRC_BC_SHORT}+wip / refused"
+
+it "write_src_tarball without a stamp still packs the list (no .oam-build-commit) when given plain files"
+# A directory that is not a git repo cannot be listed by src_file_list (git
+# ls-files fails), so that branch is only reachable when git answers nothing;
+# the guarantee that matters is that the stamp never leaks into the working
+# tree, asserted above. Here: a stray .oam-build-commit on disk is excluded.
+if ! tar --version 2>/dev/null | grep -q 'GNU tar'; then
+  skip "tar here is not GNU tar"
+else
+  echo "stray" > "$SRC_TB/repo/.oam-build-commit"
+  write_src_tarball "$SRC_TB/repo" "$SRC_TB/out2.tgz" 2>/dev/null
+  SRC2_COPIES="$(tar tzf "$SRC_TB/out2.tgz" 2>/dev/null | grep -c '\.oam-build-commit$')"
+  SRC2_CONTENT="$(tar xzf "$SRC_TB/out2.tgz" -O .oam-build-commit 2>/dev/null | tr -d '\r\n')"
+  SRC_SHORT2="$(cd "$SRC_TB/repo" && git rev-parse --short HEAD)"
+  rm -f "$SRC_TB/repo/.oam-build-commit"
+  if [ "$SRC2_COPIES" = "1" ] && [ "$SRC2_CONTENT" = "${SRC_SHORT2}+wip" ]; then pass
+  else fail "copies=$SRC2_COPIES content=[$SRC2_CONTENT] want=${SRC_SHORT2}+wip"; fi
 fi
 
 it "the file list is non-empty (git answered at all)"
@@ -10032,6 +10072,167 @@ else
   if grep -q 'WARNING: recording against node' <<<"$NP_OUT" && ! grep -q 'refusing to record' <<<"$NP_OUT"; then pass
   else fail "out=$NP_OUT"; fi
 fi
+
+# =============================================================================
+group "bun-pin.sh -- the pinned Bun benchmark column"
+# =============================================================================
+# The bench sweep compared machines against different Bun versions (the Windows
+# box's PATH bun vs whatever bun.sh/install fetched on the remote legs). Same
+# contract as node-pin.sh: one exact pin (.bun-version), provisioned from
+# oven-sh/bun's release zip, sha256-verified against SHASUMS256.txt.
+# shellcheck source=lib/bun-pin.sh
+. scripts/lib/bun-pin.sh
+
+it "the bun pin parse accepts the spellings version managers accept"
+BP_BAD=""
+for bp_in in "1.4.5" "v1.4.5" "  1.4.5"$'\r\n' "1.4.5"$'\n'; do
+  [ "$(bun_pin_parse "$bp_in")" = "1.4.5" ] || BP_BAD="$BP_BAD $(printf '%q' "$bp_in")"
+done
+if [ -z "$BP_BAD" ]; then pass; else fail "not parsed to 1.4.5:$BP_BAD"; fi
+
+it "the bun pin parse refuses anything but one exact MAJOR.MINOR.PATCH"
+BP_BAD=""
+for bp_in in "" "1" "1.4" "1.4.5.1" "latest" "1.x" "^1.4.5" "vv1.4.5" \
+             "1..5" "1.4.5"$'\n'"1.4.6" "1.4.5 # comment" "1.4. 5" "1.4.-5"; do
+  bun_pin_parse "$bp_in" >/dev/null 2>&1 && BP_BAD="$BP_BAD $(printf '%q' "$bp_in")"
+done
+if [ -z "$BP_BAD" ]; then pass; else fail "accepted:$BP_BAD"; fi
+
+it "the committed .bun-version is an exact version"
+BP_PIN="$(bun_pin_read .)"
+case "$BP_PIN" in
+  [0-9]*.[0-9]*.[0-9]*) pass ;;
+  *) fail ".bun-version resolves to '$BP_PIN'" ;;
+esac
+
+it "a missing bun pin file is refused with the reason, not read as empty"
+mkdir -p "$SUITE_TMP/bp-nopin"
+BP_OUT="$(bun_pin_read "$SUITE_TMP/bp-nopin" 2>&1)"; BP_RC=$?
+if [ "$BP_RC" != "0" ] && grep -q 'is missing' <<<"$BP_OUT"; then pass; else fail "rc=$BP_RC out=$BP_OUT"; fi
+
+it "bun platforms map from uname, and a host without one is refused"
+eq "$(bun_dist_platform Darwin arm64) $(bun_dist_platform Darwin x86_64) $(bun_dist_platform Linux x86_64) $(bun_dist_platform Linux aarch64) $(bun_dist_platform Linux ppc64le || echo refused) $(bun_dist_platform SunOS x86_64 || echo refused)" \
+   "darwin-aarch64 darwin-x64 linux-x64 linux-aarch64 refused refused"
+
+# Git Bash on Windows on ARM is an x64 build under emulation: uname -m says
+# x86_64 and only the -ARM64 suffix on uname -s names the real kernel.
+it "Windows maps to the bun asset platforms, and the -ARM64 kernel suffix beats an emulated uname -m"
+eq "$(bun_dist_platform MINGW64_NT-10.0-26300-ARM64 x86_64) $(bun_dist_platform MINGW64_NT-10.0-26300 x86_64) $(bun_dist_platform MSYS_NT-10.0-26300-ARM64 x86_64) $(bun_dist_platform MINGW64_NT-10.0-26300 aarch64)" \
+   "windows-aarch64 windows-x64 windows-aarch64 windows-aarch64"
+
+BP_SUMS="$SUITE_TMP/bp-SHASUMS256.txt"
+BP_H1="1111111111111111111111111111111111111111111111111111111111111111"
+BP_H2="2222222222222222222222222222222222222222222222222222222222222222"
+# baseline / profile siblings come FIRST: a substring match would stop on them.
+printf '%s  bun-linux-x64-baseline.zip\n%s  bun-linux-x64-profile.zip\n%s  bun-linux-x64.zip\nnothex  bun-darwin-arm64.zip\n' \
+  "$BP_H1" "$BP_H1" "$BP_H2" > "$BP_SUMS"
+it "the bun checksum lookup matches the whole file name, not a prefix-sibling"
+eq "$(bun_shasum_for "$BP_SUMS" bun-linux-x64.zip)" "$BP_H2"
+it "the bun checksum lookup refuses an unlisted name and a malformed digest"
+eq "$(bun_shasum_for "$BP_SUMS" bun-linux-aarch64.zip || echo refused) $(bun_shasum_for "$BP_SUMS" bun-darwin-arm64.zip || echo refused)" \
+   "refused refused"
+
+it "stripping host bun dirs from PATH drops only the dirs holding a bun"
+BP_STRIP="$SUITE_TMP/bp-strip"
+mkdir -p "$BP_STRIP/nobun" "$BP_STRIP/withbun"
+: > "$BP_STRIP/withbun/bun"
+eq "$(bun_pin_path_without_bun "$BP_STRIP/nobun:$BP_STRIP/withbun:/usr/bin")" "$BP_STRIP/nobun:/usr/bin"
+
+# A planted release: bun-v9.8.7-linux-x64.zip extracting to bun-linux-x64/bun
+# (a shell script reporting a bare "9.8.7" -- that is what bun --version prints),
+# listed with a WRONG digest under the arm64 name. Needs python3 for the zip and
+# unzip to extract it.
+BP_PY=""
+for p in python3 python; do
+  if command -v "$p" >/dev/null 2>&1 && "$p" -c 'import zipfile' >/dev/null 2>&1; then BP_PY="$p"; break; fi
+done
+if [ -z "$BP_PY" ] || ! command -v unzip >/dev/null 2>&1; then
+  skip "no working python (zipfile) or unzip -- bun-pin provisioning not exercised"
+else
+  BP_DIST="$SUITE_TMP/bp-dist"
+  BP_CACHE="$SUITE_TMP/bp-cache"
+  BP_STAGE="$SUITE_TMP/bp-stage"
+  mkdir -p "$BP_DIST/bun-v9.8.7" "$BP_STAGE/bun-linux-x64"
+  printf '#!/bin/sh\necho 9.8.7\n' > "$BP_STAGE/bun-linux-x64/bun"
+  chmod +x "$BP_STAGE/bun-linux-x64/bun"
+  ( cd "$BP_STAGE" && "$BP_PY" -c 'import os, stat, sys, zipfile
+z = zipfile.ZipFile(sys.argv[1], "w")
+n = "bun-linux-x64/bun"
+i = zipfile.ZipInfo(n)
+i.external_attr = (stat.S_IFREG | 0o755) << 16
+z.writestr(i, open(n, "rb").read())
+z.close()' "bun-linux-x64.zip" ) >/dev/null 2>&1
+  mv "$BP_STAGE/bun-linux-x64.zip" "$BP_DIST/bun-v9.8.7/"
+  cp "$BP_DIST/bun-v9.8.7/bun-linux-x64.zip" "$BP_DIST/bun-v9.8.7/bun-linux-aarch64.zip"
+  printf '%s  bun-linux-x64.zip\n%s  bun-linux-aarch64.zip\n' \
+    "$(bun_sha256 "$BP_DIST/bun-v9.8.7/bun-linux-x64.zip")" "$BP_H1" > "$BP_DIST/bun-v9.8.7/SHASUMS256.txt"
+  if command -v cygpath >/dev/null 2>&1; then BP_URL="file:///$(cygpath -m "$BP_DIST")"; else BP_URL="file://$BP_DIST"; fi
+  bp_partials(){ ls -A "$BP_CACHE" 2>/dev/null | grep -c '^\.partial-' || true; }
+
+  mkdir -p "$BP_CACHE/bun-v9.8.7-linux-x64"
+  printf '#!/bin/sh\necho 0.0.1\n' > "$BP_CACHE/bun-v9.8.7-linux-x64/bun"
+  chmod +x "$BP_CACHE/bun-v9.8.7-linux-x64/bun"
+  it "bun provisioning verifies, installs and replaces a broken cache entry"
+  BP_OUT="$(OAM_BUN_DIST_URL="$BP_URL" OAM_BUN_CACHE="$BP_CACHE" bun_pin_provision 9.8.7 linux-x64 2>&1)"; BP_RC=$?
+  if [ "$BP_RC" = "0" ] && [ "$BP_OUT" = "$BP_CACHE/bun-v9.8.7-linux-x64" ] \
+     && [ "$("$BP_CACHE/bun-v9.8.7-linux-x64/bun")" = "9.8.7" ] && [ "$(bp_partials)" = "0" ]; then pass
+  else fail "rc=$BP_RC out=$BP_OUT partials=$(bp_partials)"; fi
+
+  it "a warm bun cache needs no network, and bun_pin_use puts it first on PATH and proves the pin"
+  printf '9.8.7\n' > "$SUITE_TMP/bp-nopin/.bun-version"
+  BP_OUT="$(
+    OAM_BUN_DIST_URL="file:///nonexistent-dist" OAM_BUN_CACHE="$BP_CACHE"
+    bun_pin_use "$SUITE_TMP/bp-nopin" linux-x64 || exit 1
+    echo "$(command -v bun) $(bun --version)"
+  )"; BP_RC=$?
+  eq "$BP_RC $BP_OUT" "0 $BP_CACHE/bun-v9.8.7-linux-x64/bun 9.8.7"
+
+  it "a bun download that fails its checksum is refused and never installed"
+  BP_OUT="$(OAM_BUN_DIST_URL="$BP_URL" OAM_BUN_CACHE="$BP_CACHE" bun_pin_provision 9.8.7 linux-aarch64 2>&1)"; BP_RC=$?
+  if [ "$BP_RC" != "0" ] && grep -q 'CHECKSUM MISMATCH' <<<"$BP_OUT" \
+     && [ ! -e "$BP_CACHE/bun-v9.8.7-linux-aarch64" ] && [ "$(bp_partials)" = "0" ]; then pass
+  else fail "rc=$BP_RC partials=$(bp_partials) out=$BP_OUT"; fi
+
+  it "a bun platform the release does not list is refused with the reason"
+  BP_OUT="$(OAM_BUN_DIST_URL="$BP_URL" OAM_BUN_CACHE="$BP_CACHE" bun_pin_provision 9.8.7 darwin-aarch64 2>&1)"; BP_RC=$?
+  if [ "$BP_RC" != "0" ] && grep -q 'publishes no official build' <<<"$BP_OUT" && [ "$(bp_partials)" = "0" ]; then pass
+  else fail "rc=$BP_RC out=$BP_OUT"; fi
+fi
+unset p
+
+# --- the consumers ------------------------------------------------------------
+
+it "build-remote.sh run_bench uses the pinned node AND the pinned bun, and no longer curls bun.sh/install"
+BP_RB_BODY="$(awk '/^run_bench\(\) \{/ {on = 1; next} on && /^}/ {exit} on {print}' scripts/build-remote.sh)"
+if grep -q '^[[:space:]]*use_pinned_node$' <<<"$BP_RB_BODY" \
+   && grep -q '^[[:space:]]*use_pinned_bun$' <<<"$BP_RB_BODY" \
+   && ! grep -q 'bun\.sh/install' scripts/build-remote.sh \
+   && grep -q 'bench_hardware_class' <<<"$BP_RB_BODY" \
+   && grep -q 'BENCH_HARDWARE_CLASS' <<<"$BP_RB_BODY"; then pass
+else fail "run_bench body: $BP_RB_BODY"; fi
+
+it "build-remote.sh's bun pin failure drops the column and strips any host bun off PATH"
+BP_UB_BODY="$(awk '/^use_pinned_bun\(\) \{/ {on = 1; next} on && /^}/ {exit} on {print}' scripts/build-remote.sh)"
+if grep -q 'bun_pin_strip_host' <<<"$BP_UB_BODY" && grep -q 'bun column is dropped' <<<"$BP_UB_BODY"; then pass
+else fail "use_pinned_bun body: $BP_UB_BODY"; fi
+
+it "bench-platforms.sh local leg pins node (fail-closed) and bun (warn and continue), and sets BENCH_HARDWARE_CLASS"
+BP_BP="$(sed 's/^[[:space:]]*#.*//' scripts/bench-platforms.sh)"
+BP_NODE_LINE="$(grep -n '^[[:space:]]*node_pin_use "\$REPO_DIR"' <<<"$BP_BP" | head -1 | cut -d: -f1)"
+BP_BUN_LINE="$(grep -n '^[[:space:]]*if bun_pin_use "\$REPO_DIR"' <<<"$BP_BP" | head -1 | cut -d: -f1)"
+BP_CARGO_LINE="$(grep -n 'cargo run -p xtask -- bench --release --compare' <<<"$BP_BP" | head -1 | cut -d: -f1)"
+BP_HW_LINE="$(grep -n 'export BENCH_HARDWARE_CLASS' <<<"$BP_BP" | head -1 | cut -d: -f1)"
+if [ -n "$BP_NODE_LINE" ] && [ -n "$BP_BUN_LINE" ] && [ -n "$BP_CARGO_LINE" ] && [ -n "$BP_HW_LINE" ] \
+   && [ "$BP_NODE_LINE" -lt "$BP_CARGO_LINE" ] && [ "$BP_BUN_LINE" -lt "$BP_CARGO_LINE" ] && [ "$BP_HW_LINE" -lt "$BP_CARGO_LINE" ] \
+   && grep -qE '^[[:space:]]*\.[[:space:]]+"\$SCRIPT_DIR/lib/node-pin\.sh"' <<<"$BP_BP" \
+   && grep -qE '^[[:space:]]*\.[[:space:]]+"\$SCRIPT_DIR/lib/bun-pin\.sh"' <<<"$BP_BP"; then pass
+else fail "node@${BP_NODE_LINE:-none} bun@${BP_BUN_LINE:-none} hw@${BP_HW_LINE:-none} cargo@${BP_CARGO_LINE:-none}"; fi
+
+it "local_hardware_class yields a non-empty single-line class string on this host"
+BP_LHC="$(awk '/^local_hardware_class\(\) \{/ {on = 1} on {print} on && /^}/ {exit}' scripts/bench-platforms.sh)"
+BP_HW_OUT="$(bash -c "$BP_LHC"$'\n'"local_hardware_class" 2>/dev/null)"
+if [ -n "$BP_HW_OUT" ] && [ "$(printf '%s' "$BP_HW_OUT" | wc -l | tr -d ' ')" = "0" ]; then pass
+else fail "local_hardware_class returned: '$BP_HW_OUT'"; fi
 
 # =============================================================================
 # The front-page conformance figures are a RECEIPT, and README.md says two

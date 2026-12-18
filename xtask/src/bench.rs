@@ -14,7 +14,16 @@
 //!  11. ts-cold-start          -- 20-module TypeScript graph load, per cache state
 //!
 //! With `--compare`, the same scripts run under every runtime found on
-//! PATH (node, bun, deno) and the harness reports a comparison table.
+//! PATH (node, bun, deno) and the harness reports a comparison table. The
+//! mcp-* cases additionally carry an `oam_sdk` row -- the same oam binary
+//! running the `@modelcontextprotocol/sdk` server instead of the built-in
+//! `oam:mcp` -- so "oam is fast because of `oam:mcp`" and "the oam runtime is
+//! fast" can be told apart.
+//!
+//! A `--compare` run refuses a node/bun whose version is not the one pinned in
+//! `.node-version` / `.bun-version` (`OAM_ALLOW_VERSION_MISMATCH=1` downgrades
+//! that to a warning); the pinned runtimes are what the columns are published
+//! as.
 //!
 //! With `--case <name>` (repeatable) only those cases run, and their rows are
 //! MERGED into the committed files rather than replacing them: the header
@@ -70,11 +79,12 @@ use std::time::{Duration, Instant};
 // tighter comparison, not after.
 //
 // Load still matters more than n: do not measure on a busy machine. The
-// interleaving in `run_timed_case_interleaved` and `run_ts_cold_start` protects
-// the RATIOS of the cases that go through them from uniform drift, but nothing
-// protects the absolutes from a test suite running alongside -- and the
-// `BLOCK_SAMPLED_CASES` are not interleaved at all, so not even their ratios
-// are protected.
+// interleaving in `run_timed_case_interleaved`, `run_mcp_case_interleaved` and
+// `run_ts_cold_start` protects the RATIOS of the cases that go through them
+// from uniform drift, but nothing protects the absolutes from a test suite
+// running alongside -- and `cold-start`, the one remaining
+// `BLOCK_SAMPLED_CASES` entry, is not interleaved at all, so not even its ratio
+// is protected.
 const COLD_START_ITERS: usize = 20;
 const TIMED_ITERS: usize = 15;
 const HTTP_ITERS: usize = 10;
@@ -105,21 +115,37 @@ fn main_cases() -> impl Iterator<Item = &'static str> {
     CASE_NAMES.iter().copied().filter(|c| *c != TS_CASE)
 }
 
+/// The cases whose scripts time themselves inside the runtime under test and
+/// print the figure (`run_timed_case_interleaved`). Spelled out rather than
+/// derived as "everything not block-sampled": that derivation was right only
+/// while the mcp-* cases were block-sampled, and would have listed them as
+/// script-timed the moment they were interleaved.
+const SCRIPT_TIMED_CASES: [&str; 6] = [
+    "url-parse",
+    "http-throughput",
+    "http-keepalive-latency",
+    "fs-read",
+    "json-parse",
+    "crypto-hash",
+];
+
+/// The harness-timed cases that drive an MCP server over stdio, sampled
+/// ROUND-ROBIN across every participant (`run_mcp_case_interleaved`): one
+/// sample per runtime per round, rather than one runtime's whole block before
+/// the next runtime starts.
+const MCP_CASES: [&str; 3] = ["mcp-cold-start", "mcp-idle-rss", "mcp-first-call-latency"];
+
 /// The cases sampled in per-runtime BLOCKS: every sample of one runtime is
-/// taken before the next runtime starts (`for rt in &runtimes` in `run`),
-/// because each drives the runtime through its own spawn-and-talk loop.
+/// taken before the next runtime starts (`for rt in &runtimes` in `run`).
 /// Every other case is interleaved, one sample per runtime per round
-/// (`run_timed_case_interleaved`, `run_ts_cold_start`).
+/// (`run_timed_case_interleaved`, `run_mcp_case_interleaved`,
+/// `run_ts_cold_start`). The mcp-* trio used to be here too; it moved to
+/// round-robin sampling so a load spike cannot land on one runtime's block.
 ///
 /// The published "Reproducing this" text is generated from this list, so the
 /// claim a reader sees about drift is the one the code keeps. It used to say
 /// every case was interleaved.
-const BLOCK_SAMPLED_CASES: [&str; 4] = [
-    "cold-start",
-    "mcp-cold-start",
-    "mcp-idle-rss",
-    "mcp-first-call-latency",
-];
+const BLOCK_SAMPLED_CASES: [&str; 1] = ["cold-start"];
 
 /// The one case whose figure is a memory reading rather than a time.
 const RSS_CASE: &str = "mcp-idle-rss";
@@ -132,10 +158,18 @@ const RSS_CASE: &str = "mcp-idle-rss";
 const MCP_SDK_VERSION: &str = "1.29.0";
 
 /// Whether a row was measured against the SDK server (every `mcp-*` case on
-/// a runtime other than oam, which serves its built-in `oam:mcp`).
+/// a runtime other than oam, which serves its built-in `oam:mcp`). The
+/// `oam_sdk` row is the oam binary driving the SDK fixture, so it qualifies
+/// too: `oam_sdk != "oam"`.
 fn uses_sdk_server(case: &str, runtime: &str) -> bool {
     case.starts_with("mcp-") && runtime != "oam"
 }
+
+/// The extra participant measured on the mcp-* cases: the SAME oam binary,
+/// running the `@modelcontextprotocol/sdk` server the node/bun rows use
+/// instead of the built-in `oam:mcp`. It separates "oam's MCP module is fast"
+/// from "the oam runtime is fast", and is never measured on any other case.
+const OAM_SDK_RUNTIME: &str = "oam_sdk";
 
 /// Resolve `--case` filters against `CASE_NAMES`, preserving table order. An
 /// unknown name is an error rather than a silent no-op run: a typo that
@@ -161,6 +195,7 @@ fn select_cases(only: &[String]) -> Result<Vec<&'static str>> {
 
 // ----------------------------------------------------------------- runtime
 
+#[derive(Clone)]
 struct Runtime {
     name: String,
     exe: PathBuf,
@@ -303,6 +338,89 @@ fn discover_runtimes(oam: PathBuf, oam_version: &str) -> Vec<Runtime> {
         }
     }
     runtimes
+}
+
+/// The runtime version pins the bench enforces: the version manager files
+/// at the repo root, and the spelling `capture_version` sees on that runtime.
+const NODE_PIN_FILE: &str = crate::node_pin::PIN_FILE;
+const BUN_PIN_FILE: &str = ".bun-version";
+/// The env var that downgrades a version mismatch to a loud warning.
+const ALLOW_VERSION_MISMATCH_ENV: &str = "OAM_ALLOW_VERSION_MISMATCH";
+
+/// Normalise a runtime's `--version` output to the pin file's form: trimmed,
+/// CR stripped, and one leading `v` removed. `node --version` prints
+/// `v26.13.1` and `.node-version` pins `26.13.1`; `bun --version` prints bare
+/// `1.4.5`. Both sides go through this, so the comparison is on the version
+/// numbers, not on which runtime prefixes its output.
+fn version_core(raw: &str) -> String {
+    let trimmed = raw.trim();
+    trimmed.strip_prefix('v').unwrap_or(trimmed).to_string()
+}
+
+/// Compare one runtime's reported version (already trimmed `--version` stdout)
+/// against the version its pin file names (`pin_raw` is the FILE TEXT, parsed
+/// with `crate::node_pin::parse_pin`). `None` when they agree or the runtime
+/// was not found; `Some(message)` when the mismatch must be reported (the
+/// caller warns and continues if `allow` is set, errors otherwise).
+///
+/// The comparison is on `version_core` of both sides: `v26.13.1` and
+/// `26.13.1` are the same pin, and a pin file that does not parse as
+/// MAJOR.MINOR.PATCH is an error in itself rather than a silent pass.
+fn pin_mismatch(
+    what: &str,
+    pin_file: &str,
+    pin_text: &str,
+    found: Option<&str>,
+) -> Result<Option<String>> {
+    let Some(found) = found else {
+        return Ok(None); // runtime absent (no --compare, or not installed)
+    };
+    let Some(pinned) = crate::node_pin::parse_pin(pin_text) else {
+        bail!(
+            "{pin_file} must hold exactly one MAJOR.MINOR.PATCH version, got {:?}",
+            pin_text.chars().take(80).collect::<String>()
+        );
+    };
+    let pinned_core = version_core(&pinned);
+    let found_core = version_core(found);
+    if pinned_core == found_core {
+        return Ok(None);
+    }
+    let shown = pin_text.trim();
+    Ok(Some(format!(
+        "{what} on PATH is {found}, but {pin_file} pins {shown}. Put {what} {shown} first on \
+         PATH (scripts/lib/{what}-pin.sh provisions the pinned {what}), or set \
+         {ALLOW_VERSION_MISMATCH_ENV}=1 for an ad-hoc run against a different version."
+    )))
+}
+
+/// Enforce the bench's runtime pins (`.node-version`, `.bun-version`) against
+/// the runtimes `discover_runtimes` found. Absent runtimes are skipped: the
+/// pins describe what a present runtime must be, not what must be installed.
+fn enforce_runtime_pins(repo: &Path, runtimes: &[Runtime]) -> Result<()> {
+    let allow = std::env::var(ALLOW_VERSION_MISMATCH_ENV)
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    for (what, pin_file) in [("node", NODE_PIN_FILE), ("bun", BUN_PIN_FILE)] {
+        let Some(rt) = runtimes.iter().find(|r| r.name == what) else {
+            continue;
+        };
+        let pin_path = repo.join(pin_file);
+        let pin_text = std::fs::read_to_string(&pin_path).with_context(|| {
+            format!(
+                "{} is missing or unreadable -- it pins the {what} the bench compares against",
+                pin_path.display()
+            )
+        })?;
+        if let Some(message) = pin_mismatch(what, pin_file, &pin_text, Some(&rt.version))? {
+            if allow {
+                eprintln!("WARNING: {message}");
+            } else {
+                bail!("{message}");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Portable PATH lookup. The previous impl shelled out to `where`, which is
@@ -768,17 +886,27 @@ impl Drop for McpServer {
     }
 }
 
-/// MCP cold-start: time from process spawn to the first JSON-RPC response.
-///
-/// Spawns the server script, sends an MCP `initialize` request via stdin,
-/// and records wall-clock time until a JSON-RPC response line arrives on
-/// stdout. Kills the server after each measurement.
-fn run_mcp_cold_start(rt: &Runtime, server_script: &Path) -> Result<CaseResult> {
-    print!("  {}/mcp-cold-start: ", rt.name);
-    let iters = COLD_START_ITERS;
-    let mut samples = Vec::with_capacity(iters);
+/// One MCP participant: a runtime, the server script it spawns (oam's own
+/// `oam:mcp` fixture or the `@modelcontextprotocol/sdk` one), and the row name
+/// its results are published under (the runtime's name, or `oam_sdk` for the
+/// oam binary driving the SDK fixture).
+struct McpParticipant<'a> {
+    rt: &'a Runtime,
+    row: String,
+    script: PathBuf,
+}
 
-    let init_msg = serde_json::json!({
+/// Pause between samples of an mcp-* case, per case: 100 ms for `mcp-idle-rss`
+/// so the OS can reclaim a killed server's memory before the next spawn, 50 ms
+/// for the two timed cases to let descriptors settle.
+fn mcp_iter_sleep_ms(case_name: &str) -> u64 {
+    if case_name == RSS_CASE { 100 } else { 50 }
+}
+
+// The JSON-RPC messages the mcp-* cases send. Built once per case rather than
+// per sample; every participant and every round sends the same text.
+fn mcp_init_msg() -> String {
+    serde_json::json!({
         "jsonrpc": "2.0",
         "id": 1,
         "method": "initialize",
@@ -789,46 +917,270 @@ fn run_mcp_cold_start(rt: &Runtime, server_script: &Path) -> Result<CaseResult> 
         }
     })
     .to_string()
-        + "\n";
+        + "\n"
+}
+
+/// MCP requires an `initialized` notification after the initialize response.
+fn mcp_initialized_notif() -> String {
+    serde_json::json!({
+        "jsonrpc": "2.0", "method": "notifications/initialized"
+    })
+    .to_string()
+        + "\n"
+}
+
+fn mcp_call_msg() -> String {
+    serde_json::json!({
+        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+        "params": { "name": "noop", "arguments": {} }
+    })
+    .to_string()
+        + "\n"
+}
+
+/// One sample of one mcp-* case for one participant. `Err` names the
+/// participant and the iteration; `Ok(None)` when the sample ran but produced
+/// no figure to record (only `mcp-idle-rss` can: the OS refused an RSS read).
+///
+/// The three cases share this entry point so the interleaved driver has one
+/// call site per round instead of a per-case match inside the loop.
+fn mcp_sample_once(case_name: &str, p: &McpParticipant<'_>, i: usize) -> Result<Option<f64>> {
+    let rt = p.rt;
+    match case_name {
+        "mcp-cold-start" => {
+            let cmd = rt.build_cmd(&p.script, &[]);
+            let start = Instant::now();
+            let mut server = McpServer::spawn(cmd)?;
+            // Write the initialize request and wait for the successful response
+            // to it. Stdin stays open until `server` drops (see McpServer).
+            server.send(&mcp_init_msg())?;
+            let answered = server
+                .next_response(1, "the initialize response", CASE_TIMEOUT)
+                .with_context(|| format!("{}/mcp-cold-start iter {i}", rt.name))?;
+            let elapsed = answered.duration_since(start).as_secs_f64() * 1000.0;
+            drop(server); // close stdin, kill and reap AFTER reading the response
+            Ok(Some(elapsed))
+        }
+        "mcp-idle-rss" => {
+            let mut server = McpServer::spawn(rt.build_cmd(&p.script, &[]))?;
+            let pid = server.child.id();
+            // A server that never answers `initialize` is not "idle after
+            // initialize": fail the sample rather than publish the RSS of a
+            // process in some other state (or wait on it forever).
+            server.send(&mcp_init_msg())?;
+            server
+                .next_response(1, "the initialize response", CASE_TIMEOUT)
+                .with_context(|| format!("{}/mcp-idle-rss iter {i}", rt.name))?;
+            // Server is now idle (waiting for next request) -- sample RSS.
+            let sampled = process_rss_bytes(pid);
+            drop(server);
+            Ok(sampled.map(|bytes| bytes as f64 / (1024.0 * 1024.0)))
+        }
+        "mcp-first-call-latency" => {
+            let iter_label = || format!("{}/mcp-first-call-latency iter {i}", rt.name);
+            let mut server = McpServer::spawn(rt.build_cmd(&p.script, &[]))?;
+            // Drain the initialize response.
+            server.send(&mcp_init_msg())?;
+            server
+                .next_response(1, "the initialize response", CASE_TIMEOUT)
+                .with_context(iter_label)?;
+            // Send the initialized notification (required by MCP spec before tools/call).
+            server.send(&mcp_initialized_notif())?;
+            // Now measure: send tools/call, time to response.
+            let call_start = Instant::now();
+            server.send(&mcp_call_msg())?;
+            let answered = server
+                .next_response(2, "the tools/call response", CASE_TIMEOUT)
+                .with_context(iter_label)?;
+            let elapsed_ms = answered.duration_since(call_start).as_secs_f64() * 1000.0;
+            drop(server);
+            Ok(Some(elapsed_ms))
+        }
+        _ => unreachable!("{case_name} is not an mcp-* case"),
+    }
+}
+
+/// Sample the mcp-* cases ROUND-ROBIN across every participant: one sample of
+/// each runtime per round, `COLD_START_ITERS` rounds, so a load spike lands on
+/// all of them in the same round instead of on whichever runtime ran alone.
+/// This is the same argument `run_timed_case_interleaved` makes; the mcp-*
+/// trio used to take one runtime's whole block before starting the next.
+///
+/// Failure semantics mirror `run_timed_case_interleaved`: a sample that errors
+/// records the failure and skips that participant for the remaining rounds
+/// rather than aborting the case, so one broken runtime cannot destroy the
+/// others' samples; the participant's row is then reported as an error named
+/// `{row}/{case}` (its row label, which is the runtime name except for
+/// `oam_sdk`). A sample that runs but yields no figure (an unreadable RSS)
+/// is simply not pushed, and a participant left with zero samples fails the
+/// case naming the reason -- never a silent empty result.
+///
+/// Prints one progress line per case, like `run_timed_case_interleaved`:
+/// `  {case_name} [oam oam_sdk node ...]: .... done`. Per-runtime lines would
+/// interleave the rounds they are meant to describe and read as noise.
+fn run_mcp_case_interleaved(
+    case_name: &str,
+    participants: &[McpParticipant<'_>],
+) -> Vec<(String, Result<CaseResult>)> {
+    let iters = COLD_START_ITERS;
+    let mut samples: Vec<Vec<f64>> = vec![Vec::with_capacity(iters); participants.len()];
+    // mcp-idle-rss measures the RSS of the process the harness spawned, so
+    // that process has to BE the runtime. Through a batch wrapper it is
+    // cmd.exe, a few MB that would be published as the runtime's memory with
+    // no error; such a participant is refused here (as before the mcp cases
+    // were interleaved) while the others still run.
+    let mut failed: Vec<Option<String>> = participants
+        .iter()
+        .map(|p| {
+            (case_name == RSS_CASE && is_batch_wrapper(&p.rt.exe)).then(|| {
+                format!(
+                    "{} resolves to a batch wrapper ({}), so the process the harness can \
+                     measure is cmd.exe rather than the runtime; put the runtime's own \
+                     executable on PATH",
+                    p.rt.name,
+                    p.rt.exe
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default()
+                )
+            })
+        })
+        .collect();
+
+    let labels: Vec<&str> = participants.iter().map(|p| p.row.as_str()).collect();
+    print!("  {case_name} [{}]: ", labels.join(" "));
+    let _ = std::io::Write::flush(&mut std::io::stdout());
 
     for i in 0..iters {
-        let cmd = rt.build_cmd(server_script, &[]);
-
-        let start = Instant::now();
-        let mut server = McpServer::spawn(cmd)?;
-
-        // Write the initialize request and wait for the successful response
-        // to it. Stdin stays open until `server` drops (see McpServer).
-        server.send(&init_msg)?;
-        let answered = server
-            .next_response(1, "the initialize response", CASE_TIMEOUT)
-            .with_context(|| format!("{}/mcp-cold-start iter {i}", rt.name))?;
-        let elapsed = answered.duration_since(start).as_secs_f64() * 1000.0;
-
-        drop(server); // close stdin, kill and reap AFTER reading the response
-        samples.push(elapsed);
+        for (idx, p) in participants.iter().enumerate() {
+            if failed[idx].is_some() {
+                continue;
+            }
+            match mcp_sample_once(case_name, p, i) {
+                Ok(Some(v)) => samples[idx].push(v),
+                Ok(None) => {}
+                Err(e) => {
+                    failed[idx] = Some(format!("{e:#}"));
+                    continue;
+                }
+            }
+            // Per SAMPLE, as the per-runtime loops had it: the pause lets the
+            // OS reclaim the killed server's descriptors (and memory) before
+            // the next spawn of this participant.
+            std::thread::sleep(Duration::from_millis(mcp_iter_sleep_ms(case_name)));
+        }
         print!(".");
-
-        // Brief pause between iterations to let OS reclaim file descriptors.
-        std::thread::sleep(Duration::from_millis(50));
+        let _ = std::io::Write::flush(&mut std::io::stdout());
     }
     println!(" done");
 
-    let (p50, min, max, p95, p99) = stats(&samples);
-    Ok(CaseResult {
-        runtime: rt.name.clone(),
-        name: "mcp-cold-start".to_string(),
-        median: p50,
-        min,
-        max,
-        p50,
-        p95,
-        p99,
-        unit: "ms".to_string(),
-        iterations: iters,
-        warmup_iterations: 0,
-        samples,
-    })
+    let unit = if case_name == RSS_CASE { "MB" } else { "ms" };
+    // One completion line per row, in the same shape the per-runtime loops
+    // printed (`  {row}/{case}: .... done`), so a reader (or a log grep) still
+    // sees which rows finished and how many samples each one gave; the dots
+    // above are the interleaved rounds, which no single row owns.
+    for (idx, p) in participants.iter().enumerate() {
+        match &failed[idx] {
+            Some(_) => println!("  {}/{case_name}: failed", p.row),
+            None => println!(
+                "  {}/{case_name}: {} done",
+                p.row,
+                ".".repeat(samples[idx].len())
+            ),
+        }
+    }
+    let results: Vec<(String, Result<CaseResult>)> = participants
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            let row = p.row.clone();
+            if let Some(err) = &failed[idx] {
+                return (row, Err(anyhow::anyhow!("{err}")));
+            }
+            let s = std::mem::take(&mut samples[idx]);
+            if s.is_empty() {
+                let why = if case_name == RSS_CASE {
+                    "no RSS samples collected (process_rss_bytes returned None on every iter)"
+                } else {
+                    "no samples collected"
+                };
+                return (row, Err(anyhow::anyhow!(why)));
+            }
+            let (p50, min, max, p95, p99) = stats(&s);
+            (
+                row,
+                Ok(CaseResult {
+                    runtime: p.row.clone(),
+                    name: case_name.to_string(),
+                    median: p50,
+                    min,
+                    max,
+                    p50,
+                    p95,
+                    p99,
+                    unit: unit.to_string(),
+                    iterations: s.len(),
+                    warmup_iterations: 0,
+                    samples: s,
+                }),
+            )
+        })
+        .collect();
+    results
+}
+
+/// Who is measured on an mcp-* case, in column order: every runtime, plus --
+/// when oam is present and the SDK fixture was built -- one extra `oam_sdk`
+/// row (the same oam executable driving the `@modelcontextprotocol/sdk`
+/// server the node/bun rows use, so a reader can separate "oam is fast because
+/// of the built-in `oam:mcp`" from "the oam runtime is fast").
+///
+/// A runtime whose server script is absent (SDK install failed and the
+/// runtime is not oam) is dropped from the list, with `skipped` naming the
+/// participant that was planned and left out so the caller can report it as a
+/// failure under the same `{row}/{case}` name it always has.
+///
+/// An `oam_sdk` participant shares its `Runtime` (same exe, same version, so
+/// the JSON `runtimes` entry's exe/version describe it) and differs only in
+/// its row name and script -- which is why the participant carries the `row`
+/// separately from the runtime it spawns.
+struct McpPlan<'a> {
+    participants: Vec<McpParticipant<'a>>,
+    skipped: Vec<String>,
+}
+
+fn mcp_plan<'a>(case_name: &str, runtimes: &'a [Runtime], scripts: &Scripts) -> McpPlan<'a> {
+    let mut participants: Vec<McpParticipant<'a>> = Vec::new();
+    let mut skipped = Vec::new();
+    for rt in runtimes {
+        let row = rt.name.clone();
+        // Per-runtime SDK-vs-builtin selection, unchanged: oam drives its own
+        // `oam:mcp` fixture, every other runtime the SDK one.
+        let script = if rt.name == "oam" {
+            Some(scripts.mcp_server.clone())
+        } else {
+            scripts.sdk_mcp_server.clone()
+        };
+        match script {
+            Some(script) => participants.push(McpParticipant { rt, row, script }),
+            // Named under the same `{row}/{case}` the failure list always used.
+            None => skipped.push(format!("{row}/{case_name}")),
+        }
+    }
+    // The extra oam_sdk row: only with oam present and the SDK fixture built.
+    if let Some(oam) = runtimes.iter().find(|r| r.name == "oam")
+        && let Some(sdk) = &scripts.sdk_mcp_server
+    {
+        participants.push(McpParticipant {
+            rt: oam,
+            row: OAM_SDK_RUNTIME.to_string(),
+            script: sdk.clone(),
+        });
+    }
+    McpPlan {
+        participants,
+        skipped,
+    }
 }
 
 /// The memory figure, in KB, from `tasklist /FO CSV /NH` output. The one
@@ -889,160 +1241,6 @@ fn process_rss_bytes(pid: u32) -> Option<u64> {
         sys.refresh_processes(ProcessesToUpdate::Some(&[pid]), true);
         sys.process(pid).map(|p| p.memory())
     }
-}
-
-/// MCP idle RSS: spawn server, complete `initialize`, sample RSS, kill.
-/// Unit: MB (megabytes). The initialize round-trip ensures the runtime is
-/// fully loaded (module graph evaluated, event loop alive) before sampling.
-///
-/// The figure is the RSS of the process the harness spawned, so that process
-/// has to BE the runtime. Through a batch wrapper it is `cmd.exe`, a few MB
-/// that would be published as the runtime's memory with no error; such a
-/// runtime is refused here instead.
-fn run_mcp_idle_rss(rt: &Runtime, server_script: &Path) -> Result<CaseResult> {
-    if is_batch_wrapper(&rt.exe) {
-        bail!(
-            "{} resolves to a batch wrapper ({}), so the process the harness can measure \
-             is cmd.exe rather than the runtime; put the runtime's own executable on PATH",
-            rt.name,
-            rt.exe
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default()
-        );
-    }
-    print!("  {}/mcp-idle-rss: ", rt.name);
-    let iters = COLD_START_ITERS;
-    let mut samples = Vec::with_capacity(iters);
-
-    let init_msg = serde_json::json!({
-        "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": { "protocolVersion": "2025-11-25",
-                    "clientInfo": { "name": "bench", "version": "0.0.1" },
-                    "capabilities": {} }
-    })
-    .to_string()
-        + "\n";
-
-    for i in 0..iters {
-        let mut server = McpServer::spawn(rt.build_cmd(server_script, &[]))?;
-        let pid = server.child.id();
-
-        // A server that never answers `initialize` is not "idle after
-        // initialize": fail the sample rather than publish the RSS of a
-        // process in some other state (or wait on it forever).
-        server.send(&init_msg)?;
-        server
-            .next_response(1, "the initialize response", CASE_TIMEOUT)
-            .with_context(|| format!("{}/mcp-idle-rss iter {i}", rt.name))?;
-
-        // Server is now idle (waiting for next request) -- sample RSS.
-        if let Some(bytes) = process_rss_bytes(pid) {
-            let mb = bytes as f64 / (1024.0 * 1024.0);
-            samples.push(mb);
-        }
-
-        drop(server);
-        print!(".");
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    println!(" done");
-
-    if samples.is_empty() {
-        bail!("no RSS samples collected (process_rss_bytes returned None on every iter)");
-    }
-
-    let (p50, min, max, p95, p99) = stats(&samples);
-    Ok(CaseResult {
-        runtime: rt.name.clone(),
-        name: "mcp-idle-rss".to_string(),
-        median: p50,
-        min,
-        max,
-        p50,
-        p95,
-        p99,
-        unit: "MB".to_string(),
-        iterations: samples.len(),
-        warmup_iterations: 0,
-        samples,
-    })
-}
-
-/// MCP first-call latency: initialize then send a `tools/call` and measure
-/// time from send to response. The initialize is NOT included -- this is
-/// warm-path latency on an already-running server.
-fn run_mcp_first_call_latency(rt: &Runtime, server_script: &Path) -> Result<CaseResult> {
-    print!("  {}/mcp-first-call-latency: ", rt.name);
-    let iters = COLD_START_ITERS;
-    let mut samples = Vec::with_capacity(iters);
-
-    let init_msg = serde_json::json!({
-        "jsonrpc": "2.0", "id": 1, "method": "initialize",
-        "params": { "protocolVersion": "2025-11-25",
-                    "clientInfo": { "name": "bench", "version": "0.0.1" },
-                    "capabilities": {} }
-    })
-    .to_string()
-        + "\n";
-
-    // MCP requires an `initialized` notification after the initialize response.
-    let initialized_notif = serde_json::json!({
-        "jsonrpc": "2.0", "method": "notifications/initialized"
-    })
-    .to_string()
-        + "\n";
-
-    let call_msg = serde_json::json!({
-        "jsonrpc": "2.0", "id": 2, "method": "tools/call",
-        "params": { "name": "noop", "arguments": {} }
-    })
-    .to_string()
-        + "\n";
-
-    for i in 0..iters {
-        let iter_label = || format!("{}/mcp-first-call-latency iter {i}", rt.name);
-        let mut server = McpServer::spawn(rt.build_cmd(server_script, &[]))?;
-
-        // Drain the initialize response.
-        server.send(&init_msg)?;
-        server
-            .next_response(1, "the initialize response", CASE_TIMEOUT)
-            .with_context(iter_label)?;
-
-        // Send the initialized notification (required by MCP spec before tools/call).
-        server.send(&initialized_notif)?;
-
-        // Now measure: send tools/call, time to response.
-        let call_start = Instant::now();
-        server.send(&call_msg)?;
-        let answered = server
-            .next_response(2, "the tools/call response", CASE_TIMEOUT)
-            .with_context(iter_label)?;
-        let elapsed_ms = answered.duration_since(call_start).as_secs_f64() * 1000.0;
-        samples.push(elapsed_ms);
-
-        drop(server);
-        print!(".");
-        std::thread::sleep(Duration::from_millis(50));
-    }
-    println!(" done");
-
-    let (p50, min, max, p95, p99) = stats(&samples);
-    Ok(CaseResult {
-        runtime: rt.name.clone(),
-        name: "mcp-first-call-latency".to_string(),
-        median: p50,
-        min,
-        max,
-        p50,
-        p95,
-        p99,
-        unit: "ms".to_string(),
-        iterations: iters,
-        warmup_iterations: 0,
-        samples,
-    })
 }
 
 // ---------------------------------------------------------- ts-cold-start
@@ -1126,10 +1324,16 @@ struct TsFixture {
 /// One module of the graph. `@N@` is the zero-padded module number, `@I@` the
 /// plain one; the `@CHILD_*@` slots link to the next module and are empty on
 /// the last. The syntax is chosen to exercise a transpiler, not a type checker:
-/// interfaces and `import type` (erased), an enum (lowered -- non-erasable,
-/// which is why node needs transform mode for it), generics on inner
-/// functions, and enough statements per module that the compile is not
-/// trivially empty.
+/// interfaces and `import type` (erased), a const-object + type-alias "enum"
+/// (ERASABLE, so every node from 22.18 onward runs it with no flag at all),
+/// generics on inner functions, and enough statements per module that the
+/// compile is not trivially empty.
+///
+/// The enum USED to be a real `export enum Stage@N@ { ... }`, which is
+/// non-erasable and made node need `--experimental-transform-types`. Node 26
+/// dropped that flag (strip-only now), so the fixture carries a TS `enum`
+/// nowhere and the reference row runs bare `node main.ts` on every supported
+/// node.
 const TS_MODULE_TEMPLATE: &str = r#"// mod@N@.ts -- generated by `cargo xtask bench` (ts-cold-start fixture). Do not edit.
 
 @IMPORTS@
@@ -1139,12 +1343,8 @@ export interface Record@N@ {
   tags: readonly string[];
 @CHILD_FIELD@}
 
-export enum Stage@N@ {
-  Idle = 0,
-  Parsing = 1,
-  Bound = 2,
-  Emitted = 3,
-}
+export const Stage@N@ = { Idle: 0, Parsing: 1, Bound: 2, Emitted: 3 } as const;
+export type Stage@N@ = (typeof Stage@N@)[keyof typeof Stage@N@];
 
 export type Pair@N@<A, B> = { first: A; second: B };
 
@@ -1180,9 +1380,9 @@ export function run@N@(seed: number): number {
 "#;
 
 /// The entry. Its first stdout line is what the case times to, and every row
-/// must print the same one -- a runtime that lowered the enums differently
-/// would disagree on the total, and the harness treats that as a failure
-/// rather than a timing.
+/// must print the same one -- a runtime that evaluated the const-object
+/// "enum" differently would disagree on the total, and the harness treats that
+/// as a failure rather than a timing.
 const TS_ENTRY_TEMPLATE: &str = r#"// main.ts -- generated by `cargo xtask bench` (ts-cold-start fixture). Do not edit.
 
 @IMPORTS@
@@ -1288,7 +1488,10 @@ fn ts_cmd(
 ) -> Command {
     let mut cmd = Command::new(&rt.exe);
     if state == TsState::Reference {
-        if let Some(flag) = node_flag {
+        // `NODE_TS_NATIVE` (and `None`) both mean "no flag": the point of the
+        // probe is that a current node needs none, and passing the literal
+        // string "native" would be an unknown option.
+        if let Some(flag) = node_flag.filter(|f| *f != NODE_TS_NATIVE) {
             cmd.arg(flag);
         }
         cmd.arg(entry);
@@ -1332,29 +1535,53 @@ fn error_line(stderr: &str) -> String {
         .unwrap_or_default()
 }
 
-/// Which of node's two TypeScript modes runs the fixture. Strip-only mode
-/// (`--experimental-strip-types`) erases annotations but rejects anything it
-/// would have to lower -- the fixture's enums included -- with
-/// `ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX`; transform mode lowers them. Probed
-/// against the real fixture, cheapest mode first, so the row says what it
-/// measured instead of assuming a flag that may not exist on the installed
-/// node. `Err` carries the reason for the console line.
+/// The `node_flag` value recorded when node ran the fixture with no flag at
+/// all: Node 22.18+ / 24 / 25 / 26 strip types natively, so an erasable
+/// fixture needs nothing passed. It is a named value and not the empty string
+/// so a JSON row can say "native" without looking like a missing flag.
+const NODE_TS_NATIVE: &str = "native";
+
+/// The flags [`probe_node_ts_flag`] tries, in order, AFTER the no-flag run.
+/// `--experimental-strip-types` was the opt-in spelling before native
+/// stripping; `--experimental-transform-types` was removed in Node 26
+/// (strip-only now), so it is last and will simply fail there.
+const NODE_TS_FLAG_ATTEMPTS: [&str; 2] = [
+    "--experimental-strip-types",
+    "--experimental-transform-types",
+];
+
+/// Which TypeScript mode runs the fixture under the installed node, probed
+/// against the real fixture, cheapest mode first:
+///   1. no flag (`node entry.ts`) -- Node 22.18+/24/25/26 strip types
+///      natively, and the fixture is erasable-only so this is what a current
+///      node uses;
+///   2. `--experimental-strip-types` -- the opt-in spelling on 22.6-22.17;
+///   3. `--experimental-transform-types` -- only for a node with neither of
+///      the above (an enum-bearing fixture would need it; this one has no
+///      enum, so it is the last resort).
+/// Returns `Ok(NODE_TS_NATIVE)` for the no-flag run, else the flag string.
+/// `Err` carries the last mode's reason for the console line.
 fn probe_node_ts_flag(node: &Runtime, entry: &Path) -> std::result::Result<String, String> {
     let mut why = String::new();
-    for flag in [
-        "--experimental-strip-types",
-        "--experimental-transform-types",
-    ] {
+    // The no-flag attempt first: `None` means "no extra arg", and its label
+    // for the console is `node <entry>` (the caller prints the mode).
+    for flag in std::iter::once(None).chain(NODE_TS_FLAG_ATTEMPTS.iter().copied().map(Some)) {
         let mut cmd = Command::new(&node.exe);
-        cmd.arg(flag).arg(entry).env_remove("NODE_COMPILE_CACHE");
+        if let Some(flag) = flag {
+            cmd.arg(flag);
+        }
+        cmd.arg(entry).env_remove("NODE_COMPILE_CACHE");
+        let label = flag.unwrap_or("(no flag)");
         match run_with_timeout(&mut cmd, CASE_TIMEOUT) {
             Ok(out) if out.code == 0 && out.stdout.starts_with("ok ") => {
-                return Ok(flag.to_string());
+                return Ok(flag
+                    .map(str::to_string)
+                    .unwrap_or_else(|| NODE_TS_NATIVE.to_string()));
             }
             Ok(out) => {
-                why = format!("{flag}: exit {} ({})", out.code, error_line(&out.stderr));
+                why = format!("{label}: exit {} ({})", out.code, error_line(&out.stderr));
             }
-            Err(e) => why = format!("{flag}: {e}"),
+            Err(e) => why = format!("{label}: {e}"),
         }
     }
     Err(why)
@@ -1657,7 +1884,14 @@ fn run_ts_cold_start(runtimes: &[Runtime], fixture: &TsFixture, tmp: &Path) -> R
             "oam" => plan.extend(TsState::OAM.iter().map(|s| (rt, *s))),
             "node" => match probe_node_ts_flag(rt, &fixture.entry) {
                 Ok(flag) => {
-                    println!("  node: runs the fixture with {flag}");
+                    println!(
+                        "  node: runs the fixture with {}",
+                        if flag == NODE_TS_NATIVE {
+                            "no flag (native type stripping)".to_string()
+                        } else {
+                            flag.clone()
+                        }
+                    );
                     node_flag = Some(flag);
                     plan.push((rt, TsState::Reference));
                 }
@@ -1839,6 +2073,12 @@ pub fn run(release: bool, compare: bool, only: &[String]) -> Result<()> {
             version: oam_version.clone(),
         }]
     };
+    // The bench columns are a published comparison, so the runtimes they name
+    // must be the pinned builds (`.node-version`, `.bun-version`) -- a box with
+    // an unpinned node/bun on PATH would publish numbers attributed to the
+    // wrong version. A runtime the run does not have (no `--compare`, or not
+    // installed) is skipped by the helper itself.
+    enforce_runtime_pins(&repo, &runtimes)?;
 
     // The TypeScript section is replaced whole by a filtered run, so a
     // runtime this run will not measure would lose its committed row --
@@ -1878,13 +2118,36 @@ pub fn run(release: bool, compare: bool, only: &[String]) -> Result<()> {
     // Removed on every exit from here on, an early `?` included.
     let _tmp_guard = StagedBinary { dir: tmp.clone() };
 
-    // The SDK server (and its npm install) only when a row will use it: a
-    // non-oam runtime is measured on an mcp-* case.
-    let needs_sdk = selected
-        .iter()
-        .any(|case| runtimes.iter().any(|rt| uses_sdk_server(case, &rt.name)));
+    // The SDK server (and its npm install) only when a row will use it: an
+    // mcp-* case on a non-oam runtime, or the `oam_sdk` row (which every
+    // mcp-* case carries whenever oam is present, so an oam-only mcp run needs
+    // the SDK too).
+    let needs_sdk = selected.iter().any(|case| {
+        runtimes.iter().any(|rt| uses_sdk_server(case, &rt.name))
+            || (MCP_CASES.contains(case) && runtimes.iter().any(|rt| rt.name == "oam"))
+    });
     let scripts = write_scripts(&tmp, &repo, needs_sdk)?;
     let ts_fixture = write_ts_fixture(&tmp.join("ts-fixture"))?;
+    // The `oam_sdk` participant is a ROW, not a runtime the run discovered: its
+    // exe and version are oam's. It joins the published runtimes list (which
+    // drives the table columns and the JSON `runtimes` array) only when an
+    // mcp-* case will actually measure it, and lands at the END so the
+    // `vs <runtimes[1]>` baseline stays whatever was discovered second (node).
+    let mut table_runtimes = runtimes.clone();
+    if MCP_CASES.iter().any(|case| selected.contains(case))
+        && scripts.sdk_mcp_server.is_some()
+        && let Some(oam_rt) = runtimes.iter().find(|rt| rt.name == "oam")
+    {
+        table_runtimes.push(Runtime {
+            name: OAM_SDK_RUNTIME.to_string(),
+            exe: oam_rt.exe.clone(),
+            version: oam_rt.version.clone(),
+        });
+        println!(
+            "  {OAM_SDK_RUNTIME} {} -- the oam binary running the @modelcontextprotocol/sdk server",
+            oam_rt.version
+        );
+    }
     let mut all_results: Vec<CaseResult> = Vec::new();
     let mut ts_section: Option<TsSection> = None;
     // Every row this run set out to measure and did not. The files are still
@@ -1912,10 +2175,10 @@ pub fn run(release: bool, compare: bool, only: &[String]) -> Result<()> {
 
         // The script-driven timed cases sample every runtime round-robin, so
         // background load cannot bias one runtime's block relative to another's.
-        // The remaining cases (`BLOCK_SAMPLED_CASES`: cold-start and the mcp-*
-        // trio) drive a runtime differently per runtime and keep the
-        // per-runtime path below, one whole block of samples per runtime. The
-        // generated BENCHMARKS.md text says so, from that same list.
+        // The remaining cases (`BLOCK_SAMPLED_CASES`: cold-start alone) drive a
+        // runtime through its own spawn path and keep the per-runtime loop
+        // below, one whole block of samples per runtime. The generated
+        // BENCHMARKS.md text says so, from that same list.
         let timed: Option<(&Path, usize, Vec<String>)> = match *case_name {
             "url-parse" => Some((scripts.url_parse.as_path(), TIMED_ITERS, vec![])),
             "http-throughput" => Some((scripts.http_throughput.as_path(), HTTP_ITERS, vec![])),
@@ -1946,6 +2209,27 @@ pub fn run(release: bool, compare: bool, only: &[String]) -> Result<()> {
             continue;
         }
 
+        if MCP_CASES.contains(case_name) {
+            let plan = mcp_plan(case_name, &runtimes, &scripts);
+            for row in &plan.skipped {
+                println!("  {row}: skipped (SDK install failed)");
+                failures.push(row.clone());
+            }
+            for (row, result) in run_mcp_case_interleaved(case_name, &plan.participants) {
+                match result {
+                    Ok(r) => all_results.push(r),
+                    Err(e) => {
+                        // `{e:#}`: the mcp-* errors carry the iteration as
+                        // context and the reason (timeout, closed pipe) as the
+                        // cause.
+                        println!("  {row}/{case_name}: FAILED -- {e:#}");
+                        failures.push(format!("{row}/{case_name}"));
+                    }
+                }
+            }
+            continue;
+        }
+
         debug_assert!(
             BLOCK_SAMPLED_CASES.contains(case_name),
             "{case_name} takes the per-runtime path but is not in BLOCK_SAMPLED_CASES"
@@ -1953,49 +2237,13 @@ pub fn run(release: bool, compare: bool, only: &[String]) -> Result<()> {
         for rt in &runtimes {
             let result = match *case_name {
                 "cold-start" => run_cold_start(rt, &scripts.cold_start),
-                "mcp-cold-start" => {
-                    if rt.name == "oam" {
-                        run_mcp_cold_start(rt, &scripts.mcp_server)
-                    } else if let Some(sdk) = &scripts.sdk_mcp_server {
-                        run_mcp_cold_start(rt, sdk)
-                    } else {
-                        println!("  {}/mcp-cold-start: skipped (SDK install failed)", rt.name);
-                        failures.push(format!("{}/mcp-cold-start", rt.name));
-                        continue;
-                    }
-                }
-                "mcp-idle-rss" => {
-                    if rt.name == "oam" {
-                        run_mcp_idle_rss(rt, &scripts.mcp_server)
-                    } else if let Some(sdk) = &scripts.sdk_mcp_server {
-                        run_mcp_idle_rss(rt, sdk)
-                    } else {
-                        println!("  {}/mcp-idle-rss: skipped (SDK install failed)", rt.name);
-                        failures.push(format!("{}/mcp-idle-rss", rt.name));
-                        continue;
-                    }
-                }
-                "mcp-first-call-latency" => {
-                    if rt.name == "oam" {
-                        run_mcp_first_call_latency(rt, &scripts.mcp_server)
-                    } else if let Some(sdk) = &scripts.sdk_mcp_server {
-                        run_mcp_first_call_latency(rt, sdk)
-                    } else {
-                        println!(
-                            "  {}/mcp-first-call-latency: skipped (SDK install failed)",
-                            rt.name
-                        );
-                        failures.push(format!("{}/mcp-first-call-latency", rt.name));
-                        continue;
-                    }
-                }
                 _ => unreachable!(),
             };
             match result {
                 Ok(r) => all_results.push(r),
                 Err(e) => {
-                    // `{e:#}`: the mcp-* errors carry the iteration as context
-                    // and the reason (timeout, closed pipe) as the cause.
+                    // `{e:#}`: the cold-start errors carry the iteration as
+                    // context and the reason as the cause.
                     println!("  {}/{case_name}: FAILED -- {e:#}", rt.name);
                     failures.push(format!("{}/{case_name}", rt.name));
                 }
@@ -2008,7 +2256,7 @@ pub fn run(release: bool, compare: bool, only: &[String]) -> Result<()> {
     // ------------------------------------------------------------- table
     let main_selected: Vec<&str> = selected.iter().copied().filter(|c| *c != TS_CASE).collect();
     if !main_selected.is_empty() {
-        print_table(&all_results, &runtimes, &main_selected);
+        print_table(&all_results, &table_runtimes, &main_selected);
     }
     if let Some(ts) = &ts_section {
         print_ts_table(ts);
@@ -2019,14 +2267,14 @@ pub fn run(release: bool, compare: bool, only: &[String]) -> Result<()> {
     // directly, so a merged file and a fresh one go through the same code.
     let fresh = build_json(
         &all_results,
-        &runtimes,
+        &table_runtimes,
         ts_section.as_ref(),
         &commit,
         profile,
     );
     let json = match existing {
         Some(existing) => {
-            let measured: Vec<&str> = runtimes.iter().map(|r| r.name.as_str()).collect();
+            let measured: Vec<&str> = table_runtimes.iter().map(|r| r.name.as_str()).collect();
             merge_filtered_run(existing, fresh, &selected, &measured)?
         }
         None => fresh,
@@ -2559,6 +2807,20 @@ fn installed_sdk_version(fixtures: &Path) -> Option<String> {
     Some(doc["version"].as_str()?.to_string())
 }
 
+/// The index in `names` of the runtime the `vs <runtime>` column compares
+/// against: the first compared runtime after oam, skipping the synthetic
+/// `oam_sdk` row (which is a measurement, not a baseline). `None` for an
+/// oam-only run -- with or without the `oam_sdk` row -- so no ratio column is
+/// printed and the `vs` column never names `oam_sdk`.
+fn compare_baseline_index(names: &[&str]) -> Option<usize> {
+    names
+        .iter()
+        .enumerate()
+        .skip(1)
+        .find(|(_, n)| **n != OAM_SDK_RUNTIME)
+        .map(|(i, _)| i)
+}
+
 // ------------------------------------------------------------ table output
 
 fn print_table(results: &[CaseResult], runtimes: &[Runtime], case_names: &[&str]) {
@@ -2577,15 +2839,19 @@ fn print_table(results: &[CaseResult], runtimes: &[Runtime], case_names: &[&str]
         }
     } else {
         let rt_names: Vec<&str> = runtimes.iter().map(|r| r.name.as_str()).collect();
+        let baseline = compare_baseline_index(&rt_names);
         print!("{:<20}", "case");
         for name in &rt_names {
             print!(" {:>10}", name);
         }
-        if rt_names.len() >= 2 {
-            print!(" {:>8}", "ratio");
+        if let Some(b) = baseline {
+            print!(" {:>8}", format!("vs {}", rt_names[b]));
         }
         println!();
-        println!("{}", "-".repeat(20 + rt_names.len() * 11 + 9));
+        println!(
+            "{}",
+            "-".repeat(20 + rt_names.len() * 11 + if baseline.is_some() { 9 } else { 0 })
+        );
 
         for case_name in case_names {
             print!("{:<20}", case_name);
@@ -2608,9 +2874,9 @@ fn print_table(results: &[CaseResult], runtimes: &[Runtime], case_names: &[&str]
                     }
                 }
             }
-            if medians.len() >= 2 {
-                if let (Some(oam), Some(baseline)) = (medians[0], medians[1]) {
-                    let ratio = oam / baseline;
+            if let Some(b) = baseline {
+                if let (Some(oam), Some(base)) = (medians[0], medians[b]) {
+                    let ratio = oam / base;
                     print!(" {:>7.2}x", ratio);
                 } else {
                     print!(" {:>8}", "--");
@@ -2772,23 +3038,31 @@ fn code_list(names: &[&str]) -> String {
 }
 
 /// The two paragraphs of BENCHMARKS.md that say where each figure is taken
-/// and in what order the runs go. The case lists come from `CASE_NAMES` and
-/// `BLOCK_SAMPLED_CASES`, the lists `run` dispatches on, so the text cannot
-/// claim an ordering the code does not use. It used to say every case was
-/// interleaved and that only two were timed from outside.
+/// and in what order the runs go. The case lists come from `SCRIPT_TIMED_CASES`,
+/// `MCP_CASES`, `BLOCK_SAMPLED_CASES` and `TS_CASE`, the lists `run` dispatches
+/// on, so the text cannot claim an ordering the code does not use. It used to
+/// say every case was interleaved and that only two were timed from outside.
 fn sampling_paragraphs() -> String {
-    let script_timed: Vec<&str> = main_cases()
-        .filter(|c| !BLOCK_SAMPLED_CASES.contains(c))
-        .collect();
+    let script_timed = code_list(&SCRIPT_TIMED_CASES);
     let mut harness_timed: Vec<&str> = BLOCK_SAMPLED_CASES
         .iter()
         .copied()
         .filter(|c| *c != RSS_CASE)
         .collect();
+    harness_timed.extend(MCP_CASES.iter().copied().filter(|c| *c != RSS_CASE));
     harness_timed.push(TS_CASE);
-    let script_timed = code_list(&script_timed);
     let harness_timed = code_list(&harness_timed);
+    let interleaved = code_list(&MCP_CASES);
     let block_sampled = code_list(&BLOCK_SAMPLED_CASES);
+    // The spawn-bound warning used to sit on the block-sampled list, which was
+    // exactly the spawn-bound cases. The mcp trio is interleaved now, so the
+    // warning names the cases it is still about (the spawn-bound ones), not
+    // the ones that happen to be block-sampled.
+    let spawn_bound = code_list(&{
+        let mut v: Vec<&str> = BLOCK_SAMPLED_CASES.to_vec();
+        v.extend(MCP_CASES.iter().copied().filter(|c| *c != RSS_CASE));
+        v
+    });
     [
         "The script-timed cases (",
         script_timed.as_str(),
@@ -2808,7 +3082,11 @@ fn sampling_paragraphs() -> String {
         "[`bench/results.json`](bench/results.json) alongside min/max/p95/p99 and the ",
         "raw samples -- read those before drawing a conclusion from a gap of a few ",
         "percent. How the runs are ordered depends on the case. The script-timed cases ",
-        "and `",
+        "(",
+        script_timed.as_str(),
+        "), ",
+        interleaved.as_str(),
+        " and `",
         TS_CASE,
         "` are interleaved: one run of each runtime (for `",
         TS_CASE,
@@ -2816,13 +3094,15 @@ fn sampling_paragraphs() -> String {
         "on all of them rather than on whichever was measured last; their ratios ",
         "survive it, the absolute numbers do not. ",
         block_sampled.as_str(),
-        " are NOT interleaved: all of one runtime's samples are taken before the next ",
+        " is NOT interleaved: all of one runtime's samples are taken before the next ",
         "runtime starts, so a load spike during one runtime's block moves that case's ",
-        "ratio too. Those include the spawn-bound cases, the ones most sensitive to ",
-        "load -- check them against the interleaved cases before believing a shift in ",
-        "one. Do not compare absolute figures across two runs on a machine that was ",
-        "doing different things each time -- compare the ratios of the interleaved ",
-        "cases, or re-measure both on a quiet box.\n\n",
+        "ratio too. ",
+        spawn_bound.as_str(),
+        " are the spawn-bound cases, the ones most sensitive to load -- check them ",
+        "against the interleaved cases before believing a shift in one. Do not compare ",
+        "absolute figures across two runs on a machine that was doing different things ",
+        "each time -- compare the ratios of the interleaved cases, or re-measure both ",
+        "on a quiet box.\n\n",
     ]
     .concat()
 }
@@ -2943,6 +3223,13 @@ fn build_markdown(doc: &serde_json::Value) -> String {
         }
     };
 
+    // The `vs` baseline is the first compared runtime after oam -- skipping
+    // `oam_sdk`, which is a measurement, not a baseline. `None` on an oam-only
+    // run: one runtime keeps the Median/Min/Max shape; oam + oam_sdk prints
+    // the column form with no `vs` column (the oam_sdk cell reads `--` for
+    // every non-mcp case).
+    let rt_names: Vec<&str> = runtimes.iter().map(|(name, _)| name.as_str()).collect();
+    let baseline = compare_baseline_index(&rt_names);
     if runtimes.len() == 1 {
         md.push_str("| Case | Median | Min | Max |\n");
         md.push_str("|---|--:|--:|--:|\n");
@@ -2962,12 +3249,17 @@ fn build_markdown(doc: &serde_json::Value) -> String {
         for (name, _) in &runtimes {
             md.push_str(&format!(" {name} |"));
         }
-        md.push_str(&format!(" vs {} |", runtimes[1].0));
+        if let Some(b) = baseline {
+            md.push_str(&format!(" vs {} |", runtimes[b].0));
+        }
         md.push_str("\n|---|");
         for _ in &runtimes {
             md.push_str("--:|");
         }
-        md.push_str("--:|\n");
+        if baseline.is_some() {
+            md.push_str("--:|");
+        }
+        md.push('\n');
 
         for case_name in main_cases() {
             md.push_str(&format!("| {} |", case_label(case_name)));
@@ -2985,11 +3277,13 @@ fn build_markdown(doc: &serde_json::Value) -> String {
                     }
                 }
             }
-            if let (Some(oam), Some(baseline)) = (medians[0], medians[1]) {
-                let ratio = oam / baseline;
-                md.push_str(&format!(" {ratio:.2}x |"));
-            } else {
-                md.push_str(" -- |");
+            if let Some(b) = baseline {
+                if let (Some(oam), Some(base)) = (medians[0], medians[b]) {
+                    let ratio = oam / base;
+                    md.push_str(&format!(" {ratio:.2}x |"));
+                } else {
+                    md.push_str(" -- |");
+                }
             }
             md.push('\n');
         }
@@ -3067,6 +3361,17 @@ fn build_markdown(doc: &serde_json::Value) -> String {
     md.push_str(&format!("- **mcp-cold-start** -- wall-clock from process spawn to the first MCP `initialize` response via stdio. oam uses the built-in `oam:mcp` virtual module; other runtimes use `@modelcontextprotocol/sdk` (same noop tool, same transport{sdk_note}).\n"));
     md.push_str("- **mcp-idle-rss** -- resident set size (MB) after `initialize` completes and the server is idle, waiting for the next request. Measures runtime memory overhead of a hosted MCP server.\n");
     md.push_str("- **mcp-first-call-latency** -- wall-clock from sending `tools/call` to receiving the response, on an already-initialized server. Measures warm-path dispatch latency (no cold-start cost).\n");
+    // The `oam_sdk` row only when the table actually carries one: a run
+    // without it (no SDK install, or a filtered non-mcp run) claims nothing.
+    if runtimes.iter().any(|(name, _)| name == OAM_SDK_RUNTIME) {
+        md.push_str(&format!(
+            "- **{OAM_SDK_RUNTIME}** -- the oam binary running the same \
+             `@modelcontextprotocol/sdk` server the node/bun rows use (not the built-in \
+             `oam:mcp`). It separates \"oam is fast because of `oam:mcp`\" from \"the oam \
+             runtime is fast\"; measured on the mcp-* cases only, so every other case reads \
+             `--`.\n"
+        ));
+    }
     md.push_str(&format!(
         "- **{TS_CASE}** -- wall-clock from process spawn to the first stdout line of a generated \
          {TS_MODULES}-module TypeScript graph, one row per bytecode-cache state for oam with node \
@@ -3102,17 +3407,17 @@ fn push_ts_markdown(md: &mut String, ts: &serde_json::Value) {
     md.push_str("\n\n");
     md.push_str(&format!(
         "`{TS_CASE}`: wall-clock from process spawn to the first stdout line of `main.ts`, the \
-         entry of a generated graph of {} `.ts` modules (interfaces, generics, enums, `import \
-         type`, a few inner functions each) that import each other in a chain plus a fan-out \
-         from the entry. oam runs it as `oam run main.ts --no-check` in three cache states, one \
-         row each; node runs it once, as installed, for reference. Median over {} runs per row, \
-         the rows sampled round-robin, one run of each row per round. Milliseconds, lower is better. \
-         Each label was checked rather than assumed: a no-cache run that leaves a `.v8c` blob, \
-         a cold run that leaves none, a warm run that adds or rewrites one, or a row whose \
-         first line disagrees with another row's fails the row instead of publishing. The \
-         stamp above is this section's own -- `--case {TS_CASE} --compare` re-measures it \
-         alone, without touching the table above (without `--compare` the run is refused \
-         rather than drop the node row).\n\n",
+         entry of a generated graph of {} `.ts` modules (interfaces, generics, a const-object \
+         `as const` in place of an enum, `import type`, a few inner functions each) that import \
+         each other in a chain plus a fan-out from the entry. oam runs it as \
+         `oam run main.ts --no-check` in three cache states, one row each; node runs it once, as \
+         installed, for reference. Median over {} runs per row, the rows sampled round-robin, one \
+         run of each row per round. Milliseconds, lower is better. Each label was checked rather \
+         than assumed: a no-cache run that leaves a `.v8c` blob, a cold run that leaves none, a \
+         warm run that adds or rewrites one, or a row whose first line disagrees with another \
+         row's fails the row instead of publishing. The stamp above is this section's own -- \
+         `--case {TS_CASE} --compare` re-measures it alone, without touching the table above \
+         (without `--compare` the run is refused rather than drop the node row).\n\n",
         ts["modules"], ts["iterations"]
     ));
 
@@ -3164,6 +3469,11 @@ fn push_ts_markdown(md: &mut String, ts: &serde_json::Value) {
     }
     md.push('\n');
     match node_flag {
+        Some(flag) if has_node && flag == NODE_TS_NATIVE => md.push_str(
+            "- **node** -- `node main.ts` as installed, no flag, `NODE_COMPILE_CACHE` unset: the \
+             fixture is erasable-only TypeScript (interfaces, `import type`, type aliases and a \
+             const-object in place of an enum), which Node 22.18+ / 24 / 25 / 26 strip natively.\n",
+        ),
         Some(flag) if has_node => {
             md.push_str(&format!(
                 "- **node** -- `node {flag} main.ts` as installed, `NODE_COMPILE_CACHE` unset."
@@ -3177,9 +3487,10 @@ fn push_ts_markdown(md: &mut String, ts: &serde_json::Value) {
             md.push('\n');
         }
         _ => md.push_str(
-            "- **node** -- no row: node was not on PATH, `--compare` was not passed, or neither \
-             `--experimental-strip-types` nor `--experimental-transform-types` ran the fixture; the \
-             run's console output says which.\n",
+            "- **node** -- no row: node was not on PATH, `--compare` was not passed, or no \
+             TypeScript mode (no flag, `--experimental-strip-types`, \
+             `--experimental-transform-types`) ran the fixture; the run's console output says \
+             which.\n",
         ),
     }
     md.push('\n');
@@ -3841,7 +4152,7 @@ mod filtered_runs {
             Some(json!({
                 "commit": "01bee57+wip", "profile": "release", "host": "test-host",
                 "modules": TS_MODULES, "iterations": 20,
-                "node_flag": "--experimental-transform-types",
+                "node_flag": "native",
                 "runtimes": [
                     {"name": "oam", "version": "oam 0.13.0"},
                     {"name": "node", "version": "v22"},
@@ -3866,8 +4177,60 @@ mod filtered_runs {
         assert!(md.contains("| oam no-cache | 70.00 |"));
         assert!(md.contains("| oam warm | 60.00 |"));
         assert!(md.contains("| node | 90.00 |"));
-        assert!(md.contains("`node --experimental-transform-types main.ts`"));
-        assert!(md.contains("rejects the fixture's enums"));
+        // node_flag "native" renders as the no-flag command.
+        assert!(md.contains("`node main.ts` as installed, no flag"), "{md}");
+        assert!(!md.contains("--experimental-transform-types main.ts"));
+    }
+
+    /// A node_flag of `--experimental-transform-types` (an older node) still
+    /// gets the transform-mode sentence, and `--experimental-strip-types` gets
+    /// its own command line with no enum claim (the fixture has no enum now).
+    #[test]
+    fn ts_legend_renders_each_node_mode() {
+        let section = |flag: &str| {
+            let ts = json!({
+                "commit": "c", "profile": "release", "host": "h",
+                "modules": TS_MODULES, "iterations": 20, "node_flag": flag,
+                "transpile_cache": TS_TRANSPILE_CACHE,
+                "runtimes": [{"name": "node", "version": "v22"}],
+                "rows": [row(TS_CASE, "node", 90.0, None).tap(|r| r["variant"] = json!("reference"))],
+            });
+            let mut md = String::new();
+            push_ts_markdown(&mut md, &ts);
+            md
+        };
+        let transform = section("--experimental-transform-types");
+        assert!(
+            transform.contains("`node --experimental-transform-types main.ts`"),
+            "{transform}"
+        );
+        assert!(
+            transform.contains("rejects the fixture's enums"),
+            "{transform}"
+        );
+        let strip = section("--experimental-strip-types");
+        assert!(
+            strip.contains("`node --experimental-strip-types main.ts`"),
+            "{strip}"
+        );
+        assert!(!strip.contains("rejects the fixture's enums"), "{strip}");
+        let native = section("native");
+        assert!(
+            native.contains("`node main.ts` as installed, no flag"),
+            "{native}"
+        );
+        // No row: the legend names all three modes attempted.
+        let mut md = String::new();
+        push_ts_markdown(
+            &mut md,
+            &json!({
+                "commit": "c", "profile": "release", "host": "h",
+                "modules": TS_MODULES, "iterations": 20, "node_flag": null,
+                "runtimes": [], "rows": [],
+            }),
+        );
+        assert!(md.contains("no row: node was not on PATH"), "{md}");
+        assert!(md.contains("no flag, `--experimental-strip-types`"), "{md}");
     }
 
     #[test]
@@ -4055,27 +4418,48 @@ mod filtered_runs {
         assert_eq!(code_list(&["a", "b"]), "`a` and `b`");
         assert_eq!(code_list(&["a", "b", "c"]), "`a`, `b` and `c`");
 
-        // The three groups partition the case list: the block-sampled four,
-        // the script-timed rest of the main table, and ts-cold-start.
+        // The groups partition the case list: the block-sampled one,
+        // the script-timed cases, the interleaved mcp trio, and ts-cold-start.
         for case in BLOCK_SAMPLED_CASES {
             assert!(CASE_NAMES.contains(&case), "{case} is not a case");
             assert_ne!(case, TS_CASE);
         }
         let script_timed: Vec<&str> = main_cases()
-            .filter(|c| !BLOCK_SAMPLED_CASES.contains(c))
+            .filter(|c| !BLOCK_SAMPLED_CASES.contains(c) && !MCP_CASES.contains(c))
             .collect();
         assert_eq!(
-            script_timed.len() + BLOCK_SAMPLED_CASES.len() + 1,
+            script_timed.len() + BLOCK_SAMPLED_CASES.len() + MCP_CASES.len() + 1,
             CASE_NAMES.len()
         );
+        assert_eq!(
+            script_timed,
+            SCRIPT_TIMED_CASES.to_vec(),
+            "SCRIPT_TIMED_CASES must match the script-timed half of the main table"
+        );
+        // No mcp case is block-sampled any more.
+        for case in MCP_CASES {
+            assert!(!BLOCK_SAMPLED_CASES.contains(&case), "{case}");
+        }
 
         let text = sampling_paragraphs();
-        let blocked = format!("{} are NOT interleaved: ", code_list(&BLOCK_SAMPLED_CASES));
+        let blocked = format!("{} is NOT interleaved: ", code_list(&BLOCK_SAMPLED_CASES));
         assert!(text.contains(&blocked), "{text}");
         let timed = format!("The script-timed cases ({}) time", code_list(&script_timed));
         assert!(text.contains(&timed), "{text}");
         assert!(
-            text.contains("The script-timed cases and `ts-cold-start` are interleaved: "),
+            text.contains(
+                "The script-timed cases (`url-parse`, `http-throughput`, \
+                 `http-keepalive-latency`, `fs-read`, `json-parse` and `crypto-hash`), \
+                 `mcp-cold-start`, `mcp-idle-rss` and `mcp-first-call-latency` and \
+                 `ts-cold-start` are interleaved: "
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "`cold-start`, `mcp-cold-start` and `mcp-first-call-latency` are the \
+                 spawn-bound cases"
+            ),
             "{text}"
         );
         assert!(!text.contains("Runtimes are interleaved within a run"));
@@ -4110,7 +4494,9 @@ mod filtered_runs {
     }
 
     /// The SDK rows say which SDK measured them, and the legend repeats it
-    /// only when a row does.
+    /// only when a row does. `oam_sdk` is an SDK row (it runs the SDK server
+    /// under the oam binary), so it is stamped like node/bun's; oam's own
+    /// rows are not.
     #[test]
     fn sdk_rows_are_stamped_with_the_pinned_version() {
         let result = |runtime: &str, case: &str| CaseResult {
@@ -4129,7 +4515,9 @@ mod filtered_runs {
         };
         let results = [
             result("oam", "mcp-cold-start"),
+            result("oam_sdk", "mcp-cold-start"),
             result("node", "mcp-cold-start"),
+            result("oam", "cold-start"),
             result("node", "cold-start"),
         ];
         let runtime = |name: &str| Runtime {
@@ -4137,21 +4525,213 @@ mod filtered_runs {
             exe: PathBuf::from(name),
             version: String::new(),
         };
-        let runtimes = [runtime("oam"), runtime("node")];
+        let runtimes = [runtime("oam"), runtime("node"), runtime(OAM_SDK_RUNTIME)];
         let doc = build_json(&results, &runtimes, None, "abc1234", "release");
         let rows = doc["results"].as_array().unwrap();
         assert!(
             rows[0]["mcp_sdk"].is_null(),
             "oam serves oam:mcp, not the SDK"
         );
-        assert_eq!(rows[1]["mcp_sdk"], MCP_SDK_VERSION);
-        assert!(rows[2]["mcp_sdk"].is_null(), "cold-start runs no SDK");
+        assert_eq!(
+            rows[1]["mcp_sdk"], MCP_SDK_VERSION,
+            "oam_sdk runs the SDK server under the oam binary"
+        );
+        assert_eq!(rows[2]["mcp_sdk"], MCP_SDK_VERSION);
+        assert!(rows[3]["mcp_sdk"].is_null(), "cold-start runs no SDK");
+        assert!(rows[4]["mcp_sdk"].is_null(), "cold-start runs no SDK");
+        // `uses_sdk_server` directly, so the JSON stamp is pinned to the rule.
+        assert!(uses_sdk_server("mcp-cold-start", OAM_SDK_RUNTIME));
+        assert!(!uses_sdk_server("cold-start", OAM_SDK_RUNTIME));
 
+        let md = build_markdown(&doc);
         let legend = format!("same transport, version {MCP_SDK_VERSION})");
-        assert!(build_markdown(&doc).contains(&legend));
+        assert!(md.contains(&legend), "{md}");
+        // The oam_sdk legend sentence and its column are present, its cell
+        // reads `--` on every non-mcp case, and the vs baseline stays node.
+        assert!(
+            md.contains("| Case | oam | node | oam_sdk | vs node |"),
+            "{md}"
+        );
+        assert!(
+            md.contains("the oam binary running the same `@modelcontextprotocol/sdk` server"),
+            "{md}"
+        );
+        assert!(
+            md.contains("| cold-start | 1.00 | 1.00 | -- | 1.00x |"),
+            "{md}"
+        );
+        assert!(
+            md.contains("| mcp-cold-start | 1.00 | 1.00 | 1.00 | 1.00x |"),
+            "{md}"
+        );
         // Rows measured before the pin carry no version; the legend claims none.
         let md = build_markdown(&existing());
         assert!(md.contains("(same noop tool, same transport)."), "{md}");
+        // And with no oam_sdk runtime the legend sentence is not printed.
+        assert!(!md.contains("the oam binary running the same"), "{md}");
+    }
+
+    /// `uses_sdk_server`: every mcp-* case on a runtime that is not `oam` --
+    /// `oam_sdk` included -- and nothing else.
+    #[test]
+    fn uses_sdk_server_covers_oam_sdk_only_on_mcp_cases() {
+        for case in MCP_CASES {
+            assert!(!uses_sdk_server(case, "oam"), "{case}/oam");
+            assert!(uses_sdk_server(case, "node"), "{case}/node");
+            assert!(uses_sdk_server(case, OAM_SDK_RUNTIME), "{case}/oam_sdk");
+        }
+        for case in ["cold-start", "url-parse", "ts-cold-start"] {
+            assert!(!uses_sdk_server(case, "node"), "{case}/node");
+            assert!(!uses_sdk_server(case, OAM_SDK_RUNTIME), "{case}/oam_sdk");
+        }
+    }
+
+    /// The `vs` baseline is the first compared runtime after oam, skipping the
+    /// `oam_sdk` measurement row; an oam-only run (with or without oam_sdk)
+    /// has none.
+    #[test]
+    fn the_vs_baseline_is_the_first_compared_runtime_never_oam_sdk() {
+        assert_eq!(
+            compare_baseline_index(&["oam", "node", "bun", "oam_sdk"]),
+            Some(1)
+        );
+        assert_eq!(compare_baseline_index(&["oam", "oam_sdk", "node"]), Some(2));
+        assert_eq!(compare_baseline_index(&["oam", "oam_sdk"]), None);
+        assert_eq!(compare_baseline_index(&["oam"]), None);
+        assert_eq!(compare_baseline_index(&[]), None);
+    }
+
+    /// `mcp_plan`: every runtime takes part (oam on its own fixture, the rest
+    /// on the SDK one), `oam_sdk` joins only with oam present and the SDK
+    /// fixture built, and a missing SDK script names its skipped row.
+    #[test]
+    fn mcp_plan_adds_oam_sdk_only_when_oam_and_sdk_are_present() {
+        let rt = |name: &str| Runtime {
+            name: name.to_string(),
+            exe: PathBuf::from(name),
+            version: String::new(),
+        };
+        let scripts = |sdk: bool| Scripts {
+            cold_start: PathBuf::new(),
+            url_parse: PathBuf::new(),
+            http_throughput: PathBuf::new(),
+            http_keepalive_latency: PathBuf::new(),
+            fs_read: PathBuf::new(),
+            json_parse: PathBuf::new(),
+            crypto_hash: PathBuf::new(),
+            data_file: PathBuf::new(),
+            mcp_server: PathBuf::from("mcp_server.mjs"),
+            sdk_mcp_server: sdk.then(|| PathBuf::from("sdk_mcp_server.mjs")),
+        };
+        let runtimes = [rt("oam"), rt("node")];
+        let plan = mcp_plan("mcp-cold-start", &runtimes, &scripts(true));
+        let rows: Vec<&str> = plan.participants.iter().map(|p| p.row.as_str()).collect();
+        assert_eq!(rows, ["oam", "node", OAM_SDK_RUNTIME]);
+        assert_eq!(plan.participants[0].script, PathBuf::from("mcp_server.mjs"));
+        assert_eq!(
+            plan.participants[1].script,
+            PathBuf::from("sdk_mcp_server.mjs")
+        );
+        assert_eq!(
+            plan.participants[2].script,
+            PathBuf::from("sdk_mcp_server.mjs")
+        );
+        // oam_sdk spawns the oam executable (the participant carries the oam
+        // Runtime), not a node/bun one.
+        assert_eq!(plan.participants[2].rt.name, "oam");
+        assert!(plan.skipped.is_empty());
+
+        // No SDK fixture: oam still runs; node is skipped by name; no oam_sdk.
+        let plan = mcp_plan("mcp-idle-rss", &runtimes, &scripts(false));
+        let rows: Vec<&str> = plan.participants.iter().map(|p| p.row.as_str()).collect();
+        assert_eq!(rows, ["oam"]);
+        assert_eq!(plan.skipped, ["node/mcp-idle-rss"]);
+    }
+
+    /// Pinned-version comparison: the `v` prefix is normalised on both sides,
+    /// an absent runtime is skipped, a well-formed pin mismatch names both
+    /// versions and the fix, and an unparseable pin is an error rather than a
+    /// silent pass.
+    #[test]
+    fn pin_mismatch_compares_versions_ignoring_a_leading_v() {
+        // node: prints v26.13.1, pin says 26.13.1.
+        assert_eq!(
+            pin_mismatch("node", ".node-version", "26.13.1\n", Some("v26.13.1")).unwrap(),
+            None
+        );
+        // bun: prints 1.4.5, pin says 1.4.5.
+        assert_eq!(
+            pin_mismatch("bun", ".bun-version", "1.4.5\n", Some("1.4.5")).unwrap(),
+            None
+        );
+        // Absent runtime: skipped, never an error.
+        assert_eq!(
+            pin_mismatch("node", ".node-version", "26.13.1", None).unwrap(),
+            None
+        );
+        // Mismatch: names found, pinned, the pin file and the fix.
+        let msg = pin_mismatch("node", ".node-version", "26.13.1\n", Some("v26.15.1"))
+            .unwrap()
+            .expect("a mismatch must be reported");
+        assert!(msg.contains("v26.15.1"), "{msg}");
+        assert!(msg.contains("pins 26.13.1"), "{msg}");
+        assert!(msg.contains(".node-version"), "{msg}");
+        assert!(msg.contains("node-pin.sh"), "{msg}");
+        assert!(msg.contains("OAM_ALLOW_VERSION_MISMATCH=1"), "{msg}");
+        let msg = pin_mismatch("bun", ".bun-version", "1.4.5", Some("1.3.14"))
+            .unwrap()
+            .expect("a mismatch must be reported");
+        assert!(msg.contains("bun on PATH is 1.3.14"), "{msg}");
+        assert!(msg.contains("bun-pin.sh"), "{msg}");
+        // An unparseable pin is an error, not a pass.
+        assert!(pin_mismatch("node", ".node-version", "lts/jod", Some("v26.13.1")).is_err());
+    }
+
+    /// The real pin files parse and the core normaliser handles both spellings.
+    #[test]
+    fn the_committed_bench_pins_parse() {
+        assert_eq!(version_core(" v26.13.1\r\n"), "26.13.1");
+        assert_eq!(version_core("1.4.5"), "1.4.5");
+        let repo = crate::conformance::repo_root().unwrap();
+        for file in [NODE_PIN_FILE, BUN_PIN_FILE] {
+            let text = std::fs::read_to_string(repo.join(file)).unwrap();
+            assert!(
+                crate::node_pin::parse_pin(&text).is_some(),
+                "{file} does not parse: {text:?}"
+            );
+        }
+    }
+
+    /// `enforce_runtime_pins` against the real repo pins: an oam-only run has
+    /// no pinned runtime to check, a run whose node/bun match the pins passes,
+    /// and a mismatched node fails naming the pin.
+    #[test]
+    fn enforce_runtime_pins_checks_only_present_runtimes() {
+        let repo = crate::conformance::repo_root().unwrap();
+        assert!(enforce_runtime_pins(&repo, &[]).is_ok());
+
+        let node_pin =
+            crate::node_pin::parse_pin(&std::fs::read_to_string(repo.join(NODE_PIN_FILE)).unwrap())
+                .unwrap();
+        let bun_pin =
+            crate::node_pin::parse_pin(&std::fs::read_to_string(repo.join(BUN_PIN_FILE)).unwrap())
+                .unwrap();
+        let rt = |name: &str, version: &str| Runtime {
+            name: name.to_string(),
+            exe: PathBuf::from(name),
+            version: version.to_string(),
+        };
+        let ok = [
+            rt("oam", "oam 0.0.0"),
+            rt("node", &node_pin),
+            rt("bun", &format!("v{}", version_core(&bun_pin))),
+        ];
+        assert!(enforce_runtime_pins(&repo, &ok).is_ok());
+
+        let bad = [rt("oam", "oam 0.0.0"), rt("node", "v1.2.3")];
+        let err = enforce_runtime_pins(&repo, &bad).unwrap_err().to_string();
+        assert!(err.contains("v1.2.3"), "{err}");
+        assert!(err.contains(NODE_PIN_FILE), "{err}");
     }
 
     trait Tap: Sized {
@@ -4190,7 +4770,19 @@ mod filtered_runs {
         let first = read(dir_a, "mod01.ts");
         assert!(first.contains("import { make02, run02 } from './mod02.ts';"));
         assert!(first.contains("import type { Record02 } from './mod02.ts';"));
-        assert!(first.contains("export enum Stage01"));
+        // Erasable-only TypeScript: a const object plus a type alias, never a
+        // TS `enum` (which Node 26's strip-only mode rejects).
+        assert!(
+            first.contains(
+                "export const Stage01 = { Idle: 0, Parsing: 1, Bound: 2, Emitted: 3 } as const;"
+            ),
+            "{first}"
+        );
+        assert!(
+            first.contains("export type Stage01 = (typeof Stage01)[keyof typeof Stage01];"),
+            "{first}"
+        );
+        assert!(!first.contains("export enum"), "{first}");
         assert!(first.contains("child?: Record02;"));
         let last = read(dir_a, &format!("mod{TS_MODULES:02}.ts"));
         assert!(!last.contains("import "));

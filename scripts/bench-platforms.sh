@@ -17,8 +17,12 @@
 #                         job). Translated code: its numbers say less about an
 #                         x86_64 machine than the other legs' say about theirs.
 #
-# Runtime discovery is PATH-based: a missing bun just drops that column
-# (build-remote.sh attempts a best-effort bun install on the remotes).
+# Runtime pinning: every leg runs the Node in .node-version (fail-closed) and
+# the Bun in .bun-version (the local leg here via lib/node-pin.sh and
+# lib/bun-pin.sh; the remote legs inside build-remote.sh run_bench). An
+# unavailable pinned Bun drops that column instead of comparing against a
+# different version. BENCH_HARDWARE_CLASS is set for the local leg when unset
+# from a plain CPU + memory string (never a hostname).
 # Dedicated hosts beat GitHub's noisy shared runners, but treat cross-host
 # numbers as directional, not publication-grade.
 #
@@ -55,11 +59,75 @@ esac
 
 STAGE_DIR="$(mktemp -d -t oam-bench-XXXXXX)"
 
+# local_hardware_class: a plain class-of-machine string for the local leg's
+# BENCH_HARDWARE_CLASS (CPU model plus installed memory, never a hostname).
+# Git Bash on Windows: CIM's Win32_Processor.Name (PowerShell), falling back to
+# wmic, then to "<os> <arch>". macOS: sysctl brand_string + hw.memsize. Linux:
+# /proc/cpuinfo model name + /proc/meminfo MemTotal.
+local_hardware_class() {
+  local cpu="" mem="" os arch bytes kb gb=""
+  case "$(uname -s 2>/dev/null)" in
+    MINGW* | MSYS*)
+      if command -v powershell.exe >/dev/null 2>&1; then
+        cpu="$(powershell.exe -NoProfile -Command "(Get-CimInstance Win32_Processor | Select-Object -First 1).Name" 2>/dev/null | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+        bytes="$(powershell.exe -NoProfile -Command "(Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory" 2>/dev/null | tr -dc '0-9')"
+      elif command -v wmic >/dev/null 2>&1; then
+        cpu="$(wmic cpu get name 2>/dev/null | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//' | grep -v '^Name$' | grep -v '^$' | head -1)"
+      fi
+      ;;
+    Darwin)
+      cpu="$(sysctl -n machdep.cpu.brand_string 2>/dev/null | tr -d '\r' | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')"
+      bytes="$(sysctl -n hw.memsize 2>/dev/null | tr -dc '0-9')"
+      ;;
+    Linux)
+      cpu="$(awk -F: '/^model name[[:space:]]*:/ { sub(/^[[:space:]]+/, "", $2); sub(/[[:space:]]+$/, "", $2); print $2; exit }' /proc/cpuinfo 2>/dev/null | tr -d '\r')"
+      kb="$(awk '/^MemTotal:/ { print $2; exit }' /proc/meminfo 2>/dev/null | tr -dc '0-9')"
+      if [ -n "$kb" ]; then gb="$(( (kb + 524288) / 1048576 )) GB"; fi
+      ;;
+  esac
+  if [ -n "$bytes" ]; then gb="$(( (bytes + 536870912) / 1073741824 )) GB"; fi
+  mem="$gb"
+  if [ -n "$cpu" ] && [ -n "$mem" ]; then printf '%s, %s' "$cpu" "$mem"
+  elif [ -n "$cpu" ]; then printf '%s' "$cpu"
+  elif [ -n "$mem" ]; then printf '%s' "$mem"
+  else
+    os="$(uname -s 2>/dev/null)"
+    arch="$(uname -m 2>/dev/null)"
+    printf '%s %s' "${os:-unknown}" "${arch:-unknown}"
+  fi
+}
+
 # --- local leg ------------------------------------------------------------------
 if [ "${OAM_SKIP_LOCAL:-0}" = "1" ]; then
   warn "OAM_SKIP_LOCAL=1 -- local leg skipped"
 else
   step "Local leg (bench --release --compare)"
+  # The local leg must compare against the SAME pinned runtimes as the remote
+  # legs. Node is fail-closed (the oracle). Bun is optional: if the pin cannot
+  # be provisioned, warn, strip any host bun from PATH (the bench harness bails
+  # on a version mismatch) and run without the bun column.
+  # shellcheck source=lib/node-pin.sh
+  . "$SCRIPT_DIR/lib/node-pin.sh"
+  node_pin_use "$REPO_DIR" \
+    || { echo "bench-platforms: could not put the pinned Node (.node-version) first on PATH -- reason above" >&2; exit 1; }
+  ok "local node: $(node --version) at $(command -v node)"
+  if [ -f "$SCRIPT_DIR/lib/bun-pin.sh" ]; then
+    # shellcheck source=lib/bun-pin.sh
+    . "$SCRIPT_DIR/lib/bun-pin.sh"
+    if bun_pin_use "$REPO_DIR"; then
+      ok "local bun: $(bun --version) at $(command -v bun)"
+    else
+      warn "pinned Bun (.bun-version) unavailable (reason above) -- bun column dropped"
+      bun_pin_strip_host \
+        || warn "a host bun still resolves after stripping PATH -- the bench harness may bail on the bun version mismatch"
+    fi
+  else
+    warn "scripts/lib/bun-pin.sh is missing -- bun column dropped"
+  fi
+  if [ -z "${BENCH_HARDWARE_CLASS+x}" ]; then
+    export BENCH_HARDWARE_CLASS="$(local_hardware_class)"
+    ok "BENCH_HARDWARE_CLASS=$BENCH_HARDWARE_CLASS (detected)"
+  fi
   node --version >&2 2>/dev/null || warn "node not on PATH -- comparison columns will be thin"
   bun --version >&2 2>/dev/null || warn "bun not on PATH -- bun column dropped"
   if cargo run -p xtask -- bench --release --compare >&2; then

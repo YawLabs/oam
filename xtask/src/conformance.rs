@@ -1871,8 +1871,18 @@ pub(crate) fn git_short_commit(repo: &Path) -> String {
         .output()
         .ok()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_string());
+        .filter(|s| !s.is_empty());
+    let Some(short) = short else {
+        // No git answer (a remote leg runs in a tarball with no `.git`, or
+        // git is missing): fall back to the stamp `scripts/lib/src-sync.sh`
+        // writes into the archive root, so the receipts still name the tree
+        // they describe instead of saying "unknown".
+        return commit_stamp_or_unknown(
+            std::fs::read_to_string(repo.join(COMMIT_STAMP_FILE))
+                .ok()
+                .as_deref(),
+        );
+    };
     let dirty = Command::new("git")
         .args(["status", "--porcelain"])
         .current_dir(repo)
@@ -1880,6 +1890,24 @@ pub(crate) fn git_short_commit(repo: &Path) -> String {
         .ok()
         .is_some_and(|o| !String::from_utf8_lossy(&o.stdout).trim().is_empty());
     if dirty { format!("{short}+wip") } else { short }
+}
+
+/// The generated file `scripts/lib/src-sync.sh` injects into a synced tarball
+/// root: one line, `<short-sha>` or `<short-sha>+wip` when the local tree was
+/// dirty. Never a file in the working tree of a git checkout -- it exists only
+/// inside the archive a remote builder unpacks.
+pub(crate) const COMMIT_STAMP_FILE: &str = ".oam-build-commit";
+
+/// Pure half of [`git_short_commit`]'s fallback: the stamp file's text
+/// (trimmed) when it names a commit, else "unknown". An absent or blank file
+/// says nothing, so it must not be published as a commit.
+fn commit_stamp_or_unknown(file_text: Option<&str>) -> String {
+    file_text
+        .and_then(|t| {
+            let trimmed = t.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        })
+        .unwrap_or_else(|| "unknown".to_string())
 }
 
 pub(crate) struct Captured {
@@ -2451,6 +2479,49 @@ mod receipt_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The `.oam-build-commit` fallback: a stamp names the commit, and an
+    /// absent or blank one says "unknown" rather than an empty stamp.
+    #[test]
+    fn a_build_commit_stamp_names_the_commit_or_falls_back_to_unknown() {
+        // The file src-sync.sh injects is one line with a trailing newline.
+        assert_eq!(commit_stamp_or_unknown(Some("089e2fe3\n")), "089e2fe3");
+        assert_eq!(
+            commit_stamp_or_unknown(Some("  089e2fe3+wip\r\n")),
+            "089e2fe3+wip"
+        );
+        assert_eq!(commit_stamp_or_unknown(Some("089e2fe3")), "089e2fe3");
+        // Blank / missing -> no claim about a commit.
+        assert_eq!(commit_stamp_or_unknown(Some("")), "unknown");
+        assert_eq!(commit_stamp_or_unknown(Some(" \n\t")), "unknown");
+        assert_eq!(commit_stamp_or_unknown(None), "unknown");
+    }
+
+    /// The fallback is only consulted when git yields nothing; when git
+    /// answers, a stray stamp file must not override it. Runs the real git in
+    /// the repo root (a git checkout in this test environment).
+    #[test]
+    fn git_answer_wins_over_a_stray_commit_stamp() {
+        let repo = repo_root().unwrap();
+        let from_git = git_short_commit(&repo);
+        if from_git == "unknown" {
+            return; // not a git checkout here; nothing to compare against
+        }
+        // A stamp file at the repo root must not win when git answered.
+        let stamp = repo.join(COMMIT_STAMP_FILE);
+        let existed = stamp.is_file();
+        if !existed {
+            let _ = std::fs::write(&stamp, "deadbee\n");
+        }
+        let with_stamp = git_short_commit(&repo);
+        if !existed {
+            let _ = std::fs::remove_file(&stamp);
+        }
+        assert_eq!(
+            with_stamp, from_git,
+            "a stray .oam-build-commit must not override git's answer"
+        );
+    }
 
     /// The longest watchdog delay a case source arms, in ms.
     ///
