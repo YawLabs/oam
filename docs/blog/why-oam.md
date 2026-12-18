@@ -75,10 +75,15 @@ The figures in this post come from
 as oam 0.9.0, node v22.22.2, bun 1.3.14. One row is newer than the rest:
 `http-keepalive-latency` was added and measured later, by a filtered run at
 commit `031e7e8` (oam 0.17.1, same node and bun). Corrected: the committed
-table in `BENCHMARKS.md` has since been regenerated at commit `077332c9`
-(oam 0.22.0, node v26.13.1, bun 1.3.14, same profile and host), with its
-`http-throughput` and `http-keepalive-latency` oam cells re-measured by a
-filtered run at `077332c9+wip`, so it no longer shows the numbers below.
+table in `BENCHMARKS.md` has since been regenerated at commit `d517c2fe`
+(oam 0.25.0 + the 250 us `FRESH_GATE` and the Windows arm64 ring SHA change,
+node v26.13.1, bun 1.4.5, same profile and host, hardware class recorded), so
+it no longer shows the numbers below. That run's `http-throughput` is 105.29ms
+against Node's 63.90ms and Bun's 20.34ms, `http-keepalive-latency` 0.41ms
+against 0.07ms and 0.05ms, and `crypto-hash` 29.00ms against 151.94ms and
+24.78ms; the `mcp-*` rows are 40.12ms / 35.65MB / 0.28ms for oam, and the
+`oam_sdk` column (the oam binary on the same SDK server as node and bun) is
+185.36ms / 56.12MB / 1.72ms.
 
 These numbers replace an earlier table that was wrong twice over. It was
 measured on a build old enough to still report `oam 0.0.1`, and its

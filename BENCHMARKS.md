@@ -18,55 +18,55 @@ The oam binary is copied out of `target/` and exec'd once before timing starts. 
 
 The script-timed cases (`url-parse`, `http-throughput`, `http-keepalive-latency`, `fs-read`, `json-parse` and `crypto-hash`) time themselves inside the runtime under test and print the figure, so process start is not in it. `cold-start`, `mcp-cold-start`, `mcp-first-call-latency` and `ts-cold-start` are timed by the harness from outside, from process spawn or from the request it sends, and `mcp-idle-rss` is a memory reading the harness takes from outside. A runtime that is not on PATH is skipped, never estimated. The profile and host are recorded in the line below, because a debug build against release Node is not a comparison; set `BENCH_HARDWARE_CLASS` (free text naming a class of machine, never a host) to have the hardware recorded beside them.
 
-Every figure is a MEDIAN over repeated process runs, and the per-case sample count sits in the `iterations` field of [`bench/results.json`](bench/results.json) alongside min/max/p95/p99 and the raw samples -- read those before drawing a conclusion from a gap of a few percent. How the runs are ordered depends on the case. The script-timed cases and `ts-cold-start` are interleaved: one run of each runtime (for `ts-cold-start`, of each row) per round, so background load that drifts over the run lands on all of them rather than on whichever was measured last; their ratios survive it, the absolute numbers do not. `cold-start`, `mcp-cold-start`, `mcp-idle-rss` and `mcp-first-call-latency` are NOT interleaved: all of one runtime's samples are taken before the next runtime starts, so a load spike during one runtime's block moves that case's ratio too. Those include the spawn-bound cases, the ones most sensitive to load -- check them against the interleaved cases before believing a shift in one. Do not compare absolute figures across two runs on a machine that was doing different things each time -- compare the ratios of the interleaved cases, or re-measure both on a quiet box.
+Every figure is a MEDIAN over repeated process runs, and the per-case sample count sits in the `iterations` field of [`bench/results.json`](bench/results.json) alongside min/max/p95/p99 and the raw samples -- read those before drawing a conclusion from a gap of a few percent. How the runs are ordered depends on the case. The script-timed cases (`url-parse`, `http-throughput`, `http-keepalive-latency`, `fs-read`, `json-parse` and `crypto-hash`), `mcp-cold-start`, `mcp-idle-rss` and `mcp-first-call-latency` and `ts-cold-start` are interleaved: one run of each runtime (for `ts-cold-start`, of each row) per round, so background load that drifts over the run lands on all of them rather than on whichever was measured last; their ratios survive it, the absolute numbers do not. `cold-start` is NOT interleaved: all of one runtime's samples are taken before the next runtime starts, so a load spike during one runtime's block moves that case's ratio too. `cold-start`, `mcp-cold-start` and `mcp-first-call-latency` are the spawn-bound cases, the ones most sensitive to load -- check them against the interleaved cases before believing a shift in one. Do not compare absolute figures across two runs on a machine that was doing different things each time -- compare the ratios of the interleaved cases, or re-measure both on a quiet box.
 
 Where another runtime wins, the table says so -- see [docs/why-oam.md](docs/why-oam.md) for the workloads oam is and is not aimed at.
 
 `--case <name>` (repeatable) measures only those cases and merges them into the committed files instead of rewriting them: the `Commit` line below keeps describing the last full run, every re-measured row is stamped with its own commit and listed under the table, and the TypeScript section carries its own stamp. It is how one case gets re-measured after a change without re-stamping numbers that did not move.
 
-Commit `077332c9` | release | host windows-aarch64
+Commit `d517c2fe` | release | host windows-aarch64 | Snapdragon(R) X Elite - X1E80100 - Qualcomm(R) Oryon(TM) CPU, 32 GB
 
 ## Runtimes
 
-- **oam** oam 0.22.0
+- **oam** oam 0.25.0
 - **node** v26.13.1
-- **bun** 1.3.14
+- **bun** 1.4.5
+- **oam_sdk** oam 0.25.0
 
 ## Results
 
 Milliseconds, except where a row's label names another unit. Lower is better.
 
-| Case | oam | node | bun | vs node |
-|---|--:|--:|--:|--:|
-| cold-start | 30.03 | 66.83 | 45.39 | 0.45x |
-| url-parse | 6.30 | 4.14 | 4.02 | 1.52x |
-| http-throughput | 1886.79 | 60.46 | 29.38 | 31.21x |
-| http-keepalive-latency | 9.58 | 0.07 | 0.06 | 129.34x |
-| fs-read | 30.58 | 29.19 | 24.88 | 1.05x |
-| json-parse | 57.81 | 45.27 | 70.87 | 1.28x |
-| crypto-hash | 157.22 | 165.07 | 27.50 | 0.95x |
-| mcp-cold-start | 51.83 | 192.78 | 148.71 | 0.27x |
-| mcp-idle-rss (MB) | 35.45 | 69.41 | 98.39 | 0.51x |
-| mcp-first-call-latency | 0.21 | 2.38 | 3.22 | 0.09x |
-
-Re-measured by a filtered run (`--case`), so from a different tree than the `Commit` line above: http-throughput/oam at `077332c9+wip` (oam 0.22.0), http-keepalive-latency/oam at `077332c9+wip` (oam 0.22.0).
+| Case | oam | node | bun | oam_sdk | vs node |
+|---|--:|--:|--:|--:|--:|
+| cold-start | 26.42 | 60.72 | 35.46 | -- | 0.44x |
+| url-parse | 6.16 | 4.27 | 2.04 | -- | 1.44x |
+| http-throughput | 105.29 | 63.90 | 20.34 | -- | 1.65x |
+| http-keepalive-latency | 0.41 | 0.07 | 0.05 | -- | 5.56x |
+| fs-read | 28.38 | 26.00 | 24.54 | -- | 1.09x |
+| json-parse | 53.72 | 41.24 | 37.85 | -- | 1.30x |
+| crypto-hash | 29.00 | 151.94 | 24.78 | -- | 0.19x |
+| mcp-cold-start | 40.12 | 184.93 | 96.82 | 185.36 | 0.22x |
+| mcp-idle-rss (MB) | 35.65 | 63.05 | 48.33 | 56.12 | 0.57x |
+| mcp-first-call-latency | 0.28 | 1.40 | 1.60 | 1.72 | 0.20x |
 
 ## TypeScript load path
 
-Commit `077332c9` | release | host windows-aarch64 | oam 0.22.0
+Commit `d517c2fe` | release | host windows-aarch64 | oam 0.25.0 | v26.13.1
 
-`ts-cold-start`: wall-clock from process spawn to the first stdout line of `main.ts`, the entry of a generated graph of 20 `.ts` modules (interfaces, generics, enums, `import type`, a few inner functions each) that import each other in a chain plus a fan-out from the entry. oam runs it as `oam run main.ts --no-check` in three cache states, one row each; node runs it once, as installed, for reference. Median over 20 runs per row, the rows sampled round-robin, one run of each row per round. Milliseconds, lower is better. Each label was checked rather than assumed: a no-cache run that leaves a `.v8c` blob, a cold run that leaves none, a warm run that adds or rewrites one, or a row whose first line disagrees with another row's fails the row instead of publishing. The stamp above is this section's own -- `--case ts-cold-start --compare` re-measures it alone, without touching the table above (without `--compare` the run is refused rather than drop the node row).
+`ts-cold-start`: wall-clock from process spawn to the first stdout line of `main.ts`, the entry of a generated graph of 20 `.ts` modules (interfaces, generics, a const-object `as const` in place of an enum, `import type`, a few inner functions each) that import each other in a chain plus a fan-out from the entry. oam runs it as `oam run main.ts --no-check` in three cache states, one row each; node runs it once, as installed, for reference. Median over 20 runs per row, the rows sampled round-robin, one run of each row per round. Milliseconds, lower is better. Each label was checked rather than assumed: a no-cache run that leaves a `.v8c` blob, a cold run that leaves none, a warm run that adds or rewrites one, or a row whose first line disagrees with another row's fails the row instead of publishing. The stamp above is this section's own -- `--case ts-cold-start --compare` re-measures it alone, without touching the table above (without `--compare` the run is refused rather than drop the node row).
 
 | Row | Median | Min | Max | p95 |
 |---|--:|--:|--:|--:|
-| oam no-cache | 41.79 | 37.53 | 74.87 | 67.88 |
-| oam cold | 40.67 | 37.94 | 49.62 | 42.67 |
-| oam warm | 32.27 | 30.95 | 267.80 | 46.06 |
+| oam no-cache | 42.37 | 34.90 | 55.19 | 47.63 |
+| oam cold | 34.91 | 33.53 | 44.38 | 39.31 |
+| oam warm | 27.07 | 25.40 | 259.15 | 39.68 |
+| node | 119.17 | 111.62 | 161.51 | 143.36 |
 
 - **oam no-cache** -- `OAM_CODE_CACHE=0`, fresh `OAM_CACHE_DIR` every run: the `.ts` -> JS transpile (oxc) plus a full V8 compile; no bytecode is produced, written or read. The floor without the cache.
 - **oam cold** -- caches on, fresh `OAM_CACHE_DIR` every run: a project's first run, which also serializes and writes the bytecode. Its gap above no-cache is the price of producing the cache.
 - **oam warm** -- caches on, one `OAM_CACHE_DIR` primed by an untimed run and reused: every run after the first. Its gap below no-cache is what consuming the cache saves. Both caches are warm on this row: the V8 bytecode cache and, since the transpile cache shipped, the oxc output for project files too (`OAM_TRANSPILE_CACHE`, on by default, content-addressed by source text plus transpile settings).
-- **node** -- no row: node was not on PATH, `--compare` was not passed, or neither `--experimental-strip-types` nor `--experimental-transform-types` ran the fixture; the run's console output says which.
+- **node** -- `node main.ts` as installed, no flag, `NODE_COMPILE_CACHE` unset: the fixture is erasable-only TypeScript (interfaces, `import type`, type aliases and a const-object in place of an enum), which Node 22.18+ / 24 / 25 / 26 strip natively.
 
 ## Cases
 
@@ -80,4 +80,5 @@ Commit `077332c9` | release | host windows-aarch64 | oam 0.22.0
 - **mcp-cold-start** -- wall-clock from process spawn to the first MCP `initialize` response via stdio. oam uses the built-in `oam:mcp` virtual module; other runtimes use `@modelcontextprotocol/sdk` (same noop tool, same transport, version 1.29.0).
 - **mcp-idle-rss** -- resident set size (MB) after `initialize` completes and the server is idle, waiting for the next request. Measures runtime memory overhead of a hosted MCP server.
 - **mcp-first-call-latency** -- wall-clock from sending `tools/call` to receiving the response, on an already-initialized server. Measures warm-path dispatch latency (no cold-start cost).
+- **oam_sdk** -- the oam binary running the same `@modelcontextprotocol/sdk` server the node/bun rows use (not the built-in `oam:mcp`). It separates "oam is fast because of `oam:mcp`" from "the oam runtime is fast"; measured on the mcp-* cases only, so every other case reads `--`.
 - **ts-cold-start** -- wall-clock from process spawn to the first stdout line of a generated 20-module TypeScript graph, one row per bytecode-cache state for oam with node as the reference. Published in the TypeScript load path section above, which carries its own stamp.

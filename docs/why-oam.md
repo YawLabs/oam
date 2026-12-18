@@ -58,36 +58,45 @@ its own module ecosystem. Those are not goals here.
 
 ## vs Bun
 
-Every figure in this section comes from the committed run at commit `077332c9`
-(oam 0.22.0), release profile, host windows-aarch64, against node v26.13.1 and
-bun 1.3.14. The benchmarks are a manual run that no gate or release script
-repeats, so these figures describe that version and not necessarily the current
+Every figure in this section comes from the committed run at commit `d517c2fe`
+(oam 0.25.0, plus the 250 us `FRESH_GATE` and the Windows arm64 ring SHA change),
+release profile, host windows-aarch64, Snapdragon(R) X Elite - X1E80100 - Qualcomm(R) Oryon(TM) CPU, 32 GB,
+against node v26.13.1 and bun 1.4.5. The benchmarks are a manual run that no gate or release script
+repeats, so these figures describe that tree and not necessarily the current
 release. The run took the harness's full sample counts (the median of 20 runs
 for `cold-start` and the three MCP rows, 15 for `url-parse`, `fs-read`,
 `json-parse` and `crypto-hash`, 10 for the two HTTP rows), but a gap of a few
-percent is still within what the raw samples spread over. oam's two HTTP rows are not from the `077332c9` tree: a
-filtered re-run measured them at `077332c9+wip` (still oam 0.22.0), as the table
-notes. The full table is in [`BENCHMARKS.md`](../BENCHMARKS.md) and the raw
-samples are in [`bench/results.json`](../bench/results.json).
+percent is still within what the raw samples spread over. The full table is in
+[`BENCHMARKS.md`](../BENCHMARKS.md) and the raw samples are in
+[`bench/results.json`](../bench/results.json). The `mcp-*` rows were sampled
+round-robin across runtimes in this run (only `cold-start` is block-sampled),
+and the `oam_sdk` column is the oam binary running the same
+`@modelcontextprotocol/sdk` server the node and bun rows use.
 
 Bun is faster than oam at several things and the benchmark table says so
-plainly — it wins five of the ten rows on the same hardware: `url-parse`,
-`http-throughput`, `http-keepalive-latency` (0.06ms against oam's 9.58ms; Node
-is at 0.07ms, so oam is far behind both runtimes on that row, not just Bun),
-`fs-read` and `crypto-hash`, the last of them by nearly 6x (27.50ms against
-157.22ms). HTTP over loopback is oam's weak spot in this run:
-`http-throughput` is 1886.79ms against Bun's 29.38ms and Node's 60.46ms. That is
-a regression, not where oam has always been -- the previous committed run
-measured it at 47.78ms, and `http-keepalive-latency` at 0.25ms -- and the two
-rows were re-measured twice with stable medians, on the `+wip` tree above. If raw
-single-process throughput is what you are optimising, benchmark Bun. (Node, not
-Bun, wins `json-parse`, 45.27ms against oam's 57.81ms and Bun's 70.87ms.)
+plainly — it wins six of the ten rows on the same hardware: `url-parse`
+(2.04ms against oam's 6.16ms), `http-throughput` (20.34ms against oam's 105.29ms),
+`http-keepalive-latency` (0.05ms against oam's 0.41ms; Node is at 0.07ms, so
+oam is far behind both runtimes on that row), `fs-read` (24.54ms against oam's
+28.38ms), `json-parse` (37.85ms against oam's 53.72ms) and `crypto-hash`
+(24.78ms against oam's 29.00ms). HTTP over loopback is
+still oam's weak spot in this run: `http-throughput` is 105.29ms against Node's
+63.90ms and Bun's 20.34ms, and `http-keepalive-latency` 0.41ms against Node's
+0.07ms and Bun's 0.05ms -- though both HTTP rows improved sharply over the
+previous committed run (251.62ms and 1.20ms at `089e2fe3`, 1886.79ms and 9.58ms
+at `077332c9`). If raw single-process throughput is what you are optimising,
+benchmark Bun.
 
 oam wins where the workload is **spawn-heavy and short-lived**, which is exactly
-the MCP sidecar shape: `mcp-cold-start` 51.83ms vs Bun's 148.71ms, `mcp-idle-rss`
-35.45MB vs 98.39MB, `mcp-first-call-latency` 0.21ms vs 3.22ms. oam also wins
-`cold-start` (30.03ms vs Bun's 45.39ms). A broker that starts a dozen
-sidecars pays those costs a dozen times.
+the MCP sidecar shape: `mcp-cold-start` 40.12ms vs Bun's 96.82ms and Node's
+184.93ms; `mcp-idle-rss` 35.65MB vs Bun's 48.33MB and Node's 63.05MB;
+`mcp-first-call-latency` 0.28ms vs Bun's 1.60ms and Node's 1.40ms. oam also wins
+`cold-start` (26.42ms vs Bun's 35.46ms and Node's 60.72ms) and `crypto-hash`
+(29.00ms vs Node's 151.94ms). The `oam_sdk` column shows what part of the MCP
+win is the runtime and what part is the built-in `oam:mcp` module: oam_sdk is
+185.36ms on `mcp-cold-start`, 56.12MB on `mcp-idle-rss` and 1.72ms on
+`mcp-first-call-latency` -- between node and bun, not ahead of them. A broker
+that starts a dozen sidecars pays those costs a dozen times.
 
 Treat the spawn-bound rows as the softest numbers in the set. `cold-start`,
 `mcp-cold-start` and `mcp-first-call-latency` are dominated by how fast the OS
