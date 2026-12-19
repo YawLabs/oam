@@ -15142,6 +15142,14 @@ mod permission_audit {
             ),
             ("op_spawn_wait", "awaits a child already permitted at spawn"),
             (
+                "op_spawn_set_ref",
+                "flips loop-liveness of a child already permitted at spawn; touches no file",
+            ),
+            (
+                "op_spawn_forget",
+                "drops the ref bookkeeping of a child already permitted at spawn; touches no file",
+            ),
+            (
                 "op_spawn_extra_read",
                 "reads a pipe of an already-spawned child",
             ),
