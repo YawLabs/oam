@@ -6521,6 +6521,65 @@
   // node:fs can share it without loading util (#392).
   const deprecationCodesWarned = new Set();
 
+  // Codes that have already warned live in deprecationCodesWarned (above):
+  // Node warns once per CODE, not once per wrapper.
+  // node 26: deprecate(fn, msg, code, { modifyPrototype }) -- with
+  // modifyPrototype false the wrapper is a plain function of its own (no
+  // shared prototype, no inherited statics, its own length).
+  //
+  // Module scope, not inside the util factory: node's internal/util owns it
+  // for the whole runtime, and the process factory wraps process.binding()
+  // (DEP0111) with it (lib/internal/process/pre_execution.js
+  // initializeDeprecations), which would pull util in too early.
+  function deprecate(fn, msg, code, { modifyPrototype = true } = {}) {
+    if (code !== undefined && typeof code !== "string") {
+      throw new codes.ERR_INVALID_ARG_TYPE("code", "string", code);
+    }
+    let warned = false;
+    function deprecated(...args) {
+      // node latches nothing while deprecations are silenced (the rule
+      // fs.Stats' DeprecatedStats follows too): a call made under
+      // process.noDeprecation leaves the one warning, and its code's slot
+      // in deprecationCodesWarned, for a later call.
+      if (!process.noDeprecation && !warned) {
+        warned = true;
+        // process.emitWarning, NOT console.warn: this is what makes
+        // --no-deprecation suppress it, --throw-deprecation turn it
+        // fatal, and process.on('warning') see it. Writing straight to
+        // the console bypassed all three.
+        if (code !== undefined) {
+          if (!deprecationCodesWarned.has(code)) {
+            deprecationCodesWarned.add(code);
+            process.emitWarning(msg, "DeprecationWarning", code, deprecated);
+          }
+        } else {
+          process.emitWarning(msg, "DeprecationWarning", deprecated);
+        }
+      }
+      // A deprecated CONSTRUCTOR must still construct: applying it would
+      // lose new.target and return the wrong thing entirely.
+      if (new.target) return Reflect.construct(fn, args, new.target);
+      return Reflect.apply(fn, this, args);
+    }
+    if (!modifyPrototype) return deprecated;
+    Object.setPrototypeOf(deprecated, fn);
+    if (fn.prototype) {
+      // ASSIGNED, not defineProperty'd: a function declaration's
+      // `prototype` is non-configurable, so redefining it throws. Sharing
+      // it is what makes an instance from the wrapper still read as an
+      // instanceof the wrapped constructor.
+      deprecated.prototype = fn.prototype;
+    }
+    // Node copies the wrapped function's `length` descriptor onto the
+    // wrapper; the rest parameter above otherwise reports length 0, and
+    // callers do inspect fn.length to decide how to call things.
+    Object.defineProperty(deprecated, "length", {
+      __proto__: null,
+      ...Object.getOwnPropertyDescriptor(fn, "length"),
+    });
+    return deprecated;
+  }
+
   // ----------------------------------------------------------------- util
   registry.factories.util = (natives) => {
     // node's inspect.colors and inspect.styles (lib/internal/util/
@@ -8515,59 +8574,8 @@
       return target;
     }
 
-    // Codes that have already warned live in deprecationCodesWarned (above
-    // the util factory): Node warns once per CODE, not once per wrapper.
-    // node 26: deprecate(fn, msg, code, { modifyPrototype }) -- with
-    // modifyPrototype false the wrapper is a plain function of its own (no
-    // shared prototype, no inherited statics, its own length).
-    function deprecate(fn, msg, code, { modifyPrototype = true } = {}) {
-      if (code !== undefined && typeof code !== "string") {
-        throw new codes.ERR_INVALID_ARG_TYPE("code", "string", code);
-      }
-      let warned = false;
-      function deprecated(...args) {
-        // node latches nothing while deprecations are silenced (the rule
-        // fs.Stats' DeprecatedStats follows too): a call made under
-        // process.noDeprecation leaves the one warning, and its code's slot
-        // in deprecationCodesWarned, for a later call.
-        if (!process.noDeprecation && !warned) {
-          warned = true;
-          // process.emitWarning, NOT console.warn: this is what makes
-          // --no-deprecation suppress it, --throw-deprecation turn it
-          // fatal, and process.on('warning') see it. Writing straight to
-          // the console bypassed all three.
-          if (code !== undefined) {
-            if (!deprecationCodesWarned.has(code)) {
-              deprecationCodesWarned.add(code);
-              process.emitWarning(msg, "DeprecationWarning", code, deprecated);
-            }
-          } else {
-            process.emitWarning(msg, "DeprecationWarning", deprecated);
-          }
-        }
-        // A deprecated CONSTRUCTOR must still construct: applying it would
-        // lose new.target and return the wrong thing entirely.
-        if (new.target) return Reflect.construct(fn, args, new.target);
-        return Reflect.apply(fn, this, args);
-      }
-      if (!modifyPrototype) return deprecated;
-      Object.setPrototypeOf(deprecated, fn);
-      if (fn.prototype) {
-        // ASSIGNED, not defineProperty'd: a function declaration's
-        // `prototype` is non-configurable, so redefining it throws. Sharing
-        // it is what makes an instance from the wrapper still read as an
-        // instanceof the wrapped constructor.
-        deprecated.prototype = fn.prototype;
-      }
-      // Node copies the wrapped function's `length` descriptor onto the
-      // wrapper; the rest parameter above otherwise reports length 0, and
-      // callers do inspect fn.length to decide how to call things.
-      Object.defineProperty(deprecated, "length", {
-        __proto__: null,
-        ...Object.getOwnPropertyDescriptor(fn, "length"),
-      });
-      return deprecated;
-    }
+    // deprecate lives at module scope, next to deprecationCodesWarned
+    // (below the process factory needs it for process.binding's DEP0111).
 
     // node's debuglog: NODE_DEBUG is a comma-separated, case-insensitive
     // list in which `*` is a wildcard (initializeDebugEnv's regex), and a
@@ -20758,6 +20766,28 @@
     }
   }
 
+  // The typechecking predicates process.binding('util') and
+  // internalBinding('util') both publish: node's 16 isX keys, each taken BY
+  // IDENTITY off util.types so the binding cannot drift from the module.
+  // The public process.binding('util') answers with them bare; the internal
+  // binding wraps each one in DEP0103 under --pending-deprecation (node's
+  // internalBinding('util') typechecker wrappers, measured on v26.15.1:
+  // the warning fires on CALL, once per process, naming util.types.<key>).
+  const UTIL_TYPE_KEYS = [
+    "isAnyArrayBuffer", "isArrayBuffer", "isArrayBufferView", "isAsyncFunction",
+    "isDataView", "isDate", "isExternal", "isMap", "isMapIterator",
+    "isNativeError", "isPromise", "isRegExp", "isSet", "isSetIterator",
+    "isTypedArray", "isUint8Array",
+  ];
+  function utilTypecheckBindings() {
+    const types = registry.get("util").types;
+    const out = {};
+    for (const k of UTIL_TYPE_KEYS) {
+      if (typeof types[k] === "function") out[k] = types[k];
+    }
+    return out;
+  }
+
   registry.factories.process = (natives) => {
     // One-shot handoff: the module defines itself on globalThis so it can be a
     // separate script (and so carry its own origin), and is cleared right away
@@ -21952,17 +21982,9 @@
         // property is stored on process.
         const name = String(module);
         if (name === "util") {
-          const types = registry.get("util").types;
-          const out = {};
-          for (const k of [
-            "isAnyArrayBuffer", "isArrayBuffer", "isArrayBufferView", "isAsyncFunction",
-            "isDataView", "isDate", "isExternal", "isMap", "isMapIterator",
-            "isNativeError", "isPromise", "isRegExp", "isSet", "isSetIterator",
-            "isTypedArray", "isUint8Array",
-          ]) {
-            if (typeof types[k] === "function") out[k] = types[k];
-          }
-          return out;
+          // The bare predicates: node's process.binding('util') does NOT
+          // emit DEP0103 (only internalBinding('util') does, below).
+          return utilTypecheckBindings();
         }
         if (name === "constants") {
           // Data only. node also publishes os.dlopen (RTLD_*) and the
@@ -22426,7 +22448,8 @@
           "--heap-prof", "--heap-prof-dir", "--heap-prof-interval", "--heap-prof-name",
           "--heapsnapshot-near-heap-limit", "--heapsnapshot-signal", "--icu-data-dir",
           "--import", "--input-type", "--insecure-http-parser", "--loader", "--localstorage-file", "--max-http-header-size",
-          "--no-deprecation", "--no-experimental-webstorage", "--no-warnings", "--openssl-config",
+          "--no-deprecation", "--no-enable-source-maps", "--no-experimental-webstorage", "--no-warnings", "--openssl-config",
+          "--pending-deprecation", "--no-pending-deprecation",
           "--perf-basic-prof", "--perf-basic-prof-only-functions", "--perf-prof",
           "--preserve-symlinks", "--preserve-symlinks-main", "--prof-process", "--redirect-warnings",
           "--report-dir", "--report-filename", "--report-on-fatalerror", "--report-on-signal",
@@ -50650,7 +50673,28 @@
       // natives oam really has. node's other members (previewEntries,
       // getCallSites, ...) have nothing behind them here.
       util: () => {
-        const out = process.binding("util");
+        // Not through process.binding('util'): internalBinding is node's
+        // internal door and must not emit the public API's DEP0111 (nor
+        // depend on whether process.binding has been wrapped).
+        const out = utilTypecheckBindings();
+        // node's typechecker wrappers (internal/util's pending deprecation,
+        // DEP0103): under --pending-deprecation each predicate warns on call,
+        // once per process, naming the util.types replacement (measured on
+        // v26.15.1: the wrapper is named 'deprecated' with length 0, shares
+        // the wrapped function's prototype, and the warning is a
+        // DeprecationWarning with code DEP0103).
+        if (globalThis.__oamPendingDeprecation) {
+          for (const k of Object.keys(out)) {
+            const wrapped = deprecate(
+              out[k],
+              `Accessing native typechecking bindings of Node directly is deprecated. Please use \`util.types.${k}\` instead.`,
+              "DEP0103",
+              { modifyPrototype: false },
+            );
+            Object.setPrototypeOf(wrapped, out[k]);
+            out[k] = wrapped;
+          }
+        }
         if (typeof natives.arrayBufferViewHasBuffer === "function") {
           out.arrayBufferViewHasBuffer = natives.arrayBufferViewHasBuffer;
         }
@@ -58454,6 +58498,28 @@
     });
     registry._navigatorClass = Navigator;
   }
+
+  // ----------------------------------------------------- deprecation wraps
+  // node's initializeDeprecations (lib/internal/process/pre_execution.js):
+  // under --pending-deprecation, node wraps process.binding() in
+  // deprecate(fn, 'process.binding() is deprecated. Please use public APIs
+  // instead.', 'DEP0111') (measured on v26.15.1: the wrapper is in place
+  // before user code, process.binding.name === 'deprecated', the warning is
+  // a DeprecationWarning with code DEP0111 printed once, and the call still
+  // returns the binding's value). The CLI's flags prelude calls this when
+  // the environment's flags have --pending-deprecation (main.rs
+  // NodeFlags::environment_js); a Worker's own flags call it on its own
+  // process. Idempotent: the wrap happens once per process object.
+  registry.installDeprecations = function installDeprecations() {
+    const proc = globalThis.process;
+    if (!proc || typeof proc.binding !== "function") return;
+    if (proc.binding.name === "deprecated") return;
+    proc.binding = deprecate(
+      proc.binding,
+      "process.binding() is deprecated. Please use public APIs instead.",
+      "DEP0111",
+    );
+  };
 
   // ------------------------------------------------------------ webstorage
   // node 26 backs Web Storage with SQLite: --experimental-webstorage

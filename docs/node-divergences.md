@@ -497,7 +497,8 @@ oam reads `NODE_OPTIONS` and folds it in under argv, so an explicit command-line
 still wins. Only these tokens are accepted:
 
 ```
---pending-deprecation   --no-warnings   --no-deprecation   --expose-gc
+--pending-deprecation   --enable-source-maps   --no-enable-source-maps
+--no-warnings   --no-deprecation   --expose-gc
 --trace-warnings   --trace-deprecation   --throw-deprecation   --trace-uncaught
 --disable-warning[=]    --redirect-warnings[=]
 --max-http-header-size[=]   --max-old-space-size[=]   --insecure-http-parser
@@ -1591,11 +1592,15 @@ before assigning it yields a function where Node yields `undefined`. Assigning y
 `prepareStackTrace` still wins, exactly as in Node; `util.getCallSites` still reports
 generated (transpiled) positions.
 
-Two node 26 consequences (measured on v26.13.1): the `--enable-source-maps` flag itself is not
-accepted on oam's command line (there is nothing for it to switch on), and
-`util.getCallSites({ sourceMap: true })` -- which node answers by mapping each call site through
-a source map the file declares -- returns the generated positions here, as without the option.
-`test-util-getcallsites-sourcemap.js` fails on both counts.
+`--enable-source-maps` and `--no-enable-source-maps` are accepted before the subcommand,
+after `run`, and in `NODE_OPTIONS`, and reflected in `process.execArgv` exactly as spelled
+(measured on v26.15.1: `--enable-source-maps=false` still enables on node, and neither
+spelling switches anything here because the remap is always on). What still differs is the
+source-map *API*: `module.getSourceMapsSupport()` / `setSourceMapsSupport()` and
+`process.sourceMapsEnabled` are absent, and `util.getCallSites({ sourceMap: true })` --
+which node answers by mapping each call site through a source map the file declares --
+returns the generated positions here, as without the option. `test-util-getcallsites-sourcemap.js`
+still fails on the `getCallSites` half.
 
 ### 10. `oam run file.js` needs `--` before script flags
 
@@ -2271,7 +2276,7 @@ entries below were executed on both runtimes unless marked.
 
 | API | oam | Node |
 |---|---|---|
-| `process.binding(name)` | **Three of node's 24 allowlisted bindings, and they are real: `util`, `constants`, `tty_wrap`.** Every member is taken by identity off the module that implements it, and members oam lacks are omitted (`constants` has no `os.dlopen`, `trace` or `internal`; `tty_wrap` has no `TTY` class). The other 21 names throw `No such module: x`, which is deliberate: most are libuv handle classes (`TCP`, `UDP`, `Pipe`, `JSStream`, `FSEvent`) with nothing behind them, and an empty object would both claim the binding and send a feature-detecting caller past its own fallback into a later TypeError. | All 24, backed by real C++ bindings. Deprecated (DEP0111). |
+| `process.binding(name)` | **Three of node's 24 allowlisted bindings, and they are real: `util`, `constants`, `tty_wrap`.** Every member is taken by identity off the module that implements it, and members oam lacks are omitted (`constants` has no `os.dlopen`, `trace` or `internal`; `tty_wrap` has no `TTY` class). The other 21 names throw `No such module: x`, which is deliberate: most are libuv handle classes (`TCP`, `UDP`, `Pipe`, `JSStream`, `FSEvent`) with nothing behind them, and an empty object would both claim the binding and send a feature-detecting caller past its own fallback into a later TypeError. Under `--pending-deprecation` the call warns `[DEP0111] DeprecationWarning: process.binding() is deprecated. Please use public APIs instead.` once, as node's does (the wrapper is installed on the process, so a Worker's own flag wraps that environment's too; `process.binding.name` is `deprecated`). | All 24, backed by real C++ bindings. Deprecated (DEP0111). |
 | `async_hooks.createHook` | **Init-observer only.** `init` fires for the resource kinds oam models — currently `TickObject` — and `before`/`after`/`destroy`/`promiseResolve` never fire. That is why node 26's `test-util-debounce.js` and `test-util-throttle.js` fail here: both count `Timeout` inits to check that a burst of calls arms one timer, which `util.debounce` / `util.throttle` (ports of node's own) do, unobserved. | `init` for `Timeout`, `PROMISE`, `Immediate`, ... plus the full lifecycle callbacks. |
 | `assert.ok`'s generated message | Quotes the failing call's source when the call sits in a file oam can read back (`The expression evaluated to a falsy value:\n\n  assert.ok(x)\n`), with node 26's escaping of control characters. A call in code compiled by `eval` or `new Function` has no file, and the message names only what the enclosing file's line shows (`  (assert)`). | Reads the source text V8 holds for the frame's script, so code compiled by `eval` / `new Function` is quoted too. Measured on v26.13.1 (`test-assert.js`, "Additional asserts"). |
 | `async_hooks.executionAsyncId` / `triggerAsyncId` | Always `0` — there is no async-id plumbing. | Real ids. |
@@ -5271,10 +5276,15 @@ differs:
 - **`--report-on-process-timeout` is refused** with the timeout as well as without it (exit 9,
   oam's message): node writes a diagnostic report as the timeout expires, and oam writes no
   diagnostic reports (`process.report.writeReport()` is a stub).
-- **Not in `process.execArgv`.** The option is not handed back there, so a child that
-  `fork()` starts does not inherit it.
 - **Other per-process options in a Worker's `execArgv` are not refused**: only these two are
   checked for `ERR_WORKER_INVALID_EXEC_ARGV`.
+
+Matching node v26.15.1 (measured): `--process-timeout` and
+`--[no-]report-on-process-timeout` are reflected in `process.execArgv` as spelled and in
+argv order -- `--process-timeout=30s` as one token, `--process-timeout 30s` as two,
+repeated flags all listed, an empty spaced value (`--process-timeout ""`) included -- so a
+`fork()` child inherits them; the options are refused in `NODE_OPTIONS` and in a Worker's
+`execArgv` (exit 9 / `ERR_WORKER_INVALID_EXEC_ARGV`).
 
 Measured on Windows against v26.13.1 (`test-process-timeout-options.js` passes;
 `test-process-timeout.js` and `test-process-timeout-blocked.js` fail on the report and
@@ -6062,7 +6072,7 @@ The twelve that are not deliberate:
 |---|---|
 | `test-process-timeout.js`, `test-process-timeout-blocked.js` | `--process-timeout` exits on time with node's exit code, but prints no report of what the main thread or a blocked worker was doing (divergence 68). |
 | `test-timers-async-store-leak.js` | Runs under `--no-async-context-frame`, which oam refuses: `AsyncLocalStorage` has one implementation (divergence 67). |
-| `test-util-getcallsites-sourcemap.js` | Runs under `--enable-source-maps`, which oam refuses (divergence 25). |
+| `test-util-getcallsites-sourcemap.js` | The `--enable-source-maps` flag is accepted now, but `module.getSourceMapsSupport()` is absent and the remap-through-a-declared-map half (`getCallSites({ sourceMap: true })`) returns generated positions (divergence 25). |
 | `test-stream-iter-disabled.js`, `test-stream-iter-readable-interop-disabled.js` | Both assert the behavior of `node:stream/iter` with its flag off, including that `--experimental-stream-iter` makes `require('node:stream/iter')` succeed; oam has no `node:stream/iter` at all and does not accept the flag, so the flagged `require` still fails (divergence: the `stream/iter` row above). |
 | `test-util-debounce.js`, `test-util-throttle.js` | The `util` functions behave as node's; the tests also watch `async_hooks` for the `Timeout` resource each call creates, and oam's `async_hooks.createHook` fires `init` for `TickObject` only (the `async_hooks` row above). |
 | `test-util-throttle-timing.js` | Drives time with `node:test`'s `mock.timers`, which oam's `node:test` does not have. |
