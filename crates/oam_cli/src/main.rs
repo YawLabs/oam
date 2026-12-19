@@ -395,6 +395,8 @@ enum TrustAction {
 /// options, accepted after the subcommand.)
 const NODE_STYLE_FLAGS: &[&str] = &[
     "--pending-deprecation",
+    "--enable-source-maps",
+    "--no-enable-source-maps",
     "--input-type",
     "--env-file",
     "--env-file-if-exists",
@@ -470,6 +472,11 @@ const SPACED_VALUE_FLAGS: &[&str] = &[
     "--allow-fs-read",
     "--allow-fs-write",
     "--title",
+    // `--process-timeout` takes the next token as its value when that token
+    // is not dash-led, as node's parser does (`--process-timeout 30s`); the
+    // pre-parse reads it that way, so the lift must carry the value with it
+    // (`oam run --process-timeout 30s app.ts`).
+    "--process-timeout",
 ];
 
 /// Whether a spaced flag takes the next token as its value WHATEVER it is,
@@ -519,7 +526,8 @@ after `run` (the `deno run --flag` shape):
   --permission --allow-fs-read=P --allow-fs-write=P --allow-net[=hosts]
   --allow-env[=names] --allow-child-process --allow-worker --allow-addons
   --env-file=P --env-file-if-exists=P --input-type=commonjs|module
-  --pending-deprecation --no-warnings --no-deprecation --trace-warnings
+  --pending-deprecation --enable-source-maps --no-enable-source-maps
+  --no-warnings --no-deprecation --trace-warnings
   --trace-deprecation --throw-deprecation --trace-uncaught
   --disable-warning=CAT --redirect-warnings=P --expose-gc
   --expose-internals --experimental-vm-modules --allow-natives-syntax
@@ -918,6 +926,19 @@ fn main() -> ExitCode {
             if arg == "--pending-deprecation" {
                 flags.pending_deprecation = true;
                 i += 1;
+            } else if arg == "--enable-source-maps"
+                || arg.starts_with("--enable-source-maps=")
+                || arg == "--no-enable-source-maps"
+                || arg.starts_with("--no-enable-source-maps=")
+            {
+                // A boolean flag in node (an `=value` on it is ignored:
+                // `--enable-source-maps=false` still enables, measured on
+                // v26.15.1) and reflected in execArgv as spelled. oam's own
+                // remap of transpiled positions is always on, so neither
+                // spelling switches anything here (docs/node-divergences.md
+                // entry 25).
+                flags.source_maps.push(arg.to_string());
+                i += 1;
             } else if let Some(v) = arg.strip_prefix("--input-type=") {
                 flags.input_type = Some(v.to_string());
                 i += 1;
@@ -1310,7 +1331,10 @@ fn main() -> ExitCode {
             } else if arg == "--process-timeout" || arg.starts_with("--process-timeout=") {
                 let (value, spaced) = match arg.strip_prefix("--process-timeout=") {
                     Some(v) => (Some(v.to_string()), false),
-                    None => (raw.get(i + 1).cloned(), true),
+                    // A dash-led next token is node's missing argument
+                    // (`--process-timeout --no-warnings` -> requires an
+                    // argument, exit 9, measured on v26.13.1).
+                    None => (spaced_value(&raw, i).cloned(), true),
                 };
                 let exe = raw.first().map(String::as_str).unwrap_or("oam");
                 let Some(value) = value else {
@@ -1326,6 +1350,11 @@ fn main() -> ExitCode {
                         return ExitCode::from(9);
                     }
                     process_timeout = None;
+                    // node lists the pair as given, the empty value included
+                    // (`--process-timeout ""` -> ["--process-timeout", ""],
+                    // measured on v26.15.1).
+                    flags.process_timeout_argv.push("--process-timeout".into());
+                    flags.process_timeout_argv.push(String::new());
                     i += 2;
                     continue;
                 }
@@ -1337,12 +1366,24 @@ fn main() -> ExitCode {
                     return ExitCode::from(9);
                 };
                 process_timeout = Some(ms);
-                i += if spaced { 2 } else { 1 };
+                // node reflects every occurrence in process.execArgv as
+                // spelled: `=` as one token, a spaced one as two, repeats
+                // included in order (measured on v26.15.1).
+                if spaced {
+                    flags.process_timeout_argv.push("--process-timeout".into());
+                    flags.process_timeout_argv.push(value.clone());
+                    i += 2;
+                } else {
+                    flags.process_timeout_argv.push(arg.to_string());
+                    i += 1;
+                }
             } else if arg == "--report-on-process-timeout" {
                 report_on_process_timeout = true;
+                flags.process_timeout_argv.push(arg.to_string());
                 i += 1;
             } else if arg == "--no-report-on-process-timeout" {
                 report_on_process_timeout = false;
+                flags.process_timeout_argv.push(arg.to_string());
                 i += 1;
             } else if arg == "--no-process-timeout" || arg.starts_with("--no-process-timeout=") {
                 // A value option: node's parser refuses its negation, exit 9.
@@ -4418,6 +4459,15 @@ fn apply_node_option_tokens(flags: &mut NodeFlags, tokens: &[String]) -> bool {
         let tok = tok.as_str();
         if tok == "--pending-deprecation" {
             flags.pending_deprecation = true;
+        } else if tok == "--enable-source-maps"
+            || tok.starts_with("--enable-source-maps=")
+            || tok == "--no-enable-source-maps"
+            || tok.starts_with("--no-enable-source-maps=")
+        {
+            // node allows both spellings in NODE_OPTIONS (measured on
+            // v26.15.1; the `=value` is ignored there too). oam's remap is
+            // always on, so recording it changes nothing the run does.
+            flags.source_maps.push(tok.to_string());
         } else if let Some(v) = tok.strip_prefix("--max-http-header-size=") {
             // node exits 9 on an empty value; this allowlist ignores a bad
             // token instead (see the call site), and an empty value must not
@@ -4600,6 +4650,8 @@ fn apply_node_option_tokens(flags: &mut NodeFlags, tokens: &[String]) -> bool {
 /// fold when it learns an option.
 const FOLDED_NODE_OPTIONS: &[&str] = &[
     "--pending-deprecation",
+    "--enable-source-maps",
+    "--no-enable-source-maps",
     "--max-http-header-size",
     "--v8-pool-size",
     "--insecure-http-parser",
@@ -5732,6 +5784,19 @@ fn extract_embedded() -> Option<(String, Option<Vec<u8>>)> {
 #[derive(Default, Clone, PartialEq)]
 struct NodeFlags {
     pending_deprecation: bool,
+    /// `--enable-source-maps` / `--no-enable-source-maps`, each occurrence as
+    /// argv spelled it (an `=value` included), for `process.execArgv` only.
+    /// oam's own source-position remap of transpiled files (js/bootstrap.js's
+    /// Error.prepareStackTrace) is always on, so the flag switches nothing
+    /// here -- it is accepted and reflected so launchers that pass it run
+    /// (docs/node-divergences.md entry 25).
+    source_maps: Vec<String>,
+    /// `--process-timeout=<v>` and `--report-on-process-timeout` /
+    /// `--no-report-on-process-timeout` as argv gave them, in order, for
+    /// `process.execArgv` only (node lists every occurrence, spelled as
+    /// given; a spaced value as "flag", "value"). Never set from
+    /// NODE_OPTIONS -- node refuses the options there (exit 9).
+    process_timeout_argv: Vec<String>,
     expose_gc: bool,
     permission: bool,
     /// Node's granular grants. Only meaningful under `--permission`, which
@@ -5899,6 +5964,13 @@ impl NodeFlags {
         };
         NodeFlags {
             pending_deprecation: env.pending_deprecation || argv.pending_deprecation,
+            // Both sources (NODE_OPTIONS allows the flag too), argv's under
+            // the environment's; execArgv still reflects argv's alone,
+            // because `argv` is kept aside for it.
+            source_maps: [env.source_maps, argv.source_maps.clone()].concat(),
+            // argv's alone: node refuses --process-timeout in NODE_OPTIONS,
+            // so the environment half is always empty.
+            process_timeout_argv: argv.process_timeout_argv.clone(),
             expose_gc: env.expose_gc || argv.expose_gc,
             permission: env.permission || argv.permission,
             allow_fs_read: [env.allow_fs_read, argv.allow_fs_read.clone()].concat(),
@@ -6040,6 +6112,11 @@ impl NodeFlags {
                 "__oamPendingDeprecation",
                 "true".into(),
             ));
+            // node's initializeDeprecations wraps process.binding() with
+            // deprecate(..., 'DEP0111') when --pending-deprecation is on.
+            // Done here, after the flag global exists, so a Worker's own
+            // flags wrap that environment's process the same way.
+            js.push_str("globalThis.__oamNode.installDeprecations();");
         }
         // --no-warnings, and NODE_NO_WARNINGS=1 which is the same thing to
         // node: the default 'warning' listener is not there at all, so
@@ -6247,6 +6324,9 @@ impl NodeFlags {
         if self.pending_deprecation {
             out.push("--pending-deprecation".into());
         }
+        // --enable-source-maps / --no-enable-source-maps, as spelled (the
+        // `=value` form included): node reflects the flag as given.
+        out.extend(self.source_maps.iter().cloned());
         if self.expose_gc {
             out.push("--expose-gc".into());
         }
@@ -6400,6 +6480,11 @@ impl NodeFlags {
                 out.push(flag.into());
             }
         }
+        // --process-timeout (and --[no-]report-on-process-timeout) as argv
+        // gave them, in order, a spaced value as two tokens -- node reflects
+        // every occurrence. argv's only: node refuses the options in
+        // NODE_OPTIONS, so the environment half never carries any.
+        out.extend(self.process_timeout_argv.iter().cloned());
         out
     }
 }
@@ -8528,6 +8613,130 @@ mod tests {
         assert!(inner.contains("__oamNoWarnings"), "{inner}");
         let (fresh, _) = super::worker_flags_js(Some(&creator), false, &[], &env(&[]));
         assert!(!fresh.contains("__oamNoWarnings"), "{fresh}");
+    }
+
+    #[test]
+    fn enable_source_maps_is_accepted_and_reflected_as_spelled() {
+        // node v26.15.1: the flag (and its --no- form) is a boolean option
+        // reflected in process.execArgv as spelled, an `=value` included
+        // (and ignored: `--enable-source-maps=false` still enables on node).
+        // In oam neither spelling switches anything -- the transpiled-file
+        // position remap is always on (docs/node-divergences.md entry 25).
+        let flags = |spellings: &[&str]| super::NodeFlags {
+            source_maps: spellings.iter().map(|s| (*s).to_string()).collect(),
+            ..Default::default()
+        };
+        assert_eq!(
+            flags(&["--enable-source-maps"]).exec_argv(),
+            vec!["--enable-source-maps"]
+        );
+        assert_eq!(
+            flags(&["--no-enable-source-maps"]).exec_argv(),
+            vec!["--no-enable-source-maps"]
+        );
+        assert_eq!(
+            flags(&["--enable-source-maps=false"]).exec_argv(),
+            vec!["--enable-source-maps=false"]
+        );
+        // Every occurrence is listed, in order (node lists the repeated ones).
+        assert_eq!(
+            flags(&["--enable-source-maps", "--no-enable-source-maps"]).exec_argv(),
+            vec!["--enable-source-maps", "--no-enable-source-maps"]
+        );
+        // Both spellings are on the node-style list so the lift carries them
+        // from after a subcommand (`oam run --enable-source-maps app.ts`).
+        assert!(super::is_node_style_flag("--enable-source-maps"));
+        assert!(super::is_node_style_flag("--no-enable-source-maps"));
+        assert!(super::is_node_style_flag("--enable-source-maps=false"));
+        // NODE_OPTIONS folds both, and the merged set reflects argv's alone.
+        let mut env = super::NodeFlags::default();
+        assert!(super::apply_node_options(
+            &mut env,
+            "--enable-source-maps --no-enable-source-maps"
+        ));
+        assert_eq!(
+            env.source_maps,
+            vec!["--enable-source-maps", "--no-enable-source-maps"]
+        );
+        let merged = env.merged(super::NodeFlags::default());
+        assert!(merged.exec_argv().is_empty());
+        let argv_only = super::NodeFlags::default().merged(flags(&["--no-enable-source-maps"]));
+        assert_eq!(argv_only.exec_argv(), vec!["--no-enable-source-maps"]);
+        // The fold's own flags list names it, as node's NODE_OPTIONS allows it.
+        assert!(super::is_folded_node_option("--enable-source-maps"));
+        assert!(super::is_folded_node_option("--no-enable-source-maps=true"));
+    }
+
+    #[test]
+    fn process_timeout_is_reflected_in_exec_argv_as_spelled() {
+        // node v26.15.1: every occurrence as given, in order -- the `=` form
+        // as one token, a spaced value as two ("--process-timeout", "30s"),
+        // and --[no-]report-on-process-timeout too. argv only: node refuses
+        // the options in NODE_OPTIONS (exit 9, which oam mirrors).
+        let flags = super::NodeFlags {
+            process_timeout_argv: vec!["--process-timeout=30s".into()],
+            ..Default::default()
+        };
+        assert_eq!(flags.exec_argv(), vec!["--process-timeout=30s"]);
+        let spaced = super::NodeFlags {
+            process_timeout_argv: vec!["--process-timeout".into(), "30s".into()],
+            ..Default::default()
+        };
+        assert_eq!(spaced.exec_argv(), vec!["--process-timeout", "30s"]);
+        let repeated = super::NodeFlags {
+            process_timeout_argv: vec![
+                "--process-timeout=30s".into(),
+                "--process-timeout".into(),
+                "10s".into(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            repeated.exec_argv(),
+            vec!["--process-timeout=30s", "--process-timeout", "10s"]
+        );
+        // The empty spaced value node unsets the timeout with is still
+        // listed: ["--process-timeout", ""] (measured on v26.15.1).
+        let unset = super::NodeFlags {
+            process_timeout_argv: vec!["--process-timeout".into(), String::new()],
+            ..Default::default()
+        };
+        assert_eq!(unset.exec_argv(), vec!["--process-timeout", ""]);
+        // The report toggle is listed as given.
+        let report = super::NodeFlags {
+            process_timeout_argv: vec![
+                "--process-timeout=30s".into(),
+                "--no-report-on-process-timeout".into(),
+            ],
+            ..Default::default()
+        };
+        assert_eq!(
+            report.exec_argv(),
+            vec!["--process-timeout=30s", "--no-report-on-process-timeout"]
+        );
+        // NODE_OPTIONS never carries it (the fold leaves the field alone),
+        // and the merged set keeps argv's tokens only.
+        let mut env = super::NodeFlags::default();
+        assert!(!super::apply_node_options(
+            &mut env,
+            "--process-timeout=30s"
+        ));
+        assert!(env.process_timeout_argv.is_empty());
+        let merged = super::NodeFlags::default().merged(repeated);
+        assert_eq!(
+            merged.exec_argv(),
+            vec!["--process-timeout=30s", "--process-timeout", "10s"]
+        );
+        // The spaced form is on the lift's spaced list so `oam run
+        // --process-timeout 30s app.ts` carries the value with the flag.
+        assert!(super::SPACED_VALUE_FLAGS.contains(&"--process-timeout"));
+        let lifted = super::lift_node_flags_after_subcommand(
+            ["oam", "run", "--process-timeout", "30s", "app.ts"]
+                .iter()
+                .map(|s| s.to_string())
+                .collect(),
+        );
+        assert_eq!(lifted.join(" "), "oam --process-timeout 30s run app.ts");
     }
 }
 

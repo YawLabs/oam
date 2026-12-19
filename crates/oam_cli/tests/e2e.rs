@@ -52256,6 +52256,169 @@ fn node_26_process_timeout_empty_values_and_negations() {
     assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "ran");
 }
 
+/// The three node-flag divergences yaw-mcp documented as exclusions, closed
+/// beside node v26.15.1 (each shape measured on both runtimes):
+///  - `--enable-source-maps` / `--no-enable-source-maps` accepted before the
+///    subcommand, after `run` and in `NODE_OPTIONS`, reflected in execArgv
+///    as spelled (`--enable-source-maps=false` included);
+///  - `--process-timeout` reflected in execArgv as spelled and repeated in
+///    order, a spaced value as two tokens, while NODE_OPTIONS still refuses it;
+///  - `--pending-deprecation` makes `process.binding()` emit its one-time
+///    `[DEP0111] DeprecationWarning` and still return the binding's value.
+#[test]
+fn node_flags_source_maps_timeout_argv_and_binding_deprecation() {
+    let probe = write_temp(
+        "flag_argv_probe.cjs",
+        "console.log(JSON.stringify(process.execArgv));\n",
+    );
+    let path = probe.to_str().unwrap();
+    let run = |args: &[&str], node_options: Option<&str>| -> String {
+        let mut cmd = oam_command(args);
+        match node_options {
+            Some(v) => cmd.env("NODE_OPTIONS", v),
+            None => cmd.env_remove("NODE_OPTIONS"),
+        };
+        let out = cmd.output_within_deadline();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        assert!(
+            out.status.success(),
+            "{args:?} (NODE_OPTIONS={node_options:?}): stdout={stdout} stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        stdout
+    };
+
+    // --enable-source-maps: accepted and reflected, every spelling.
+    assert_eq!(
+        run(&["--enable-source-maps", path], None),
+        r#"["--enable-source-maps"]"#
+    );
+    assert_eq!(
+        run(&["--no-enable-source-maps", path], None),
+        r#"["--no-enable-source-maps"]"#
+    );
+    assert_eq!(
+        run(&["run", "--enable-source-maps", path], None),
+        r#"["--enable-source-maps"]"#
+    );
+    assert_eq!(
+        run(&["run", "--no-enable-source-maps", path], None),
+        r#"["--no-enable-source-maps"]"#
+    );
+    assert_eq!(
+        run(&["--enable-source-maps=false", path], None),
+        r#"["--enable-source-maps=false"]"#
+    );
+    // NODE_OPTIONS carries it, and is not in execArgv; argv's occurrence is.
+    assert_eq!(run(&[path], Some("--enable-source-maps")), "[]");
+    assert_eq!(
+        run(
+            &["--no-enable-source-maps", path],
+            Some("--enable-source-maps")
+        ),
+        r#"["--no-enable-source-maps"]"#
+    );
+
+    // --process-timeout: `=` as one token, spaced as two, repeats in order.
+    assert_eq!(
+        run(&["--process-timeout=30s", path], None),
+        r#"["--process-timeout=30s"]"#
+    );
+    assert_eq!(
+        run(&["--process-timeout", "30s", path], None),
+        r#"["--process-timeout","30s"]"#
+    );
+    assert_eq!(
+        run(&["run", "--process-timeout", "30s", path], None),
+        r#"["--process-timeout","30s"]"#
+    );
+    assert_eq!(
+        run(
+            &["--process-timeout=30s", "--process-timeout", "10s", path],
+            None
+        ),
+        r#"["--process-timeout=30s","--process-timeout","10s"]"#
+    );
+    assert_eq!(
+        run(
+            &[
+                "--process-timeout=30s",
+                "--no-report-on-process-timeout",
+                path
+            ],
+            None
+        ),
+        r#"["--process-timeout=30s","--no-report-on-process-timeout"]"#
+    );
+    // A spaced value node refuses (a dash-led next token) is exit 9.
+    let out = oam(&["--process-timeout", "--no-warnings", "-e", "0"]);
+    assert_eq!(out.status.code(), Some(9));
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .trim_end()
+            .ends_with(": --process-timeout requires an argument"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // --pending-deprecation: process.binding() warns DEP0111 once, still
+    // returns the binding, and only under the flag.
+    let binding = write_temp(
+        "binding_dep0111.cjs",
+        "const u = process.binding('util');\n\
+         process.binding('constants');\n\
+         console.log('bound', typeof u.isDate, process.binding.name);\n",
+    );
+    let bpath = binding.to_str().unwrap();
+    for args in [
+        vec!["--pending-deprecation", bpath],
+        vec!["run", "--pending-deprecation", bpath],
+    ] {
+        let mut cmd = oam_command(&args);
+        cmd.env_remove("NODE_OPTIONS");
+        let out = cmd.output_within_deadline();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{args:?}: {stderr}");
+        assert!(
+            stdout.contains("bound function deprecated"),
+            "{args:?}: {stdout}"
+        );
+        assert_eq!(
+            stderr.matches("[DEP0111] DeprecationWarning: process.binding() is deprecated. Please use public APIs instead.").count(),
+            1,
+            "{args:?}: {stderr}"
+        );
+    }
+    // Without the flag, no warning; NODE_PENDING_DEPRECATION=1 also enables it.
+    let out = oam(&[bpath]);
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("DEP0111"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let out = oam_with_env(&[bpath], &[("NODE_PENDING_DEPRECATION", "1")]);
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("[DEP0111] DeprecationWarning"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // --disable-warning=DEP0111 silences the print, as node's does.
+    let out = oam(&["--pending-deprecation", "--disable-warning=DEP0111", bpath]);
+    assert!(
+        !String::from_utf8_lossy(&out.stderr).contains("DEP0111"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // --no-enable-source-maps stays on the allowed-flags set, as node 26's.
+    let allowed = write_temp(
+        "allowed_flags_sm.cjs",
+        "const f = process.allowedNodeEnvironmentFlags;\n\
+         console.log(f.has('--enable-source-maps'), f.has('--no-enable-source-maps'));\n",
+    );
+    assert_eq!(run(&[allowed.to_str().unwrap()], None), "true true");
+}
+
 /// node 26's buffer surface and codecs, every line measured on v26.13.1:
 /// the 64 KiB pool over-allocated for its 64-byte alignment, Buffer.stringLength,
 /// isLatin1, a detached buffer reading as empty, allocUnsafe(size, alignment),

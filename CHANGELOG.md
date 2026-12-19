@@ -24,6 +24,19 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Three Node flags now behave as they do on node 26 (measured on v26.15.1).**
+  `--enable-source-maps` / `--no-enable-source-maps` are accepted (they were a clap
+  error) and reflected in `process.execArgv` as spelled; the transpiled-file remap was
+  always on here, so the flag switches nothing, and `module.getSourceMapsSupport()`
+  stays absent. `--process-timeout` (and `--[no-]report-on-process-timeout`) are
+  reflected in `process.execArgv` as spelled and in argv order -- `=30s` as one token,
+  `30s` as two -- so a `fork()` child inherits them. `--pending-deprecation` now emits
+  node's once-per-process `[DEP0111] DeprecationWarning` from `process.binding()`, and
+  its `internalBinding('util')` typechecker wrappers warn `DEP0103` on call; the
+  public `process.binding('util')` stays bare, as on node.
+
 ## [0.26.0] - 2026-12-18
 
 ### Fixed
