@@ -23739,8 +23739,11 @@
       // is `undefined` -- `null` is the base "null", which does not parse.
       constructor(input, base = undefined) {
         if (arguments.length === 0) throw new codes.ERR_MISSING_ARGS("url");
-        input = `${input}`;
-        if (base !== undefined) base = `${base}`;
+        // `typeof` check first: a template literal over a string still walks
+        // ToPrimitive/ToString; the non-string branch keeps the template's
+        // exact semantics (a Symbol throws the engine's TypeError).
+        input = typeof input === "string" ? input : `${input}`;
+        if (base !== undefined) base = typeof base === "string" ? base : `${base}`;
         const href = globalThis.__oam.node.urlParseHref(input, base);
         if (href === undefined) throw invalidUrl(input, base);
         this._href = href;
@@ -23750,14 +23753,14 @@
       }
       static canParse(input, base = undefined) {
         if (arguments.length === 0) throw new codes.ERR_MISSING_ARGS("url");
-        input = `${input}`;
-        if (base !== undefined) base = `${base}`;
+        input = typeof input === "string" ? input : `${input}`;
+        if (base !== undefined) base = typeof base === "string" ? base : `${base}`;
         return globalThis.__oam.node.urlCanParse(input, base);
       }
       static parse(input, base = undefined) {
         if (arguments.length === 0) throw new codes.ERR_MISSING_ARGS("url");
-        input = `${input}`;
-        if (base !== undefined) base = `${base}`;
+        input = typeof input === "string" ? input : `${input}`;
+        if (base !== undefined) base = typeof base === "string" ? base : `${base}`;
         // Only "does not parse" is null; the argument errors above are thrown.
         return globalThis.__oam.node.urlCanParse(input, base) ? new URL(input, base) : null;
       }
@@ -23790,7 +23793,7 @@
         return this._href;
       }
       set href(value) {
-        value = `${value}`;
+        value = typeof value === "string" ? value : `${value}`;
         const href = globalThis.__oam.node.urlParseHref(value);
         if (href === undefined) {
           // The setter's failure is the JS-side ERR_INVALID_URL (a NodeError,
