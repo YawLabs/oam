@@ -39,6 +39,19 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
 
 ### Fixed
 
+- **A proven HTTP/1 origin skips the 250 us `FRESH_GATE` wait only for requests that may be
+  resent, and proof is earned by idle survival, never by a response head.** The pool's
+  "proven origin" memo (#155 follow-up) counted a reused connection that answered a request
+  head as evidence the origin keeps parked connections alive; an origin that answers and
+  then closes still answered a reuse that beat its FIN, so it could prove itself and skip the
+  gate for the next just-parked connection. Proof is now one parked connection found still
+  open 250 ms (`SETTLE`) after parking, two in a row, and it is consulted only for idempotent
+  methods -- a `POST` pays the gate whatever its origin has proven. The per-origin marks and
+  proofs are cleared by `agent.destroy()` and pruned by the idle reaper.
+- **A local benchmark leg whose pinned Node cannot be provisioned is skipped with a warning
+  instead of ending the sweep.** `bench-platforms.sh` ran the local leg last (so the remote
+  legs' tarball stamp stays clean) but `exit 1`ed on a failed Node pin, losing the stage dir
+  the last-stdout-line contract promises; it now warns and continues like the remote legs.
 - **Three Node flags now behave as they do on node 26 (measured on v26.15.1).**
   `--enable-source-maps` / `--no-enable-source-maps` are accepted (they were a clap
   error) and reflected in `process.execArgv` as spelled; the transpiled-file remap was
@@ -81,6 +94,28 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
   child connected left the internal ipc listener referenced (`TCPServerWrap` in
   `getActiveResourcesInfo`), so a parent waiting on it hung until the child exited
   (measured 4060ms; node exits at 25ms). The listener is now unref'd on that path.
+
+### Changed
+
+- **`Hash#update` hashes an `ArrayBufferView` in place, and `new URL()` is cheaper
+  (performance only).** `Hash#update` used to copy every chunk into an intermediate buffer
+  before feeding the hasher; an off-heap view is now borrowed through V8's `get_contents`
+  with no copy (a small on-heap typed array goes to stack storage, a shared-memory view is
+  still copied). `URL`, `URL.canParse`, `URL.parse` and the `href` setter check `typeof`
+  before the template literal, whose walk of ToPrimitive/ToString every string paid, and
+  the source a URL was parsed from lives in a private field instead of an
+  `Object.defineProperty` call per construction. No behavior change: a `Symbol` still
+  throws the engine's `TypeError`, and a subarray hashes exactly its slice.
+- **The module resolver memoizes successful realpath and nearest-`package.json` lookups
+  (performance only).** `canonicalize` and `package_scope` ran for every resolve (987
+  duplicate canonicalizes and 340 repeated ancestor walks measured on a warm 151-module
+  graph); both now answer from a per-resolver memo. Misses stay uncached. A process-wide
+  layout epoch keeps the memos honest for a long-lived process that rewrites its own tree:
+  the engine's fs-mutating ops (`rename`, `symlink`, `link`, `unlink`, `rm`, `mkdir`,
+  `mkdtemp`, `copyFile`, `writeFile`; sync forms when they return, async forms when the op
+  completes) announce a change, and each thread's default resolver drops its memos on its
+  next lookup. A memo fill re-checks the epoch under the cache lock so a fill that read the
+  old layout cannot land after the invalidation.
 
 ## [0.26.0] - 2026-12-18
 
