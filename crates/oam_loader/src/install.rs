@@ -326,10 +326,17 @@ pub struct InstallOptions {
     pub allow_scripts: Vec<String>,
     /// Strict mode (`--strict-scripts`, `OAM_STRICT_SCRIPTS=1`): a skipped
     /// lifecycle script -- an untrusted package, an identity mismatch,
-    /// `OAM_IGNORE_SCRIPTS`, or a malformed trust file -- is reported as an
-    /// `OAM-PKG0007` with `Severity::Error` (so the caller fails the
-    /// install) instead of a warning, and the message says strict mode is on.
+    /// `OAM_IGNORE_SCRIPTS`, or a malformed or unreadable trust file -- is
+    /// reported as an `OAM-PKG0007` with `Severity::Error` (so the caller
+    /// fails the install) instead of a warning, and the message says strict
+    /// mode is on.
     pub strict_scripts: bool,
+    /// Whether strict mode also folds in `OAM_STRICT_SCRIPTS` from the
+    /// environment. True for the commands the variable gates (`install`,
+    /// `add`, `update`); false for `oam remove`'s reify, which writes the
+    /// manifest and lockfile before reconciling, so an unrelated skipped
+    /// script must not turn a completed removal into a failure.
+    pub strict_scripts_from_env: bool,
 }
 
 impl InstallOptions {
@@ -510,10 +517,13 @@ pub fn install_with_options(
     // loop and run in one pass AFTER link_bins, so a script can call tools in
     // node_modules/.bin (which isn't populated until then).
     let mut pending_scripts: Vec<PendingScripts> = Vec::new();
-    // Strict mode: the flag, or OAM_STRICT_SCRIPTS in the environment, so
-    // every command that reifies through this function (`install`, `add`,
-    // `update`, `remove`) obeys the variable, not just `oam install`.
-    let strict_scripts = options.strict_scripts || strict_scripts_env();
+    // Strict mode: the flag, or OAM_STRICT_SCRIPTS in the environment for the
+    // commands the variable gates (`install`, `add`, `update`). `oam remove`
+    // passes `strict_scripts_from_env: false`: it has already written the
+    // removal before it reifies, so failing here would exit non-zero on a
+    // removal that happened (docs/cli-reference.md, OAM_STRICT_SCRIPTS).
+    let strict_scripts =
+        options.strict_scripts || (options.strict_scripts_from_env && strict_scripts_env());
     // The trust list, honoring `OAM_TRUST_FILE` (an absolute path replacing
     // both default files) and strict mode for a malformed file's OAM-PKG0007.
     let mut trust = crate::trust::TrustConfig::load_with(project_dir, strict_scripts);

@@ -39,6 +39,18 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
 
 ### Fixed
 
+- **`process.execArgv` lists argv's flags in the order given and as spelled, as node
+  does** -- the argv scan records its tokens (an `=` spelling as one token, a spaced
+  value as two) instead of rebuilding them in a fixed field order.
+- **An unreadable trust file is an `OAM-PKG0007` instead of silently trusting
+  nothing.** A path that exists but cannot be read (`OAM_TRUST_FILE=<dir>`, a file
+  without read permission) used to load as an empty trust list with no diagnostic; it
+  now warns like a malformed file, and fails under `--strict-scripts` /
+  `OAM_STRICT_SCRIPTS=1`. A path that does not exist stays silent.
+- **`OAM_STRICT_SCRIPTS` no longer fails a completed `oam remove`.** `oam remove`
+  writes the manifest and lockfile before it reconciles; a skipped script on a
+  surviving package made the command exit non-zero after the removal had landed. The
+  variable now gates `install` / `add` / `update` only.
 - **A proven HTTP/1 origin skips the 250 us `FRESH_GATE` wait only for requests that may be
   resent, and proof is earned by idle survival, never by a response head.** The pool's
   "proven origin" memo (#155 follow-up) counted a reused connection that answered a request

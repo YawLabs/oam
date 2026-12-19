@@ -951,6 +951,7 @@ fn main() -> ExitCode {
         // path, which dropped the flag before clap ever saw it).
         let mut json_flag = false;
         while i < raw.len() {
+            let token_start = i;
             let arg = raw[i].as_str();
             if arg == "--json" {
                 // oam's own global (clap takes it anywhere); transparent to
@@ -1393,6 +1394,8 @@ fn main() -> ExitCode {
                     // measured on v26.15.1).
                     flags.process_timeout_argv.push("--process-timeout".into());
                     flags.process_timeout_argv.push(String::new());
+                    flags.argv_order.push("--process-timeout".into());
+                    flags.argv_order.push(String::new());
                     i += 2;
                     continue;
                 }
@@ -1436,6 +1439,19 @@ fn main() -> ExitCode {
                 return ExitCode::from(9);
             } else {
                 break;
+            }
+            // argv-order spelling for process.execArgv: node reflects argv's
+            // flags in the order given, as spelled. Everything this loop
+            // consumes is reflected except the eval source tokens (-e/--eval
+            // and -p/--print), which oam has never listed.
+            let consumed = &raw[token_start..i];
+            let eval_token = matches!(
+                consumed[0].as_str(),
+                "-e" | "--eval" | "-p" | "--print" | "-pe" | "-ep"
+            ) || consumed[0].starts_with("--eval=")
+                || consumed[0].starts_with("--print=");
+            if !eval_token {
+                flags.argv_order.extend(consumed.iter().cloned());
             }
         }
         // --process-timeout's option checks (node v26.13.1,
@@ -1854,6 +1870,7 @@ fn dispatch(cli: Cli) -> ExitCode {
                 lifecycle: oam_loader::install::InstallOptions {
                     allow_scripts: allow_scripts.clone(),
                     strict_scripts: *strict_scripts,
+                    strict_scripts_from_env: true,
                 },
             },
             cli.json,
@@ -1873,6 +1890,7 @@ fn dispatch(cli: Cli) -> ExitCode {
             &oam_loader::install::InstallOptions {
                 allow_scripts: allow_scripts.clone(),
                 strict_scripts: *strict_scripts,
+                strict_scripts_from_env: true,
             },
             cli.json,
         ),
@@ -3197,6 +3215,7 @@ fn install_command(
     let options = oam_loader::install::InstallOptions {
         allow_scripts: allow_scripts.to_vec(),
         strict_scripts: strict_scripts_flag,
+        strict_scripts_from_env: true,
     };
     let result = oam_loader::install::install_with_options(
         &project_dir,
@@ -3353,7 +3372,19 @@ fn remove_command(packages: &[String], no_install: bool, dry_run: bool, json: bo
     // longer names, so this both removes the dropped packages and leaves the
     // survivors alone. It is the same engine every other command uses, which
     // is what keeps the tree and the lockfile from drifting.
-    let result = oam_loader::install::install(&project_dir, true, false);
+    //
+    // `strict_scripts_from_env: false`: the removal is already written above,
+    // so `OAM_STRICT_SCRIPTS=1` must not fail here on an untrusted package
+    // that survives in the tree. The variable gates `install`/`add`/`update`.
+    let result = oam_loader::install::install_with_options(
+        &project_dir,
+        true,
+        false,
+        &oam_loader::install::InstallOptions {
+            strict_scripts_from_env: false,
+            ..Default::default()
+        },
+    );
     let loader_error = report_loader_warnings_with_errors(json);
     match result {
         Ok(outcome) => {
@@ -6008,6 +6039,12 @@ struct NodeFlags {
     tls_min_v1_3: bool,
     tls_max_v1_2: bool,
     tls_max_v1_3: bool,
+    /// argv's node flags as spelled, in the order given, for `process.execArgv`
+    /// (node reflects argv's flags in argv order). Filled by the argv scan;
+    /// empty for a set built without parsing argv (unit tests, NODE_OPTIONS),
+    /// where `exec_argv` falls back to the field-bucket order. argv only,
+    /// never NODE_OPTIONS.
+    argv_order: Vec<String>,
     /// The flags argv gave, kept apart from NODE_OPTIONS's once the two are
     /// merged (`merged`): what `process.execArgv` reflects, node listing
     /// only argv there. None on a set that was never merged.
@@ -6112,6 +6149,7 @@ impl NodeFlags {
             tls_min_v1_3: env.tls_min_v1_3 || argv.tls_min_v1_3,
             tls_max_v1_2: env.tls_max_v1_2 || argv.tls_max_v1_2,
             tls_max_v1_3: env.tls_max_v1_3 || argv.tls_max_v1_3,
+            argv_order: argv.argv_order.clone(),
             argv: Some(Box::new(argv)),
         }
     }
@@ -6412,6 +6450,11 @@ impl NodeFlags {
     fn exec_argv(&self) -> Vec<String> {
         if let Some(argv) = &self.argv {
             return argv.exec_argv();
+        }
+        // Parsed argv: node's reflection is argv's own tokens, in argv order
+        // and as spelled (the argv scan records them as it consumes them).
+        if !self.argv_order.is_empty() {
+            return self.argv_order.clone();
         }
         let mut out = Vec::new();
         if self.pending_deprecation {

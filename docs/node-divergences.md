@@ -1181,16 +1181,14 @@ stack to its first frame (the frames below are each runtime's own module loader)
 
 What still differs (measured against node v22.22.2 on win32-arm64):
 
-- **`process.execArgv` lists the two flags in oam's fixed order**, after `--no-warnings` and
-  `--no-deprecation`, where node keeps the order they were given in: `--trace-deprecation
-  --no-warnings --trace-warnings a.js` reads back as `[--no-warnings, --trace-warnings,
-  --trace-deprecation]`. Every flag oam takes is listed this way (the `--tls-*` flags too, entry
-  34): `execArgv` is rebuilt from the parsed flags, not kept as typed.
 - **The `=value` spellings are refused.** node takes `--trace-warnings=<anything>` as the flag
   set, the value ignored (probed: `=1`, `=0`, `=false`, `=foo` and a bare `=` all set
   `process.traceProcessWarnings`, and `execArgv` keeps the spelling); oam stops with `unexpected
-  argument` (exit 2). `--no-warnings=1` is refused the same way. Taking them needs `execArgv` to
-  keep each flag as typed, the item above.
+  argument` (exit 2). `--no-warnings=1` is refused the same way.
+
+  (`process.execArgv` now lists argv's flags in the order given and as spelled, like node:
+  the argv scan records its tokens for execArgv. A `NodeFlags` built without parsing argv --
+  NODE_OPTIONS, a worker's own execArgv -- still falls back to the fixed bucket order.)
 - **Of the warning flags in a `Worker`'s own `execArgv`, oam applies `--no-warnings`,
   `--trace-warnings` and `--trace-deprecation`.** `--no-deprecation` and `--disable-warning=X`
   given there are listed in the worker's `execArgv` but not applied: the worker still prints
@@ -1245,7 +1243,10 @@ oam's std-backed paths (`spawn`, `spawnSync`) still quote the program token --
 `raw_arg` reaches only the arguments -- so a spaced program still runs there
 with its argv0 intact; node fails with ENOENT (`/s/c` output, measured).
 The raw CreateProcessW path (`child_win::spawn_extra_verbatim`: argv0,
-extra-fd stdio) joins the program token verbatim like libuv.
+extra-fd stdio) joins the program token verbatim like libuv: measured with a
+`spaced dir\node.exe` and a sibling `spaced.exe`, the raw extra-fd path with
+`windowsVerbatimArguments: true` runs `spaced.exe` (the unquoted first token
+wins), while `spawn`/`spawnSync` still run `spaced dir\node.exe`.
 
 On POSIX `windowsVerbatimArguments` does nothing, as under node.
 
@@ -2619,9 +2620,6 @@ with Node), and `tlsSocket instanceof net.Socket` is true, because `net.Socket` 
   - **`tls.getCertificateCompressionAlgorithms()` is `[]`**: rustls is built without
     certificate compression (RFC 8879), where Node v26's OpenSSL lists `zlib`, `brotli`
     and `zstd`.
-  - **`process.execArgv` lists the Node flags oam takes in a fixed order** (the `--tls-*`
-    flags last, minimums by version then maximums); Node keeps the order they were given
-    in. A single flag reads the same; two or more may come back reordered.
   - A **`_server_method` name on a client** (or `_client_method` on a server) is taken as its
     base method here; Node's OpenSSL accepts the name and then fails the handshake with
     `ERR_SSL_CALLED_A_FUNCTION_YOU_SHOULD_NOT_CALL`, a misuse it does not check up front.
