@@ -67,13 +67,19 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
   loop until the child exited. The child's parked wait is now filed under a handle key
   (`HandleKey::Child`) and `unref()`/`ref()` flip its reference count. Piped stdio still
   holds the loop through its reads, as node's does.
-- **`detached: true` on Linux and macOS puts the child in its own process group.** It was
-  ignored on POSIX, so terminal signals sent to oam's group (Ctrl+C's `SIGINT` and the
-  terminal's hangup `SIGHUP`) reached the child. A full new session (`setsid`) is still not
-  started: a signal sent by pid still reaches the child, and a detached child that keeps the
-  terminal (`stdio: 'inherit'`) is a background process group, so a tty read stops it with
-  `SIGTTIN`. `setsid` needs a pre_exec unsafe hook; the unsafe-budget gate requires a
-  reviewed bump for one.
+- **`detached: true` on Linux and macOS starts a new session (`setsid`).** It was ignored
+  on POSIX, so terminal signals sent to oam's group (Ctrl+C's `SIGINT` and the terminal's
+  hangup `SIGHUP`) reached the child. The child now starts a new session in a `pre_exec`
+  hook, as libuv does: its own process group and no controlling terminal, so a detached
+  child that keeps the terminal (`stdio: 'inherit'`) opens `/dev/tty` to `ENXIO` instead
+  of becoming a background process group that a tty read stops with `SIGTTIN`. The
+  generic spawn path and `spawn_sync` share `child::detach_into_new_session`; the
+  extra-fd/argv0 path adds it to the `pre_exec` hook it already had (`oam_core`'s unsafe
+  ceiling moves 87 -> 88 for the new block).
+- **`process.kill(-pid, sig)` reaches a detached child's process group (POSIX).** The
+  group of a child this runtime spawned `detached: true` (which now leads its own session)
+  is delivered while the child is live; any other negative pid is still `EPERM`/`ESRCH`
+  as the own-children narrowing describes.
 - **The V8 bytecode cache sweep enforces a total-size cap (`OAM_CODE_CACHE_MAX_BYTES`,
   default 512 MiB), oldest-written blobs first.** The 30-day age rule alone let one big
   bundle recompiled by every release keep a ~28 MB blob per build for a month.

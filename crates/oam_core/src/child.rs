@@ -45,6 +45,12 @@ pub struct ChildProcess {
     pub kill: Arc<Notify>,
     /// Signal name the caller requested for the kill (Node reports it on exit).
     pub kill_signal: Option<String>,
+    /// Spawned with `detached: true` on POSIX: the child starts a new session
+    /// (`setsid`), so its pid is also its process group id and `process.kill`
+    /// may signal the whole group by the negated pid while this entry still
+    /// owns the child (`op_process_kill`). Always false on Windows, where
+    /// there are no process groups to name this way.
+    pub detached: bool,
 }
 
 impl ChildProcess {
@@ -66,11 +72,97 @@ impl ChildProcess {
             pid,
             kill: Arc::new(Notify::new()),
             kill_signal: None,
+            detached: false,
         }
+    }
+
+    /// Record that the child was spawned `detached` (see `detached`).
+    /// `ChildProcess::new` leaves it false so every caller that does not
+    /// pass the spawn option -- cluster workers, tests -- reads exactly that.
+    pub fn with_detached(mut self, detached: bool) -> Self {
+        self.detached = detached;
+        self
     }
 }
 
 pub type ChildRegistry = Arc<Mutex<HashMap<u64, ChildProcess>>>;
+
+/// Whether `process.kill` may deliver a signal to `pid` under this runtime's
+/// own-children narrowing (docs/node-divergences.md, "`process.kill` signals
+/// only this process, its own children, and their groups"):
+///
+/// - `pid > 0`: this process (`self_pid`), or a live child in either registry
+///   (`plain_children` rows are `(pid, alive, detached)`, `raw_children` rows
+///   are `(pid, owns_pid, owns_process_group)`).
+/// - `pid < 0` on POSIX: `-pid` is the process group id of a live child
+///   spawned `detached: true` -- it started its own session (`setsid`), so its
+///   pid IS its process group id and the group cannot be a stranger's.
+/// - `pid == 0` (this process's own group) and any negative pid off POSIX are
+///   never ours: `false`.
+pub fn owns_kill_target(
+    pid: i32,
+    self_pid: u32,
+    plain_children: &[(u32, bool, bool)],
+    raw_children: &[(u32, bool, bool)],
+) -> bool {
+    if pid > 0 {
+        let target = pid as u32;
+        if target == self_pid {
+            return true;
+        }
+        return plain_children
+            .iter()
+            .any(|&(p, alive, _)| p == target && alive)
+            || raw_children.iter().any(|&(p, owns, _)| p == target && owns);
+    }
+    #[cfg(unix)]
+    if pid < 0 {
+        // i32::MIN has no positive counterpart to name a group id.
+        let Some(leader) = pid.checked_neg().map(|id| id as u32) else {
+            return false;
+        };
+        return plain_children
+            .iter()
+            .any(|&(p, alive, detached)| p == leader && alive && detached)
+            || raw_children
+                .iter()
+                .any(|&(p, _, group)| p == leader && group);
+    }
+    let _ = (self_pid, plain_children, raw_children);
+    false
+}
+
+/// Start `cmd`'s child in a new session on POSIX, as libuv's `uv_spawn` does
+/// for node's `detached: true` (`setsid` in the forked child): the child
+/// leads its own process group and has no controlling terminal. Terminal
+/// signals aimed at oam's process group (Ctrl+C's `SIGINT`, the hangup
+/// `SIGHUP`) do not reach it, and a child that keeps the terminal's
+/// descriptors (`stdio: 'inherit'`) opens `/dev/tty` to `ENXIO` instead of
+/// landing in the terminal's background process group, where a tty read stops
+/// it with `SIGTTIN`.
+///
+/// `setsid` must run between `fork` and `exec`, which only `pre_exec` can
+/// reach, so this is the one `unsafe` block the option adds (`oam_core`'s
+/// ceiling in `conformance/unsafe-budget.json` carries the +1). The closure
+/// makes one async-signal-safe `setsid(2)` call through `rustix` -- no
+/// allocation, no lock, no drop -- and on failure returns a raw-errno
+/// `io::Error` that std reports as the spawn error and `_exit`s without
+/// unwinding.
+#[cfg(unix)]
+pub(crate) fn detach_into_new_session(cmd: &mut std::process::Command) {
+    use std::os::unix::process::CommandExt;
+    // SAFETY: the closure runs in the forked child before exec, where only
+    // async-signal-safe operations are permitted. It calls exactly one
+    // async-signal-safe syscall (`setsid`, POSIX) and allocates nothing: the
+    // error value is a raw errno wrapped without the heap, and std reads it
+    // and _exit()s without unwinding.
+    unsafe {
+        cmd.pre_exec(|| {
+            rustix::process::setsid().map_err(std::io::Error::from)?;
+            Ok(())
+        });
+    }
+}
 
 /// Per-fd disposition for a child's stdin/stdout/stderr, mirroring node's
 /// `stdio` option.
@@ -152,15 +244,13 @@ pub fn stdio_pipe_all() -> StdioSpec {
 /// `detached` is node's option: on Windows it adds libuv's
 /// `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` and keeps the child OUT of
 /// the kill-on-close job (job_win.rs) every other child is placed in. On
-/// POSIX the child leads its own process group (`process_group(0)`), so the
-/// terminal signals the kernel sends oam's process group -- Ctrl+C (`SIGINT`)
-/// and its hangup `SIGHUP` -- do not reach it (measured in a pty: an
-/// own-pgroup child outlives the session leader; a same-group control gets
-/// `SIGHUP`). It does NOT start a new session (`setsid`), which needs a
-/// pre_exec unsafe hook the unsafe-budget gate requires a reviewed bump for;
-/// so a signal sent to the child by pid still reaches it, and a detached child
-/// that keeps the terminal (`stdio: 'inherit'`) is a background process group
-/// of the same session -- a tty read stops it with SIGTTIN.
+/// POSIX the child starts a new session (`setsid`, see
+/// `detach_into_new_session`), exactly as libuv does for `detached: true`: it
+/// leads its own process group AND has no controlling terminal, so terminal
+/// signals aimed at oam's process group (Ctrl+C's `SIGINT`, the hangup
+/// `SIGHUP`) do not reach it, and a child that keeps the terminal's
+/// descriptors (`stdio: 'inherit'`) opens `/dev/tty` to `ENXIO` instead of
+/// becoming a background process group that a tty read stops with `SIGTTIN`.
 ///
 /// `windows_hide` is node's `windowsHide`, applied as libuv's `uv_spawn`
 /// applies it: it decides `CREATE_NO_WINDOW` (see `windows_creation_flags`),
@@ -269,16 +359,13 @@ pub fn spawn_child(
             // tokio's Command::arg0 is inherent on Unix (no CommandExt needed).
             cmd.arg0(argv0);
         }
-        let _ = (detached, windows_hide, windows_verbatim);
+        let _ = (windows_hide, windows_verbatim);
     }
-    // A detached child leads its own process group, as oam's tsgo daemon does
-    // (`oam_ts/src/daemon.rs`): terminal signals sent to the parent's group
-    // (Ctrl+C's SIGINT) do not reach it. A full new session (`setsid`) would
-    // need a `pre_exec` unsafe hook, which the unsafe-budget gate requires a
-    // reviewed ceiling bump for; the process group is the safe API's half.
+    // A detached child starts a new session, as libuv does for node's
+    // `detached: true`: its own process group and no controlling terminal.
     #[cfg(unix)]
     if detached {
-        cmd.process_group(0);
+        detach_into_new_session(cmd.as_std_mut());
     }
 
     let child = cmd.spawn().map_err(|e| spawn_failure_json(&e))?;
@@ -879,11 +966,10 @@ pub fn spawn_sync(
         }
         let _ = (detached, windows_hide, windows_verbatim);
     }
-    // As in `spawn_child`: a detached child leads its own process group.
+    // As in `spawn_child`: a detached child starts a new session.
     #[cfg(unix)]
     if detached {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
+        detach_into_new_session(&mut cmd);
     }
 
     if let Some(cwd) = cwd {
@@ -3130,5 +3216,59 @@ mod sync_drain_cancel_tests {
         drop(writer);
         assert_eq!(next().as_deref(), Some(&b"abc"[..]));
         assert_eq!(next(), None);
+    }
+}
+
+#[cfg(test)]
+mod owns_kill_target_tests {
+    use super::owns_kill_target;
+
+    // (pid, alive, detached / owns_process_group) rows, as op_process_kill
+    // builds them from the two registries.
+    const SELF: u32 = 4242;
+
+    #[test]
+    fn self_and_live_children_positively_own_their_pid() {
+        assert!(owns_kill_target(SELF as i32, SELF, &[], &[]));
+        let plain = [(100u32, true, false)];
+        let raw = [(200u32, true, false)];
+        assert!(owns_kill_target(100, SELF, &plain, &raw));
+        assert!(owns_kill_target(200, SELF, &plain, &raw));
+    }
+
+    #[test]
+    fn an_exited_child_and_a_stranger_are_not_ours() {
+        // An entry kept past its exit (for unread output) does not own the pid.
+        let plain = [(100u32, false, true)];
+        assert!(!owns_kill_target(100, SELF, &plain, &[]));
+        // A stranger, a dead pid, and this process's own group (pid 0).
+        assert!(!owns_kill_target(999, SELF, &plain, &[]));
+        assert!(!owns_kill_target(0, SELF, &plain, &[]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_negative_pid_owns_only_a_live_detached_childs_group() {
+        let detached = [(300u32, true, true)];
+        let attached = [(400u32, true, false)];
+        let exited_detached = [(500u32, false, true)];
+        assert!(owns_kill_target(-300, SELF, &detached, &[]));
+        // Raw-registry group ownership reads the same way (third field).
+        assert!(owns_kill_target(-300, SELF, &[], &detached));
+        assert!(!owns_kill_target(-400, SELF, &attached, &[]));
+        assert!(!owns_kill_target(-500, SELF, &exited_detached, &[]));
+        // A positive pid naming a detached child is still that child, not the
+        // group; a group no child leads is a stranger's.
+        assert!(owns_kill_target(300, SELF, &detached, &[]));
+        assert!(!owns_kill_target(-999, SELF, &detached, &[]));
+        // i32::MIN has no positive counterpart to name.
+        assert!(!owns_kill_target(i32::MIN, SELF, &detached, &[]));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_negative_pid_is_never_ours_on_windows() {
+        let detached = [(300u32, true, true)];
+        assert!(!owns_kill_target(-300, SELF, &detached, &[]));
     }
 }

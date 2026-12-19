@@ -1698,3 +1698,119 @@ async fn a_kill_recorded_after_the_exit_reports_the_real_exit_win() {
         );
     }
 }
+
+/// On POSIX a child spawned `detached: true` starts a new session (`setsid`),
+/// as node's does: its pid is its process group id AND its session id, both
+/// different from this test process's. Each of the three spawn paths does it:
+/// `spawn_child` (tokio Command), `spawn_sync` (std Command), and the raw
+/// extra-fd `spawn_extra` (pre_exec). A plain child in each path is the
+/// control: same pgid and same sid as this process.
+#[cfg(unix)]
+#[tokio::test(flavor = "current_thread")]
+async fn detached_children_start_a_new_session_on_every_spawn_path() {
+    let ids = |pid: u32| -> (i32, i32) {
+        // SAFETY: both calls take one by-value pid, write nothing into memory,
+        // and return an int (-1 on error).
+        unsafe { (libc::getpgid(pid as i32), libc::getsid(pid as i32)) }
+    };
+    // SAFETY: getpid takes nothing and returns this process's pid.
+    let self_pid = unsafe { libc::getpid() } as u32;
+    let (self_pgid, self_sid) = ids(self_pid);
+    assert!(self_pgid > 0 && self_sid > 0, "this process has ids");
+
+    let assert_ids = |pid: u32, pgid: i32, sid: i32, detached: bool, label: &str| {
+        if detached {
+            assert_eq!(pgid, pid as i32, "{label}: pgid == pid (new group leader)");
+            assert_eq!(sid, pid as i32, "{label}: sid == pid (new session leader)");
+            assert_ne!(sid, self_sid, "{label}: sid differs from the parent's");
+            assert_ne!(pgid, self_pgid, "{label}: pgid differs from the parent's");
+        } else {
+            assert_eq!(pgid, self_pgid, "{label}: same pgid as the parent");
+            assert_eq!(sid, self_sid, "{label}: same sid as the parent");
+        }
+    };
+
+    // The child prints its OWN pgid and sid (via getpgid/getsid on itself,
+    // before the sleep): `spawn_sync` blocks until the child has exited, so a
+    // parent-side getpgid on its pid would read -1 (already reaped).
+    let ids_script = "echo $$ $(ps -o pgid= -p $$) $(ps -o sid= -p $$); exec sleep 3";
+    let pid_script = "echo $$; exec sleep 3";
+
+    for detached in [true, false] {
+        let label = if detached { "detached" } else { "plain" };
+
+        // 1. spawn_child (tokio Command), checked from the parent while alive.
+        let (child, pid) = spawn_child(
+            "sh".to_string(),
+            vec!["-c".to_string(), pid_script.to_string()],
+            None,
+            None,
+            false,
+            stdio_pipe_all(),
+            detached,
+            false,
+            None,
+            false,
+        )
+        .expect("spawn_child sh");
+        let (pgid, sid) = ids(pid);
+        assert_ids(pid, pgid, sid, detached, &format!("spawn_child {label}"));
+        let _ = std::process::Command::new("kill")
+            .args(["-KILL", &pid.to_string()])
+            .status();
+        drop(child);
+
+        // 2. spawn_sync (std Command). The child reports its own ids first.
+        let result = oam_core::child::spawn_sync(
+            "sh",
+            &["-c".to_string(), ids_script.to_string()],
+            None,
+            None,
+            None,
+            false,
+            1_500, // the kill timeout ends the 3 s sleep; stdout is already read
+            1 << 20,
+            None,
+            stdio_pipe_all(),
+            detached,
+            false,
+            None,
+            false,
+        );
+        let line = String::from_utf8_lossy(&result.stdout);
+        let cols: Vec<u32> = line
+            .split_whitespace()
+            .take(3)
+            .filter_map(|c| c.parse::<u32>().ok())
+            .collect();
+        assert_eq!(cols.len(), 3, "spawn_sync child printed its ids: {line:?}");
+        let (cpid, cpgid, csid) = (cols[0], cols[1] as i32, cols[2] as i32);
+        assert_ids(cpid, cpgid, csid, detached, &format!("spawn_sync {label}"));
+
+        // 3. spawn_extra (pre_exec setsid), via the raw registry.
+        let raw = spawn_extra(
+            "sh",
+            &["-c".to_string(), pid_script.to_string()],
+            None,
+            None,
+            &[StdioFd::Ignore, StdioFd::ChildWrite, StdioFd::Ignore],
+            detached,
+            false,
+            None,
+        )
+        .expect("spawn_extra sh");
+        let raw_pid = raw.pid;
+        let (pgid, sid) = ids(raw_pid);
+        assert_ids(
+            raw_pid,
+            pgid,
+            sid,
+            detached,
+            &format!("spawn_extra {label}"),
+        );
+        let reg: RawChildRegistry = Arc::new(Mutex::new(HashMap::new()));
+        reg.lock().unwrap_or_else(|e| e.into_inner()).insert(1, raw);
+        raw_kill(&reg, 1, Some("SIGKILL".to_string()));
+        let _ = raw_wait(reg, 1).await;
+    }
+}
