@@ -11330,10 +11330,11 @@ fn op_spawn_wait(
 
 /// `__oam.node.spawnSetRef(handle, referenced)`: `child.ref()` /
 /// `child.unref()` (node's ChildProcess#ref/#unref). The child keeps running
-/// either way; only whether its parked wait and read ops hold the event loop
-/// open changes. Applies to both registries: the plain one and the raw
-/// extra-fd/argv0 one, whose wait and read ops share the same
-/// `HandleKey::Child(handle)` key.
+/// either way; only whether its parked wait holds the event loop open
+/// changes. Applies to both registries: the plain one and the raw
+/// extra-fd/argv0 one, whose wait ops share the same `HandleKey::Child(handle)`
+/// key. Piped stdio reads are not filed under it (node keeps those alive
+/// after unref() too).
 fn op_spawn_set_ref(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,

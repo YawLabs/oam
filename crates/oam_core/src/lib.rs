@@ -1449,9 +1449,11 @@ pub enum HandleKey {
     /// with the receive still waiting (#401).
     ParentPort,
     /// A `child_process` child (both the plain and the raw extra-fd/argv0
-    /// registry): its parked wait and stdout/stderr reads. `child.unref()`
-    /// lets the loop exit with the child still running, and `child.ref()`
-    /// puts it back (node's ChildProcess#ref/#unref).
+    /// registry): its parked wait (`spawnWait` / `spawnExtraWait`).
+    /// `child.unref()` lets the loop exit with the child still running, and
+    /// `child.ref()` puts it back (node's ChildProcess#ref/#unref). Piped
+    /// stdout/stderr reads are NOT filed here: they hold the loop on their
+    /// own after unref(), as node's do.
     Child(u64),
 }
 

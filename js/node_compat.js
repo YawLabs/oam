@@ -47605,15 +47605,18 @@
       // stdio reads still count on their own (measured on node v26.15.1:
       // `stdio: 'pipe'` + unref() still waits for the child to exit,
       // `'ignore'`/`'inherit'` + unref() lets the parent exit at once).
+      // Returns undefined, as node's ChildProcess#ref/#unref do (they end
+      // `if (this._handle) this._handle.ref();` with no return). A settled
+      // child is a no-op: node has nulled its handle by then, and our
+      // spawnForget already dropped the key -- re-setting it would insert an
+      // unreferenced empty entry the core never prunes.
       ref() {
         this._refed = true;
-        if (this._handle != null) natives.spawnSetRef(this._handle, true);
-        return this;
+        if (!this._exited && this._handle != null) natives.spawnSetRef(this._handle, true);
       }
       unref() {
         this._refed = false;
-        if (this._handle != null) natives.spawnSetRef(this._handle, false);
-        return this;
+        if (!this._exited && this._handle != null) natives.spawnSetRef(this._handle, false);
       }
     }
 
@@ -47981,6 +47984,7 @@
         // Reported on the child, then 'close', instead of an unhandled
         // rejection and a child whose 'exit'/'close' never arrive.
         cp._exited = true;
+        natives.spawnForget(cp._handle);
         if (cp._ipcTeardown) cp._ipcTeardown();
         cp.emit("error", err instanceof Error ? err : new Error(String(err)));
         Promise.allSettled(reads).then(() => {
@@ -48646,6 +48650,7 @@
         }, (err) => {
           // A failed wait: see spawnExtra's.
           cp._exited = true;
+          natives.spawnForget(info.handle);
           if (cp._ipcTeardown) cp._ipcTeardown();
           cp.emit("error", err instanceof Error ? err : new Error(String(err)));
           Promise.allSettled(pumps).then(() => {
@@ -49187,6 +49192,7 @@
           }, (err) => {
             // A failed wait: see spawnExtra's.
             cp._exited = true;
+            natives.spawnForget(info.handle);
             cp._ipcTeardown();
             cp.emit("error", err instanceof Error ? err : new Error(String(err)));
             Promise.allSettled(pumps).then(() => {
