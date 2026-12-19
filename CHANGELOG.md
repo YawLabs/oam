@@ -24,6 +24,19 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
 
 ## [Unreleased]
 
+### Added
+
+- **Per-invocation lifecycle-script trust for `oam install` (and `add` / `update`).**
+  `--allow-scripts=<pkg[,pkg...]>` (repeatable) allows those packages' lifecycle
+  scripts for that one invocation, unioned with the trust list and writing no file.
+  `OAM_TRUST_FILE=<absolute path>` reads the trust list from that one JSON file
+  (same schema) in place of the global and project-local files; an empty or relative
+  value is ignored. `--strict-scripts` / `OAM_STRICT_SCRIPTS=1` turns any skipped
+  lifecycle script (`OAM-PKG0007`: untrusted, identity mismatch, `OAM_IGNORE_SCRIPTS`,
+  malformed trust file) into a non-zero exit instead of a warning, with the message
+  saying strict mode is on. The untrusted-script warning also names
+  `--allow-scripts=<pkg>`.
+
 ### Fixed
 
 - **`child_process` honors `windowsVerbatimArguments` on non-shell Windows spawns.**

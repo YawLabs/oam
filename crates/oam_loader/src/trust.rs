@@ -7,10 +7,21 @@
 //! Two tiers are merged at install time:
 //! - Global: `$XDG_CONFIG_HOME/oam/trust.json` (or `~/.config/oam/trust.json`)
 //! - Project-local: `.oam/trust.json` at the repo root (committed, team-shared)
+//!
+//! `OAM_TRUST_FILE=<absolute path>` replaces BOTH tiers for the trust check
+//! [`TrustConfig::load`] performs (the files are then read from that one JSON
+//! file, same schema, and nothing is written). An empty or relative value is
+//! ignored, as `XDG_CONFIG_HOME` is. `oam trust add` / `remove` / `list` keep
+//! reading and writing the default files.
 
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+/// Appended to every `OAM-PKG0007` diagnostic when strict lifecycle-script
+/// mode (`--strict-scripts` / `OAM_STRICT_SCRIPTS=1`) is on: the skip is then
+/// an error that fails the install, and the message has to say why.
+pub(crate) const STRICT_SCRIPTS_NOTE: &str = " (strict mode is on: --strict-scripts / OAM_STRICT_SCRIPTS=1 fails the install when a lifecycle script is skipped)";
 
 /// The trust config stored on disk.
 #[derive(Debug, Default, Deserialize, Serialize, Clone)]
@@ -21,25 +32,32 @@ pub struct TrustConfig {
 }
 
 impl TrustConfig {
-    /// Load and merge project-local (`.oam/trust.json`) with global config.
+    /// Load and merge project-local (`.oam/trust.json`) with global config --
+    /// or, when `OAM_TRUST_FILE` names an absolute path, that one file in
+    /// place of both.
     pub fn load(project_dir: &Path) -> Self {
-        let mut merged = Self::load_global();
-        let local = Self::load_local(project_dir);
-        merged.packages.extend(local.packages);
-        merged
+        Self::load_with(project_dir, false)
+    }
+
+    /// [`load`], for the installer: `strict_scripts` only changes how a
+    /// malformed trust file is reported -- its queued `OAM-PKG0007` warning
+    /// becomes an error that says strict mode is on.
+    pub fn load_with(project_dir: &Path, strict_scripts: bool) -> Self {
+        load_with(
+            project_dir,
+            strict_scripts,
+            trust_file_override_from(process_env),
+        )
     }
 
     /// Load only the global config (`~/.config/oam/trust.json`).
     pub fn load_global() -> Self {
-        global_trust_path()
-            .and_then(|p| read_config(&p))
-            .unwrap_or_default()
+        load_global_with(false)
     }
 
     /// Load only the project-local config (`.oam/trust.json`).
     pub fn load_local(project_dir: &Path) -> Self {
-        let path = project_dir.join(".oam").join("trust.json");
-        read_config(&path).unwrap_or_default()
+        load_local_with(project_dir, false)
     }
 
     /// Return `true` if the package name is in the trust list.
@@ -91,10 +109,11 @@ impl TrustConfig {
     }
 }
 
+fn process_env(key: &str) -> Option<std::ffi::OsString> {
+    std::env::var_os(key)
+}
+
 fn global_trust_path() -> Option<PathBuf> {
-    fn process_env(key: &str) -> Option<std::ffi::OsString> {
-        std::env::var_os(key)
-    }
     global_trust_path_from(process_env)
 }
 
@@ -117,20 +136,66 @@ fn global_trust_path_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> O
         .map(|base| base.join("oam").join("trust.json"))
 }
 
-fn read_config(path: &Path) -> Option<TrustConfig> {
+/// The trust file `OAM_TRUST_FILE` names, when that is an absolute path: the
+/// file read IN PLACE of the global and project-local ones. An empty or
+/// relative value is ignored, as it is for `XDG_CONFIG_HOME` in
+/// [`global_trust_path_from`] -- a relative value would make the trust list
+/// depend on the directory oam happened to run in.
+fn trust_file_override_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) -> Option<PathBuf> {
+    var("OAM_TRUST_FILE")
+        .map(PathBuf::from)
+        .filter(|path| path.is_absolute())
+}
+
+/// The trust list the installer uses: the `OAM_TRUST_FILE` override when one
+/// was given, else global merged with project-local.
+fn load_with(
+    project_dir: &Path,
+    strict_scripts: bool,
+    override_path: Option<PathBuf>,
+) -> TrustConfig {
+    if let Some(path) = override_path {
+        return read_config(&path, strict_scripts).unwrap_or_default();
+    }
+    let mut merged = load_global_with(strict_scripts);
+    let local = load_local_with(project_dir, strict_scripts);
+    merged.packages.extend(local.packages);
+    merged
+}
+
+fn load_global_with(strict_scripts: bool) -> TrustConfig {
+    global_trust_path()
+        .and_then(|p| read_config(&p, strict_scripts))
+        .unwrap_or_default()
+}
+
+fn load_local_with(project_dir: &Path, strict_scripts: bool) -> TrustConfig {
+    let path = project_dir.join(".oam").join("trust.json");
+    read_config(&path, strict_scripts).unwrap_or_default()
+}
+
+fn read_config(path: &Path, strict_scripts: bool) -> Option<TrustConfig> {
     let content = std::fs::read_to_string(path).ok()?;
     match serde_json::from_str(&content) {
         Ok(cfg) => Some(cfg),
         Err(e) => {
+            // A malformed trust file is a skipped-scripts condition
+            // (OAM-PKG0007), so strict mode makes it an error -- the CLI
+            // fails the command on any error among the drained warnings.
+            let (severity, note) = if strict_scripts {
+                (oam_diagnostics::Severity::Error, STRICT_SCRIPTS_NOTE)
+            } else {
+                (oam_diagnostics::Severity::Warning, "")
+            };
             // Queued, not printed: the loader never writes to stderr itself
             // (warnings.rs), so `oam install --json` stays JSONL. The CLI
             // drains the queue through its diagnostic renderer.
             crate::warnings::push(oam_diagnostics::Diagnostic::new(
                 "OAM-PKG0007",
-                oam_diagnostics::Severity::Warning,
+                severity,
                 oam_diagnostics::Origin::Install,
                 format!(
-                    "trust config at {} is malformed ({e}); treating it as empty, so no lifecycle script is trusted through it",
+                    "trust config at {} is malformed ({e}); treating it as empty, so no lifecycle script is trusted through it{note}",
                     path.display()
                 ),
             ));
@@ -228,5 +293,122 @@ mod tests {
                 "HOME={unusable:?}"
             );
         }
+    }
+
+    /// `OAM_TRUST_FILE` is honored only when absolute; an empty or relative
+    /// value counts as unset, as `XDG_CONFIG_HOME` does.
+    #[test]
+    fn trust_file_override_needs_an_absolute_path() {
+        let abs = std::env::temp_dir()
+            .join("oam-trust-file")
+            .join("trust.json");
+        assert_eq!(
+            trust_file_override_from(env_of(&[("OAM_TRUST_FILE", abs.clone())])),
+            Some(abs)
+        );
+        for unusable in ["", "trust.json", "./trust.json", "relative/dir/trust.json"] {
+            assert_eq!(
+                trust_file_override_from(env_of(&[("OAM_TRUST_FILE", PathBuf::from(unusable))])),
+                None,
+                "OAM_TRUST_FILE={unusable:?}"
+            );
+        }
+        assert_eq!(trust_file_override_from(env_of(&[])), None);
+    }
+
+    /// The override REPLACES both default files: a package trusted in the
+    /// project-local `.oam/trust.json` is not trusted when the override names
+    /// a different list, and vice versa.
+    #[test]
+    fn trust_file_override_replaces_global_and_local() {
+        let _serial = crate::warnings::test_serial();
+        let _ = crate::warnings::take_warnings();
+        let dir = std::env::temp_dir().join(format!(
+            "oam-trust-override-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let project = dir.join("project");
+        std::fs::create_dir_all(project.join(".oam")).unwrap();
+        std::fs::write(
+            project.join(".oam").join("trust.json"),
+            r#"{"packages":["local-pkg"]}"#,
+        )
+        .unwrap();
+        let override_path = dir.join("override-trust.json");
+        std::fs::write(&override_path, r#"{"packages":["override-pkg"]}"#).unwrap();
+
+        let loaded = load_with(&project, false, Some(override_path.clone()));
+        assert!(loaded.is_trusted("override-pkg"));
+        assert!(
+            !loaded.is_trusted("local-pkg"),
+            "the override replaces the project-local file, it does not merge with it"
+        );
+
+        // A missing override file loads as empty (not as the default files).
+        let missing = load_with(&project, false, Some(dir.join("nope.json")));
+        assert!(!missing.is_trusted("local-pkg"));
+        assert!(!missing.is_trusted("override-pkg"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A malformed trust file keeps the OAM-PKG0007 warning normally, and
+    /// under strict mode is queued as an Error that says strict mode is on.
+    #[test]
+    fn malformed_trust_file_is_a_warning_or_an_error_under_strict() {
+        let _serial = crate::warnings::test_serial();
+        let dir = std::env::temp_dir().join(format!(
+            "oam-trust-malformed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("trust.json");
+        std::fs::write(&path, "{ not json").unwrap();
+
+        let _ = crate::warnings::take_warnings();
+        assert!(read_config(&path, false).is_none());
+        let warnings = crate::warnings::take_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, "OAM-PKG0007");
+        assert_eq!(warnings[0].severity, oam_diagnostics::Severity::Warning);
+        assert!(!warnings[0].message.contains("strict mode"));
+
+        assert!(read_config(&path, true).is_none());
+        let errors = crate::warnings::take_warnings();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].code, "OAM-PKG0007");
+        assert_eq!(errors[0].severity, oam_diagnostics::Severity::Error);
+        assert!(
+            errors[0].message.contains("strict mode is on"),
+            "{}",
+            errors[0].message
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An `--allow-scripts` name is added to the in-memory list without
+    /// touching any file, and a comma-separated value is split and trimmed.
+    #[test]
+    fn allow_scripts_splits_commas_and_trims() {
+        let opts = crate::install::InstallOptions {
+            allow_scripts: vec![" esbuild , @scope/pkg ".to_string(), "other".to_string()],
+            strict_scripts: false,
+        };
+        assert_eq!(
+            opts.allow_script_names(),
+            vec!["esbuild", "@scope/pkg", "other"]
+        );
+        let empty = crate::install::InstallOptions {
+            allow_scripts: vec![" , ".to_string()],
+            strict_scripts: false,
+        };
+        assert!(empty.allow_script_names().is_empty());
     }
 }

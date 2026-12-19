@@ -41862,6 +41862,293 @@ fn install_lifecycle_script_suppressed_by_trust() {
     );
 }
 
+/// A warm-tree project (no network) with the given `node_modules/<name>`
+/// packages, each a `package.json` with a `postinstall` writing a marker file,
+/// plus a matching package-lock.json. Returns the project directory.
+fn lifecycle_fixture(tag: &str, packages: &[&str]) -> PathBuf {
+    let pj = write_temp(
+        &format!("{tag}/package.json"),
+        &format!(r#"{{"name":"{tag}","version":"1.0.0"}}"#),
+    );
+    let dir = pj.parent().unwrap().to_path_buf();
+    let mut lock_packages = format!(r#""":{{"name":"{tag}","version":"1.0.0"}}"#);
+    for name in packages {
+        let pkg_dir = dir.join("node_modules").join(name);
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::write(
+            pkg_dir.join("package.json"),
+            format!(
+                r#"{{"name":"{name}","version":"1.0.0","scripts":{{"postinstall":"echo ran > ran.txt"}}}}"#
+            ),
+        )
+        .unwrap();
+        lock_packages.push_str(&format!(
+            r#","node_modules/{name}":{{"version":"1.0.0","resolved":"https://example.invalid/{name}-1.0.0.tgz","integrity":"sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="}}"#
+        ));
+    }
+    std::fs::write(
+        dir.join("package-lock.json"),
+        format!(
+            r#"{{"name":"{tag}","version":"1.0.0","lockfileVersion":3,"packages":{{{lock_packages}}}}}"#
+        ),
+    )
+    .unwrap();
+    dir
+}
+
+fn lifecycle_install(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_oam"));
+    cmd.suite_env()
+        .env_remove("OAM_IGNORE_SCRIPTS")
+        .env_remove("OAM_STRICT_SCRIPTS")
+        .env_remove("OAM_TRUST_FILE")
+        .args(args)
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"));
+    cmd.output_within_deadline()
+}
+
+#[test]
+fn install_allow_scripts_runs_named_packages_without_writing_trust_file() {
+    // `--allow-scripts=a,b` (comma-separated and repeatable, including a
+    // scoped name) runs those packages' scripts for this invocation only.
+    let dir = lifecycle_fixture("allow-scripts", &["fake-pkg", "@scope/widget"]);
+    let out = lifecycle_install(&dir, &["install", "--allow-scripts=fake-pkg,@scope/widget"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(
+        !stderr.contains("OAM-PKG0007"),
+        "no skip diagnostic for allowed packages; stderr: {stderr}"
+    );
+    assert!(
+        dir.join("node_modules/fake-pkg/ran.txt").is_file(),
+        "the allowed package's postinstall should have run; stderr: {stderr}"
+    );
+    assert!(
+        dir.join("node_modules/@scope/widget/ran.txt").is_file(),
+        "the allowed scoped package's postinstall should have run; stderr: {stderr}"
+    );
+    assert!(
+        !dir.join(".oam/trust.json").exists(),
+        "no project trust file may be written by --allow-scripts"
+    );
+
+    // Repeatable form, and a package NOT named is still skipped.
+    let dir = lifecycle_fixture("allow-scripts-dir", &["a", "b", "c"]);
+    let out = lifecycle_install(&dir, &["install", "--allow-scripts=a", "--allow-scripts=b"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(dir.join("node_modules/a/ran.txt").is_file());
+    assert!(dir.join("node_modules/b/ran.txt").is_file());
+    assert!(!dir.join("node_modules/c/ran.txt").exists());
+    assert!(stderr.contains("OAM-PKG0007"), "c is not allowed: {stderr}");
+    assert!(
+        stderr.contains("c@1.0.0"),
+        "the skipped package is named: {stderr}"
+    );
+    assert!(
+        stderr.contains("--allow-scripts=c"),
+        "the hint names the one-off flag: {stderr}"
+    );
+}
+
+#[test]
+fn install_allow_scripts_does_not_persist() {
+    // After an --allow-scripts install, a plain install is back to untrusted.
+    let dir = lifecycle_fixture("allow-scripts-persist", &["fake-pkg"]);
+    let out = lifecycle_install(&dir, &["install", "--allow-scripts=fake-pkg"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(dir.join("node_modules/fake-pkg/ran.txt").is_file());
+
+    // Drop the run-once stamp so the package is checked again. A plain
+    // install then skips it again (the allowed run left no trust entry) and
+    // says so; the earlier marker only shows it was not re-created.
+    std::fs::remove_dir_all(dir.join("node_modules/.oam/scripts-ran")).unwrap();
+    std::fs::remove_file(dir.join("node_modules/fake-pkg/ran.txt")).unwrap();
+    let out = lifecycle_install(&dir, &["install"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "warning-only skip exits 0: {stderr}");
+    assert!(
+        stderr.contains("OAM-PKG0007"),
+        "a later plain install must warn again; stderr: {stderr}"
+    );
+    assert!(
+        !dir.join("node_modules/fake-pkg/ran.txt").exists(),
+        "the script must not have run on the plain install; stderr: {stderr}"
+    );
+}
+
+#[test]
+fn install_trust_file_env_replaces_default_trust_files() {
+    // The override file trusts `override-pkg`; the project-local file trusts
+    // `local-pkg`. With OAM_TRUST_FILE set only the override list applies.
+    let dir = lifecycle_fixture("trust-file-env", &["override-pkg", "local-pkg"]);
+    std::fs::create_dir_all(dir.join(".oam")).unwrap();
+    std::fs::write(dir.join(".oam/trust.json"), r#"{"packages":["local-pkg"]}"#).unwrap();
+    let override_path = dir.join("override-trust.json");
+    std::fs::write(&override_path, r#"{"packages":["override-pkg"]}"#).unwrap();
+
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_oam"));
+    cmd.suite_env()
+        .env_remove("OAM_IGNORE_SCRIPTS")
+        .env_remove("OAM_STRICT_SCRIPTS")
+        .env("OAM_TRUST_FILE", &override_path)
+        .args(["install"])
+        .current_dir(&dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"));
+    let out = cmd.output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(
+        dir.join("node_modules/override-pkg/ran.txt").is_file(),
+        "override list is trusted; stderr: {stderr}"
+    );
+    assert!(
+        !dir.join("node_modules/local-pkg/ran.txt").exists(),
+        "the project-local file is replaced, not merged; stderr: {stderr}"
+    );
+    assert!(stderr.contains("OAM-PKG0007"), "{stderr}");
+    assert!(stderr.contains("local-pkg"), "{stderr}");
+
+    // A RELATIVE OAM_TRUST_FILE is ignored: the default files apply, so
+    // local-pkg runs and no override file is read.
+    let dir = lifecycle_fixture("trust-file-relative", &["override-pkg", "local-pkg"]);
+    std::fs::create_dir_all(dir.join(".oam")).unwrap();
+    std::fs::write(dir.join(".oam/trust.json"), r#"{"packages":["local-pkg"]}"#).unwrap();
+    std::fs::write(dir.join("trust.json"), r#"{"packages":["override-pkg"]}"#).unwrap();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_oam"));
+    cmd.suite_env()
+        .env_remove("OAM_IGNORE_SCRIPTS")
+        .env_remove("OAM_STRICT_SCRIPTS")
+        .env("OAM_TRUST_FILE", "trust.json")
+        .args(["install"])
+        .current_dir(&dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"));
+    let out = cmd.output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(
+        dir.join("node_modules/local-pkg/ran.txt").is_file(),
+        "{stderr}"
+    );
+    assert!(
+        !dir.join("node_modules/override-pkg/ran.txt").exists(),
+        "a relative OAM_TRUST_FILE is ignored; stderr: {stderr}"
+    );
+}
+
+#[test]
+fn install_strict_scripts_fails_on_skipped_scripts() {
+    // Untrusted + --strict-scripts: OAM-PKG0007 is an error and exit != 0,
+    // and the diagnostic says strict mode is on.
+    let dir = lifecycle_fixture("strict-flag", &["fake-pkg"]);
+    let out = lifecycle_install(&dir, &["install", "--strict-scripts"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "strict mode must exit non-zero; stderr: {stderr}"
+    );
+    assert!(stderr.contains("OAM-PKG0007"), "{stderr}");
+    assert!(
+        stderr.contains("strict mode is on"),
+        "diagnostic must say strict mode is on; stderr: {stderr}"
+    );
+    assert!(!dir.join("node_modules/fake-pkg/ran.txt").exists());
+
+    // The env var does the same.
+    let dir = lifecycle_fixture("strict-env", &["fake-pkg"]);
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_oam"));
+    cmd.suite_env()
+        .env_remove("OAM_IGNORE_SCRIPTS")
+        .env("OAM_STRICT_SCRIPTS", "1")
+        .args(["install"])
+        .current_dir(&dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"));
+    let out = cmd.output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "OAM_STRICT_SCRIPTS=1 must fail; stderr: {stderr}"
+    );
+    assert!(stderr.contains("OAM-PKG0007"), "{stderr}");
+    assert!(stderr.contains("strict mode is on"), "{stderr}");
+
+    // Allowed for this invocation: nothing is skipped, so strict mode passes.
+    let dir = lifecycle_fixture("strict-allowed", &["fake-pkg"]);
+    let out = lifecycle_install(
+        &dir,
+        &["install", "--strict-scripts", "--allow-scripts=fake-pkg"],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "no skip, no error; stderr: {stderr}");
+    assert!(dir.join("node_modules/fake-pkg/ran.txt").is_file());
+    assert!(!stderr.contains("OAM-PKG0007"), "{stderr}");
+
+    // OAM_IGNORE_SCRIPTS skips a trusted package: strict fails on that too.
+    let dir = lifecycle_fixture("strict-ignore", &["fake-pkg"]);
+    std::fs::create_dir_all(dir.join(".oam")).unwrap();
+    std::fs::write(dir.join(".oam/trust.json"), r#"{"packages":["fake-pkg"]}"#).unwrap();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_oam"));
+    cmd.suite_env()
+        .env("OAM_IGNORE_SCRIPTS", "1")
+        .env("OAM_STRICT_SCRIPTS", "1")
+        .args(["install"])
+        .current_dir(&dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"));
+    let out = cmd.output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "stderr: {stderr}");
+    assert!(stderr.contains("OAM-PKG0007"), "{stderr}");
+    assert!(stderr.contains("strict mode is on"), "{stderr}");
+}
+
+#[test]
+fn install_strict_scripts_fails_on_malformed_trust_file() {
+    // A malformed trust file is the same OAM-PKG0007 skip: a warning (exit 0)
+    // normally, an error (exit != 0) under strict mode.
+    let dir = lifecycle_fixture("strict-malformed", &["fake-pkg"]);
+    let bad_trust = dir.join("bad-trust.json");
+    std::fs::write(&bad_trust, "{ not json").unwrap();
+
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_oam"));
+    cmd.suite_env()
+        .env_remove("OAM_IGNORE_SCRIPTS")
+        .env_remove("OAM_STRICT_SCRIPTS")
+        .env("OAM_TRUST_FILE", &bad_trust)
+        .args(["install"])
+        .current_dir(&dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"));
+    let out = cmd.output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "warning-only is exit 0; stderr: {stderr}"
+    );
+    assert!(stderr.contains("OAM-PKG0007"), "{stderr}");
+    assert!(stderr.contains("malformed"), "{stderr}");
+
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_oam"));
+    cmd.suite_env()
+        .env_remove("OAM_IGNORE_SCRIPTS")
+        .env("OAM_STRICT_SCRIPTS", "1")
+        .env("OAM_TRUST_FILE", &bad_trust)
+        .args(["install"])
+        .current_dir(&dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"));
+    let out = cmd.output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "strict mode fails on a malformed trust file; stderr: {stderr}"
+    );
+    assert!(stderr.contains("OAM-PKG0007"), "{stderr}");
+    assert!(stderr.contains("strict mode is on"), "{stderr}");
+}
+
 #[test]
 fn trust_add_remove_list_round_trip() {
     // Tests `oam trust add`, `oam trust list`, and `oam trust remove`
