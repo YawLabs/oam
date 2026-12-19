@@ -305,21 +305,68 @@ pub(crate) fn op_crypto_hmac_create(
     rv.set_double(id as f64);
 }
 
+/// `hashUpdate(id, data)`: the streaming digest's update, also the one HMAC
+/// and WebCrypto subtle digest/sign/verify feed (`Hash#update` in
+/// js/node_compat.js).
+///
+/// `data`'s bytes are handed to the hasher WITHOUT the intermediate `Vec`
+/// that `arg_bytes` used to build and copy every update into:
+///
+///   - an ArrayBufferView (the hot case: `update(buf)` on a 64 KiB Buffer)
+///     is read IN PLACE through `get_contents` -- the same safe borrow
+///     buffer_ops.rs decodes from: a view of the off-heap backing store is
+///     borrowed (no allocation, no memcpy), a small on-heap typed array is
+///     copied into the 64-byte stack `storage` V8's API asks for. The view's
+///     own byteOffset is already folded into V8's `DataPtr()`, so a
+///     `Buffer#subarray` hashes exactly its slice, and a detached / out-of-
+///     bounds view reads as empty, as it did through `copy_contents`.
+///   - a view over SHARED memory is declined and copied instead: a Worker
+///     may store into it while the hasher reads, which a `&[u8]` promises
+///     cannot happen (see buffer_ops.rs's module doc).
+///   - strings and every other value keep `arg_bytes`' ToString -> UTF-8
+///     path unchanged (a string still allocates its UTF-8 bytes).
 pub(crate) fn op_crypto_hash_update(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,
     _rv: v8::ReturnValue<'_, v8::Value>,
 ) {
     let id = args.get(0).number_value(scope).unwrap_or(0.0) as u64;
-    let Some(bytes) = crate::node_ops::arg_bytes(scope, &args, 1) else {
-        crate::node_ops::throw_type_error(scope, "hash update requires data");
-        return;
-    };
+    // `view` is declared BEFORE `storage` and held in the outer scope: the
+    // `get_contents` borrow requires the view's `Local` to outlive the
+    // storage slice it is handed ('s: 'a).
+    let view = v8::Local::<v8::ArrayBufferView>::try_from(args.get(1)).ok();
+    let mut storage = [0u8; v8::TYPED_ARRAY_MAX_SIZE_IN_HEAP];
+    // Holds the bytes when they cannot be borrowed from the view: the
+    // shared-memory copy, and the ToString path's Vec.
+    let mut owned: Vec<u8> = Vec::new();
+    let mut borrowed: Option<&[u8]> = None;
+    if let Some(view) = view.as_ref() {
+        // `has_buffer` first: asking a small on-heap array for its backing
+        // store would move it off-heap, and such an array is never shared.
+        let shared = view.has_buffer()
+            && view
+                .get_backing_store()
+                .is_some_and(|store| store.is_shared());
+        if shared {
+            owned = vec![0u8; view.byte_length()];
+            let copied = view.copy_contents(&mut owned);
+            owned.truncate(copied);
+        } else {
+            borrowed = Some(view.get_contents(&mut storage));
+        }
+    } else {
+        let Some(bytes) = crate::node_ops::arg_bytes(scope, &args, 1) else {
+            crate::node_ops::throw_type_error(scope, "hash update requires data");
+            return;
+        };
+        owned = bytes;
+    }
+    let bytes: &[u8] = borrowed.unwrap_or(&owned);
     let state = scope
         .get_slot_mut::<CryptoState>()
         .expect("crypto state installed");
     match state.map.get_mut(&id) {
-        Some(hasher) => hasher.update(&bytes),
+        Some(hasher) => hasher.update(bytes),
         None => crate::node_ops::throw_type_error(scope, "Digest already called"),
     }
 }
@@ -8054,5 +8101,97 @@ xVKuDE/XcYZBFaXG3LG2KYmGY36KMkHnxg==
             stateless_diffie_hellman(SEC1_P256, &der_to_pem(&off_curve, "PUBLIC KEY")).is_err()
         );
         assert!(stateless_diffie_hellman("not a key", "not a key").is_err());
+    }
+}
+
+#[cfg(test)]
+mod hash_update_view_tests {
+    use crate::JsRuntime;
+
+    /// The digest hex of whatever `__oam.node.cryptoHashUpdate` hashed: the
+    /// native path `Hash#update` takes, driven directly so no module system
+    /// is needed (`require('node:crypto')` would be a separate layer).
+    fn sha256_hex_of(js_build_data: &str) -> String {
+        let mut rt = JsRuntime::new();
+        rt.execute_script(
+            "hash_update_view.js",
+            &format!(
+                r#"
+                    const n = globalThis.__oam.node;
+                    {js_build_data}
+                    const id = n.cryptoHashCreate("sha256");
+                    n.cryptoHashUpdate(id, data);
+                    const out = n.cryptoHashDigest(id);
+                    Array.from(out, (b) => b.toString(16).padStart(2, "0")).join("");
+                    "#
+            ),
+        )
+        .unwrap()
+    }
+
+    /// A view with a non-zero byteOffset (Buffer#subarray / a Uint8Array over
+    /// part of a larger buffer) must hash exactly its slice: the no-copy path
+    /// reads the backing store at the view's own offset, not at offset 0.
+    #[test]
+    fn hash_update_reads_a_nonzero_offset_view_in_place() {
+        let hex = sha256_hex_of(
+            r#"
+            const backing = Uint8Array.from([0x58, 0x58, 0x61, 0x62, 0x63, 0x59, 0x59]);
+            const data = new Uint8Array(backing.buffer, 2, 3); // "abc"
+            "#,
+        );
+        assert_eq!(
+            hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "a byteOffset view must hash its slice ('abc')"
+        );
+    }
+
+    #[test]
+    fn hash_update_reads_a_buffer_subarray_in_place() {
+        let hex = sha256_hex_of(
+            r#"
+            const whole = Buffer.from("xxabcxx");
+            const data = whole.subarray(2, 5); // "abc"
+            "#,
+        );
+        assert_eq!(
+            hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "Buffer#subarray must hash its slice ('abc')"
+        );
+    }
+
+    /// A view over shared memory takes the copy path (a Worker may write it
+    /// while the hasher reads); the bytes hashed must still be the view's.
+    #[test]
+    fn hash_update_copies_a_shared_memory_view() {
+        let hex = sha256_hex_of(
+            r#"
+            const sab = new SharedArrayBuffer(8);
+            const full = new Uint8Array(sab);
+            full.set([0x58, 0x58, 0x61, 0x62, 0x63, 0x59, 0x59, 0x00]);
+            const data = new Uint8Array(sab, 2, 3); // "abc"
+            "#,
+        );
+        assert_eq!(
+            hex, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
+            "a shared-memory view must hash its slice ('abc')"
+        );
+    }
+
+    /// A detached view reads as empty (as it did through copy_contents): the
+    /// empty-input digest is sha256("").
+    #[test]
+    fn hash_update_sees_a_detached_view_as_empty() {
+        let hex = sha256_hex_of(
+            r#"
+            const probe = new Uint8Array(4);
+            const data = new Uint8Array(probe.buffer);
+            probe.buffer.transfer(); // detaches the buffer and every view on it
+            "#,
+        );
+        assert_eq!(
+            hex,
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
     }
 }
