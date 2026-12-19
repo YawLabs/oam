@@ -263,6 +263,28 @@ pub(crate) fn spawn_threadpool_op(
     spawn_with(scope, rv, |core| core.spawn_threadpool_op(op));
 }
 
+/// [`spawn_threadpool_op`] for an op that can change the filesystem layout --
+/// `fs.rename`, `symlink`, `link`, `unlink`, `rm`, `mkdir`, `mkdtemp`,
+/// `writeFile`: the resolver's realpath and package-scope memos are dropped
+/// once the op's work is done, whether it succeeded or not (a partial `rm` is
+/// still a change). Announced from the op's task once its work returns, not
+/// when it is spawned (the work may not have run yet); the announce is
+/// process-wide (`oam_loader::default_fs_layout_changed`), so the isolate
+/// thread dropping its memos does not depend on which thread this ran on.
+pub(crate) fn spawn_fs_layout_op(
+    scope: &mut v8::PinScope<'_, '_>,
+    rv: &mut v8::ReturnValue<'_, v8::Value>,
+    op: impl Future<Output = OpOutcome> + Send + 'static,
+) {
+    spawn_with(scope, rv, |core| {
+        core.spawn_threadpool_op(async move {
+            let outcome = op.await;
+            oam_loader::default_fs_layout_changed();
+            outcome
+        })
+    });
+}
+
 /// Like `spawn_op`, but the op belongs to a handle JS can `ref()` /
 /// `unref()` -- a socket's read, a server's accept, the stdin read: it keeps
 /// the event loop alive only while the handle is referenced, and the runtime

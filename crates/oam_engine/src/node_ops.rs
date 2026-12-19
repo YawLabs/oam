@@ -8453,7 +8453,9 @@ fn op_fs_write_file_sync(
     };
     let append = args.get(2).is_true();
     let mode = open_mode_arg(scope, &args, 3);
-    if let Err(e) = oam_core::write_whole_file(path.os(), &bytes, append, mode) {
+    let result = oam_core::write_whole_file(path.os(), &bytes, append, mode);
+    oam_loader::default_fs_layout_changed();
+    if let Err(e) = result {
         let site = if append {
             oam_core::FsSite::AppendFile
         } else {
@@ -8713,7 +8715,9 @@ fn op_fs_mkdir_sync(
     };
     let recursive = args.get(1).is_true();
     let mode = dir_mode_arg(scope, &args, 2);
-    match oam_core::make_dir(path.os(), mode, recursive, false) {
+    let result = oam_core::make_dir(path.os(), mode, recursive, false);
+    oam_loader::default_fs_layout_changed();
+    match result {
         // The first directory a recursive call made, as node returns it.
         Ok(Some(first)) => {
             if let Some(first) = v8::String::new(scope, &first) {
@@ -8758,7 +8762,9 @@ fn op_fs_rm_sync(
     };
     let recursive = args.get(1).is_true();
     let force = args.get(2).is_true();
-    match oam_core::remove_path(path.os(), recursive) {
+    let result = oam_core::remove_path(path.os(), recursive);
+    oam_loader::default_fs_layout_changed();
+    match result {
         Ok(()) => {}
         Err(e) if force && e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => throw_node_error(scope, "rm", &path, &e),
@@ -8780,7 +8786,9 @@ fn op_fs_rename_sync(
     let Some(to) = fs_path_of(scope, to, FsAccess::Write) else {
         return;
     };
-    if let Err(e) = std::fs::rename(&from, &to) {
+    let result = std::fs::rename(&from, &to);
+    oam_loader::default_fs_layout_changed();
+    if let Err(e) = result {
         let (path, dest) = (from.shown(), to.shown());
         throw_node_error_dest(scope, "rename", &path, &dest, &e);
     }
@@ -8803,7 +8811,9 @@ fn op_fs_copy_file_sync(
     let Some(to) = fs_path_of(scope, to, FsAccess::Write) else {
         return;
     };
-    if let Err(e) = oam_core::copy_file(&from, &to, copy_mode) {
+    let result = oam_core::copy_file(&from, &to, copy_mode);
+    oam_loader::default_fs_layout_changed();
+    if let Err(e) = result {
         let (path, dest) = (from.shown(), to.shown());
         throw_node_error_dest(scope, "copyfile", &path, &dest, &e);
     }
@@ -8823,7 +8833,9 @@ fn op_fs_unlink_sync(
     ) else {
         return;
     };
-    if let Err(e) = oam_core::unlink_path(path.as_ref()) {
+    let result = oam_core::unlink_path(path.as_ref());
+    oam_loader::default_fs_layout_changed();
+    if let Err(e) = result {
         throw_node_error(scope, "unlink", &path, &e);
     }
 }
@@ -8936,7 +8948,7 @@ fn op_fs_write_file(
     };
     let append = args.get(2).is_true();
     let mode = open_mode_arg(scope, &args, 3);
-    crate::ops::spawn_threadpool_op(
+    crate::ops::spawn_fs_layout_op(
         scope,
         &mut rv,
         oam_core::ops::fs_write_file(path, bytes, append, mode),
@@ -9424,7 +9436,7 @@ fn op_fs_mkdir(
     };
     let recursive = args.get(1).is_true();
     let mode = dir_mode_arg(scope, &args, 2);
-    crate::ops::spawn_threadpool_op(
+    crate::ops::spawn_fs_layout_op(
         scope,
         &mut rv,
         oam_core::ops::fs_mkdir(path, recursive, mode),
@@ -9441,7 +9453,7 @@ fn op_fs_rm(
     };
     let recursive = args.get(1).is_true();
     let force = args.get(2).is_true();
-    crate::ops::spawn_threadpool_op(scope, &mut rv, oam_core::ops::fs_rm(path, recursive, force));
+    crate::ops::spawn_fs_layout_op(scope, &mut rv, oam_core::ops::fs_rm(path, recursive, force));
 }
 
 fn op_fs_rename(
@@ -9459,7 +9471,7 @@ fn op_fs_rename(
     let Some(to) = fs_path_of(scope, to, FsAccess::Write) else {
         return;
     };
-    crate::ops::spawn_threadpool_op(scope, &mut rv, oam_core::ops::fs_rename(from, to));
+    crate::ops::spawn_fs_layout_op(scope, &mut rv, oam_core::ops::fs_rename(from, to));
 }
 
 fn op_fs_copy_file(
@@ -9479,7 +9491,7 @@ fn op_fs_copy_file(
     let Some(to) = fs_path_of(scope, to, FsAccess::Write) else {
         return;
     };
-    crate::ops::spawn_threadpool_op(
+    crate::ops::spawn_fs_layout_op(
         scope,
         &mut rv,
         oam_core::ops::fs_copy_file(from, to, copy_mode),
@@ -9494,7 +9506,7 @@ fn op_fs_unlink(
     let Some(path) = fs_path_arg(scope, &args, 0, FsAccess::Write, "unlink requires a path") else {
         return;
     };
-    crate::ops::spawn_threadpool_op(scope, &mut rv, oam_core::ops::fs_unlink(path));
+    crate::ops::spawn_fs_layout_op(scope, &mut rv, oam_core::ops::fs_unlink(path));
 }
 
 fn op_fs_access(
@@ -9533,7 +9545,7 @@ fn op_fs_mkdtemp(
     if !check_fs_as_given(scope, &template, FsAccess::Write) {
         return;
     }
-    crate::ops::spawn_threadpool_op(scope, &mut rv, oam_core::ops::fs_mkdtemp(template));
+    crate::ops::spawn_fs_layout_op(scope, &mut rv, oam_core::ops::fs_mkdtemp(template));
 }
 
 fn op_fs_symlink(
@@ -9564,7 +9576,7 @@ fn op_fs_symlink(
     let Some(path) = fs_path_of(scope, link, FsAccess::Write) else {
         return;
     };
-    crate::ops::spawn_threadpool_op(
+    crate::ops::spawn_fs_layout_op(
         scope,
         &mut rv,
         oam_core::ops::fs_symlink(stored, kind, probe, path),
@@ -9611,7 +9623,7 @@ fn op_fs_link(
     let Some(new_path) = fs_path_of(scope, new_path, FsAccess::Write) else {
         return;
     };
-    crate::ops::spawn_threadpool_op(scope, &mut rv, oam_core::ops::fs_link(existing, new_path));
+    crate::ops::spawn_fs_layout_op(scope, &mut rv, oam_core::ops::fs_link(existing, new_path));
 }
 
 fn op_fs_chmod(
@@ -9678,6 +9690,7 @@ fn op_fs_symlink_sync(
     };
     #[cfg(not(windows))]
     let result = std::os::unix::fs::symlink(&*target, &path);
+    oam_loader::default_fs_layout_changed();
     if let Err(e) = result {
         // The target as stored, strip-only, and the link's own path.
         let shown = oam_core::fs_shown_path(&target);
@@ -9729,7 +9742,9 @@ fn op_fs_link_sync(
     let Some(new_path) = fs_path_of(scope, new_path, FsAccess::Write) else {
         return;
     };
-    if let Err(e) = std::fs::hard_link(&existing, &new_path) {
+    let result = std::fs::hard_link(&existing, &new_path);
+    oam_loader::default_fs_layout_changed();
+    if let Err(e) = result {
         let path = existing.shown();
         throw_node_error_dest(scope, "link", &path, &new_path.shown(), &e);
     }
@@ -9767,7 +9782,9 @@ fn op_fs_mkdtemp_sync(
     if !check_fs_as_given(scope, &template, FsAccess::Write) {
         return;
     }
-    match oam_core::mkdtemp(&template) {
+    let result = oam_core::mkdtemp(&template);
+    oam_loader::default_fs_layout_changed();
+    match result {
         Ok(dir) => {
             if let Some(value) = v8::String::new(scope, &dir) {
                 rv.set(value.into());

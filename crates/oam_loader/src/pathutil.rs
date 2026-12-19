@@ -17,14 +17,23 @@ use std::path::{Path, PathBuf};
 /// `oam:`) pass through. A canonicalize failure falls back to the probed
 /// path — the file was just confirmed to exist, so failures here are
 /// transient races, not resolution errors.
+///
+/// Through the thread's default resolver's realpath memo: the same files
+/// resolve many times per run (ESM imports, CJS require, facade loads).
 pub(crate) fn finalize_resolved(path: PathBuf) -> PathBuf {
     if is_virtual(&path) {
         return path;
     }
-    match std::fs::canonicalize(&path) {
-        Ok(real) => strip_verbatim(real),
-        Err(_) => path,
-    }
+    crate::resolver::default_resolver()
+        .canonicalize(&path)
+        .unwrap_or(path)
+}
+
+/// `fs::canonicalize(path)` with the Windows verbatim prefix stripped, or
+/// `None` when the path cannot be canonicalized. The uncached primitive
+/// behind the resolver's realpath memo.
+pub(crate) fn canonicalize_stripped(path: &Path) -> Option<PathBuf> {
+    std::fs::canonicalize(path).ok().map(strip_verbatim)
 }
 
 /// The path node's module loader stats for the absolute candidate `path`:
