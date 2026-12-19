@@ -7,22 +7,32 @@
 # cross-platform directional picture.
 # =============================================================================
 # What it runs, per platform (a failed leg warns and the sweep continues):
-#   local (this box)      cargo run -p xtask -- bench --release --compare
 #   mac-arm64 (tailnet)   scripts/build-platforms-tailnet.sh --mode=bench
 #   linux-x64 (Lima VM)   scripts/build-platforms-mac-linux.sh --mode=bench
 #                         (an x86_64 container under Rosetta in a VM on the
 #                         same Mac, run after the mac leg -- the two do not fit
 #                         in its memory together; includes the Linux-only
 #                         io_uring same-binary A/B -- bench.yml's io-uring-ab
-#                         job). Translated code: its numbers say less about an
-#                         x86_64 machine than the other legs' say about theirs.
+#                         job. Its numbers come from translated code, so they
+#                         say less about an x86_64 machine than the other
+#                         legs' say about theirs. Its preflight, which stops a
+#                         left-running VM, runs before the mac leg.)
+#   local (this box)      cargo run -p xtask -- bench --release --compare
+#                         (run LAST, after both remote legs: it rewrites the
+#                         tracked BENCHMARKS.md + bench/results.json in the
+#                         working tree, and src-sync.sh stamps the tarball it
+#                         sends the remote legs from `git status --porcelain`,
+#                         so a local leg run first would leave every remote
+#                         leg stamping its results <sha>+wip instead of the
+#                         clean commit)
 #
-# Runtime pinning: every leg runs the Node in .node-version (fail-closed) and
-# the Bun in .bun-version (the local leg here via lib/node-pin.sh and
-# lib/bun-pin.sh; the remote legs inside build-remote.sh run_bench). An
-# unavailable pinned Bun drops that column instead of comparing against a
-# different version. BENCH_HARDWARE_CLASS is set for the local leg when unset
-# from a plain CPU + memory string (never a hostname).
+# Runtime pinning: every leg runs the Node in .node-version (fail-closed: a
+# leg whose pin cannot be provisioned is skipped, never compared against a
+# different Node) and the Bun in .bun-version (the local leg here via
+# lib/node-pin.sh and lib/bun-pin.sh; the remote legs inside build-remote.sh
+# run_bench). An unavailable pinned Bun drops that column instead of comparing
+# against a different version. BENCH_HARDWARE_CLASS is set for the local leg
+# when unset from a plain CPU + memory string (never a hostname).
 # Dedicated hosts beat GitHub's noisy shared runners, but treat cross-host
 # numbers as directional, not publication-grade.
 #
@@ -37,7 +47,7 @@
 # Remote host config: same env as the two platform scripts (OAM_MAC_HOST,
 # OAM_MAC_USER, OAM_MAC_KEY, OAM_LIMA_INSTANCE, OAM_KEEP_VM).
 #
-# NOTE: the local leg overwrites the committed BENCHMARKS.md +
+# NOTE: the local leg (run last) overwrites the committed BENCHMARKS.md +
 # bench/results.json in the working tree (that is how the dev-host reference
 # gets refreshed); review the diff before committing.
 # =============================================================================
@@ -97,50 +107,14 @@ local_hardware_class() {
   fi
 }
 
-# --- local leg ------------------------------------------------------------------
-if [ "${OAM_SKIP_LOCAL:-0}" = "1" ]; then
-  warn "OAM_SKIP_LOCAL=1 -- local leg skipped"
-else
-  step "Local leg (bench --release --compare)"
-  # The local leg must compare against the SAME pinned runtimes as the remote
-  # legs. Node is fail-closed (the oracle). Bun is optional: if the pin cannot
-  # be provisioned, warn, strip any host bun from PATH (the bench harness bails
-  # on a version mismatch) and run without the bun column.
-  # shellcheck source=lib/node-pin.sh
-  . "$SCRIPT_DIR/lib/node-pin.sh"
-  node_pin_use "$REPO_DIR" \
-    || { echo "bench-platforms: could not put the pinned Node (.node-version) first on PATH -- reason above" >&2; exit 1; }
-  ok "local node: $(node --version) at $(command -v node)"
-  if [ -f "$SCRIPT_DIR/lib/bun-pin.sh" ]; then
-    # shellcheck source=lib/bun-pin.sh
-    . "$SCRIPT_DIR/lib/bun-pin.sh"
-    if bun_pin_use "$REPO_DIR"; then
-      ok "local bun: $(bun --version) at $(command -v bun)"
-    else
-      warn "pinned Bun (.bun-version) unavailable (reason above) -- bun column dropped"
-      bun_pin_strip_host \
-        || warn "a host bun still resolves after stripping PATH -- the bench harness may bail on the bun version mismatch"
-    fi
-  else
-    warn "scripts/lib/bun-pin.sh is missing -- bun column dropped"
-  fi
-  if [ -z "${BENCH_HARDWARE_CLASS+x}" ]; then
-    export BENCH_HARDWARE_CLASS="$(local_hardware_class)"
-    ok "BENCH_HARDWARE_CLASS=$BENCH_HARDWARE_CLASS (detected)"
-  fi
-  node --version >&2 2>/dev/null || warn "node not on PATH -- comparison columns will be thin"
-  bun --version >&2 2>/dev/null || warn "bun not on PATH -- bun column dropped"
-  if cargo run -p xtask -- bench --release --compare >&2; then
-    mkdir -p "$STAGE_DIR/local"
-    cp BENCHMARKS.md bench/results.json "$STAGE_DIR/local/" 2>/dev/null \
-      || warn "some local bench outputs missing"
-    ok "local leg done"
-  else
-    warn "local bench failed (sweep continues without it)"
-  fi
-fi
-
 # --- remote legs (advisory: warn-and-continue on failure) -------------------------
+# Both remote legs run BEFORE the local leg (below): each one syncs the source
+# tarball, and src-sync.sh derives its commit stamp from `git status
+# --porcelain`. The local leg rewrites the tracked BENCHMARKS.md +
+# bench/results.json, so running it first would make the tarball stamp carry
+# the +wip suffix and every remote leg would record <sha>+wip instead of the
+# clean commit.
+#
 # A linux-leg VM left running would hold the build Mac's memory through the
 # mac leg. The linux leg's preflight stops one it finds Running with no live
 # lock, as release-local does before its mac legs. A VM an earlier run left
@@ -181,6 +155,61 @@ else
       || warn "linux leg exited 0 but handed back no linux-x64 dir under '${LINUX_ART}' (sweep continues without it)"
   else
     warn "linux leg failed (sweep continues without it)"
+  fi
+fi
+
+# --- local leg --------------------------------------------------------------------
+# Last, not first: see the note at the top of the remote legs. This leg
+# rewrites the tracked BENCHMARKS.md + bench/results.json, which leaves the
+# working tree dirty and would turn the tarball's commit stamp into <sha>+wip
+# for any remote leg that synced after it.
+if [ "${OAM_SKIP_LOCAL:-0}" = "1" ]; then
+  warn "OAM_SKIP_LOCAL=1 -- local leg skipped"
+else
+  step "Local leg (bench --release --compare)"
+  # The local leg must compare against the SAME pinned runtimes as the remote
+  # legs. Node is fail-closed (the oracle). Bun is optional: if the pin cannot
+  # be provisioned, warn, strip any host bun from PATH (the bench harness bails
+  # on a version mismatch) and run without the bun column.
+  # shellcheck source=lib/node-pin.sh
+  . "$SCRIPT_DIR/lib/node-pin.sh"
+  # The local leg is advisory like the remote ones: a pin that cannot be
+  # provisioned skips the leg with a warning (never `exit 1`), so the remote
+  # results already staged stay reachable through the LAST-stdout-line stage
+  # dir contract at the bottom of this script. Running the comparison against
+  # an unpinned Node is what the pin exists to refuse, so the leg does not
+  # fall back to the host's node.
+  if ! node_pin_use "$REPO_DIR"; then
+    warn "could not put the pinned Node (.node-version) first on PATH (reason above) -- local leg skipped"
+  else
+    ok "local node: $(node --version) at $(command -v node)"
+    if [ -f "$SCRIPT_DIR/lib/bun-pin.sh" ]; then
+      # shellcheck source=lib/bun-pin.sh
+      . "$SCRIPT_DIR/lib/bun-pin.sh"
+      if bun_pin_use "$REPO_DIR"; then
+        ok "local bun: $(bun --version) at $(command -v bun)"
+      else
+        warn "pinned Bun (.bun-version) unavailable (reason above) -- bun column dropped"
+        bun_pin_strip_host \
+          || warn "a host bun still resolves after stripping PATH -- the bench harness may bail on the bun version mismatch"
+      fi
+    else
+      warn "scripts/lib/bun-pin.sh is missing -- bun column dropped"
+    fi
+    if [ -z "${BENCH_HARDWARE_CLASS+x}" ]; then
+      export BENCH_HARDWARE_CLASS="$(local_hardware_class)"
+      ok "BENCH_HARDWARE_CLASS=$BENCH_HARDWARE_CLASS (detected)"
+    fi
+    node --version >&2 2>/dev/null || warn "node not on PATH -- comparison columns will be thin"
+    bun --version >&2 2>/dev/null || warn "bun not on PATH -- bun column dropped"
+    if cargo run -p xtask -- bench --release --compare >&2; then
+      mkdir -p "$STAGE_DIR/local"
+      cp BENCHMARKS.md bench/results.json "$STAGE_DIR/local/" 2>/dev/null \
+        || warn "some local bench outputs missing"
+      ok "local leg done"
+    else
+      warn "local bench failed (sweep continues without it)"
+    fi
   fi
 fi
 
