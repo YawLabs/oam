@@ -3702,7 +3702,14 @@ not streamed. Pinned against Node by `fetch_streams_a_readable_stream_or_async_i
   measure 0 -- so since 0.19.1 the pool also learns (#312), for http and https alike: an
   origin found, at the next request, to have closed a connection within 250 ms of answering
   on it is, for the next 60 s,
-  not handed a connection parked less than 250 ms ago. Such a request dials, and of the
+  not handed a connection parked less than 250 ms ago. A marked origin is also never
+  *proven*; an unmarked origin is proven once two parked connections in a row are found still
+  open 250 ms (`SETTLE`) after parking -- the idle survival is the evidence, never a response
+  head, since an origin that answers and closes still answers a reuse that beats its FIN --
+  and a proven origin then skips the `FRESH_GATE` wait for requests that may be resent
+  (`GET`, `HEAD`, `PUT`, `DELETE`, `OPTIONS`, `TRACE`), while a `POST` pays the gate whatever
+  its origin has proven. Proofs go with the pool's marks on `agent.destroy()` and are pruned
+  with the idle entries by the reaper. A request to a marked origin dials, and of the
   connections those requests leave one is parked and the rest are closed; a connection that
   has sat idle longer is reused as before, and an origin never seen to do it is not
   affected. The cost is a connection per closely-following request to a marked origin,

@@ -15539,9 +15539,9 @@ process.exit(0);
 /// hop can be written into the close the server's `end()` is sending --
 /// measured at 7-59 of 1,000 hops read twice, gate off (node reads every hop
 /// once). Each fetch's `/redir` request arrives exactly once, hard. The gate
-/// (`pool::reuse_h1`'s 1 ms FRESH_GATE) is a timing heuristic, not a
-/// guarantee: a FIN that lands after the wait still doubles the hop, about
-/// one hop in 2,000 on an idle box. So the run is the issue's own 1,000 hops
+/// (`pool::reuse_h1`'s 250 us yield-based `FRESH_GATE`) is a timing
+/// heuristic, not a guarantee: a FIN that lands after the wait still doubles
+/// the hop, about one hop in 2,000 on an idle box. So the run is the issue's own 1,000 hops
 /// and the `/final` doubles are tolerated at <= 3 -- the same race the POST
 /// test above allows 2 per 400 for. At ~0.5 doubles per 1,000 gate on, 4 or
 /// more is a 0.2% flake; at the gate-off floor of 7 per 1,000, 3 or fewer is
@@ -15630,16 +15630,16 @@ process.exit(0);
         "every 302 request arrived exactly once:\n{stdout}"
     );
     // final_max is a diagnostic only (a 2 is one doubled hop; the gate is a
-    // heuristic); the count of doubled hops is what the tolerance is on.
+    // timing heuristic); the count of doubled hops is what the tolerance is on.
     let final_max = num("final_max=");
     let final_doubles = num("final_doubles=");
     println!("final_max={final_max} final_doubles={final_doubles}");
     assert!(
         final_doubles <= 3,
         "{final_doubles}/1000 GET + 302 hops on the connection the 302 came on arrived twice \
-         (tolerance 3 -- the pool::reuse_h1 freshness wait is a 1 ms heuristic and can lose \
-         the race to an in-flight FIN, writing the hop into the close and resending it; \
-         gate off measured 7-59 per 1,000):\n{stdout}"
+         (tolerance 3 -- the pool::reuse_h1 freshness wait is a 250 us yield-based \
+         heuristic and can lose the race to an in-flight FIN, writing the hop into the \
+         close and resending it; gate off measured 7-59 per 1,000):\n{stdout}"
     );
 }
 
@@ -15655,7 +15655,7 @@ process.exit(0);
 /// to hyper, and the dispatcher closes the sender on that -- the close
 /// arrives through rustls as EOF (close_notify), not as a kernel FIN, and
 /// later: a turn or more of the server's event loop after the answer, which
-/// the gate's 1 ms window does not cover. The contract here is the two
+/// the gate's 250 us window does not cover. The contract here is the two
 /// plain-TCP tests' above, tightened where correctness demands and loosened
 /// where oam is documented to diverge (entry 38): the `POST` +
 /// `200`-then-FIN row at >= 398 of 400 -- every POST read exactly once, a
