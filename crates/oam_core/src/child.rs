@@ -151,10 +151,16 @@ pub fn stdio_pipe_all() -> StdioSpec {
 ///
 /// `detached` is node's option: on Windows it adds libuv's
 /// `DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP` and keeps the child OUT of
-/// the kill-on-close job (job_win.rs) every other child is placed in. It is
-/// not yet honored on POSIX, where node `setsid()`s the child: a `detached`
-/// child here stays in oam's session and process group, so a terminal's
-/// Ctrl+C (SIGINT) and hangup (SIGHUP) still reach it as they reach oam.
+/// the kill-on-close job (job_win.rs) every other child is placed in. On
+/// POSIX the child leads its own process group (`process_group(0)`), so the
+/// terminal signals the kernel sends oam's process group -- Ctrl+C (`SIGINT`)
+/// and its hangup `SIGHUP` -- do not reach it (measured in a pty: an
+/// own-pgroup child outlives the session leader; a same-group control gets
+/// `SIGHUP`). It does NOT start a new session (`setsid`), which needs a
+/// pre_exec unsafe hook the unsafe-budget gate requires a reviewed bump for;
+/// so a signal sent to the child by pid still reaches it, and a detached child
+/// that keeps the terminal (`stdio: 'inherit'`) is a background process group
+/// of the same session -- a tty read stops it with SIGTTIN.
 ///
 /// `windows_hide` is node's `windowsHide`, applied as libuv's `uv_spawn`
 /// applies it: it decides `CREATE_NO_WINDOW` (see `windows_creation_flags`),
@@ -245,7 +251,16 @@ pub fn spawn_child(
             // tokio's Command::arg0 is inherent on Unix (no CommandExt needed).
             cmd.arg0(argv0);
         }
-        let _ = (detached, windows_hide);
+        let _ = windows_hide;
+    }
+    // A detached child leads its own process group, as oam's tsgo daemon does
+    // (`oam_ts/src/daemon.rs`): terminal signals sent to the parent's group
+    // (Ctrl+C's SIGINT) do not reach it. A full new session (`setsid`) would
+    // need a `pre_exec` unsafe hook, which the unsafe-budget gate requires a
+    // reviewed ceiling bump for; the process group is the safe API's half.
+    #[cfg(unix)]
+    if detached {
+        cmd.process_group(0);
     }
 
     let child = cmd.spawn().map_err(|e| spawn_failure_json(&e))?;
@@ -836,7 +851,13 @@ pub fn spawn_sync(
             use std::os::unix::process::CommandExt;
             cmd.arg0(argv0);
         }
-        let _ = (detached, windows_hide);
+        let _ = windows_hide;
+    }
+    // As in `spawn_child`: a detached child leads its own process group.
+    #[cfg(unix)]
+    if detached {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
     }
 
     if let Some(cwd) = cwd {
