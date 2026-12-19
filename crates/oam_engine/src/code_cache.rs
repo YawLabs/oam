@@ -796,17 +796,22 @@ const BLOB_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 /// as `OAM_MAX_BODY_BYTES`.
 const BLOB_TOTAL_MAX_BYTES: u64 = 512 * 1024 * 1024;
 
+/// The cap a raw `OAM_CODE_CACHE_MAX_BYTES` value means: a positive whole
+/// number of bytes after trimming, and the default for anything else (unset,
+/// empty, `0`, negative, non-numeric). Split out from [`blob_total_cap`] so
+/// the parsing is unit-tested without touching the process environment (which
+/// the `OnceLock` would read only once).
+fn parse_total_cap(raw: Option<&str>) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(BLOB_TOTAL_MAX_BYTES)
+}
+
 /// The total-size cap a sweep enforces, from `OAM_CODE_CACHE_MAX_BYTES`
 /// (see [`BLOB_TOTAL_MAX_BYTES`]). Read once: the env is fixed for a run.
 fn blob_total_cap() -> u64 {
     static CAP: OnceLock<u64> = OnceLock::new();
-    *CAP.get_or_init(|| {
-        std::env::var("OAM_CODE_CACHE_MAX_BYTES")
-            .ok()
-            .and_then(|raw| raw.trim().parse::<u64>().ok())
-            .filter(|&n| n > 0)
-            .unwrap_or(BLOB_TOTAL_MAX_BYTES)
-    })
+    *CAP.get_or_init(|| parse_total_cap(std::env::var("OAM_CODE_CACHE_MAX_BYTES").ok().as_deref()))
 }
 
 /// Opportunistic eviction. At most once per process for each cache root, and
@@ -1461,6 +1466,71 @@ mod tests {
         assert!(shard.join("c.v8c").exists());
         // Under the cap nothing more is removed on the next sweep.
         assert_eq!(sweep_capped(&root, now, 250), SweepReport::default());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// `OAM_CODE_CACHE_MAX_BYTES` parsing: a positive whole number of bytes
+    /// after trimming; anything else (unset, empty, `0`, negative, words)
+    /// keeps the default, so a typo cannot turn the cap off.
+    #[test]
+    fn parse_total_cap_keeps_the_default_for_bad_values() {
+        assert_eq!(parse_total_cap(Some("1048576")), 1_048_576);
+        assert_eq!(parse_total_cap(Some("  2048\t")), 2048);
+        for bad in [
+            None,
+            Some(""),
+            Some("   "),
+            Some("0"),
+            Some("-1"),
+            Some("abc"),
+            Some("1.5"),
+        ] {
+            assert_eq!(
+                parse_total_cap(bad),
+                BLOB_TOTAL_MAX_BYTES,
+                "expected default for {bad:?}"
+            );
+        }
+    }
+
+    /// The cap pass runs after the age pass and only counts the survivors: a
+    /// blob the age rule already removed frees its bytes and cannot push the
+    /// cap to delete a fresh one. Across shard directories the oldest-written
+    /// goes first regardless of which shard was read first.
+    #[test]
+    fn sweep_cap_counts_only_age_survivors_across_shards() {
+        let root = scratch("sweep-cap-shards");
+        let (s1, s2) = (root.join("aa"), root.join("bb"));
+        std::fs::create_dir_all(&s1).unwrap();
+        std::fs::create_dir_all(&s2).unwrap();
+        let now = SystemTime::now();
+        let blob = |path: &Path, age: Duration| {
+            std::fs::write(path, vec![b'x'; 100]).unwrap();
+            let f = std::fs::File::options().write(true).open(path).unwrap();
+            f.set_modified(now - age).unwrap();
+        };
+        // Two old blobs (age pass removes them) totaling 200 bytes, and two
+        // fresh ones of 100 each in different shards (10h and 5h old).
+        blob(&s1.join("old1.v8c"), BLOB_MAX_AGE + Duration::from_secs(60));
+        blob(&s2.join("old2.v8c"), BLOB_MAX_AGE + Duration::from_secs(60));
+        blob(&s1.join("a.v8c"), Duration::from_secs(10 * 3600));
+        blob(&s2.join("z.v8c"), Duration::from_secs(5 * 3600));
+        // Cap 150: survivors total 200. Only the old ones were age-removed, so
+        // the cap must remove just the older survivor (a.v8c), not both.
+        let report = sweep_capped(&root, now, 150);
+        assert_eq!(
+            report,
+            SweepReport {
+                tmp_files: 0,
+                blobs: 3, // 2 by age + 1 by cap
+                seed_tombstones: 0,
+                capped_blobs: 1
+            }
+        );
+        assert!(!s1.join("old1.v8c").exists());
+        assert!(!s2.join("old2.v8c").exists());
+        assert!(!s1.join("a.v8c").exists(), "older survivor goes first");
+        assert!(s2.join("z.v8c").exists(), "newest survivor is kept");
         let _ = std::fs::remove_dir_all(&root);
     }
 

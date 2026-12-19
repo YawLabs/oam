@@ -35118,6 +35118,181 @@ t0 = Date.now();
     );
 }
 
+/// A piped child still holds the loop after `child.unref()` -- its stdio
+/// reads hold it, as they do on node (measured on v26.15.1: `'ignore'` exits
+/// at once, `'pipe'` still waits). The read ops are deliberately NOT filed
+/// under `HandleKey::Child`; this pins that they keep their own ref-ness.
+#[test]
+fn child_unref_with_piped_stdio_still_holds_the_loop() {
+    let sleeper = write_temp(
+        "child_unref_pipe_sleeper.mjs",
+        "setTimeout(() => {}, 1200);\n",
+    );
+    let file = write_temp(
+        "child_unref_pipe.mjs",
+        &format!(
+            r#"
+import {{ spawn }} from 'node:child_process';
+let t0 = 0;
+process.on('exit', (code) => console.log('exit=' + code + ' after=' + (Date.now() - t0)));
+const child = spawn(process.execPath, ['run', '--no-check', {sleeper:?}], {{ stdio: 'pipe' }});
+child.stdout.resume();
+child.stderr.resume();
+child.unref();
+t0 = Date.now();
+"#,
+            sleeper = sleeper.to_str().unwrap()
+        ),
+    );
+    let (status, stdout, stderr) = oam_bounded(
+        &["run", file.to_str().unwrap(), "--no-check"],
+        std::time::Duration::from_secs(20),
+    );
+    let status = status.unwrap_or_else(|| {
+        panic!(
+            "still alive at 20s: a piped unref'd child did not hold the loop\nstdout: {stdout}\nstderr: {stderr}"
+        )
+    });
+    assert!(
+        status.success(),
+        "exit {status}\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    let after = exit_after_ms(&stdout);
+    assert!(
+        after >= 900,
+        "exited {after}ms after unref(): piped stdio should still hold the loop (node parity)\nstdout: {stdout}"
+    );
+}
+
+/// `child.unref()` before the child's handle exists (an ipc slot binds the
+/// channel asynchronously, so the handle lands a tick later): the flag must be
+/// applied when the handle arrives (`_flushPendingRef`). Observable: after
+/// `disconnect()` releases the ipc listener, the parent exits at once instead
+/// of waiting for the child.
+#[test]
+fn child_unref_before_the_ipc_handle_lands_releases_the_loop() {
+    let sleeper = write_temp(
+        "child_unref_ipc_sleeper.mjs",
+        "setTimeout(() => {}, 4000);\n",
+    );
+    let file = write_temp(
+        "child_unref_ipc.mjs",
+        &format!(
+            r#"
+import {{ spawn }} from 'node:child_process';
+let t0 = 0;
+process.on('exit', (code) => console.log('exit=' + code + ' after=' + (Date.now() - t0)));
+const child = spawn(process.execPath, ['run', '--no-check', {sleeper:?}], {{ stdio: ['ignore', 'ignore', 'ignore', 'ipc'] }});
+child.unref();
+child.disconnect();
+t0 = Date.now();
+"#,
+            sleeper = sleeper.to_str().unwrap()
+        ),
+    );
+    let (status, stdout, stderr) = oam_bounded(
+        &["run", file.to_str().unwrap(), "--no-check"],
+        std::time::Duration::from_secs(20),
+    );
+    let status = status.unwrap_or_else(|| {
+        panic!(
+            "still alive at 20s: an unref'd ipc child held the loop after disconnect()\nstdout: {stdout}\nstderr: {stderr}"
+        )
+    });
+    assert!(
+        status.success(),
+        "exit {status}\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    let after = exit_after_ms(&stdout);
+    assert!(
+        after < 1500,
+        "exited {after}ms after unref()+disconnect(): the loop was held\nstdout: {stdout}"
+    );
+}
+
+/// A child routed through the raw extra-fd/argv0 registry (`spawnExtra`)
+/// shares `HandleKey::Child` with the plain registry: `unref()` must release
+/// its wait too. A 4-entry stdio array routes to that registry on
+/// win32/unix; slot 4 is 'ignore' so no extra stream holds the loop.
+#[test]
+fn child_unref_releases_the_extra_fd_registry() {
+    let sleeper = write_temp(
+        "child_unref_extra_sleeper.mjs",
+        "setTimeout(() => {}, 4000);\n",
+    );
+    let file = write_temp(
+        "child_unref_extra.mjs",
+        &format!(
+            r#"
+import {{ spawn }} from 'node:child_process';
+let t0 = 0;
+process.on('exit', (code) => console.log('exit=' + code + ' after=' + (Date.now() - t0)));
+const child = spawn(process.execPath, ['run', '--no-check', {sleeper:?}], {{ detached: true, stdio: ['ignore', 'ignore', 'ignore', 'ignore'] }});
+child.unref();
+t0 = Date.now();
+"#,
+            sleeper = sleeper.to_str().unwrap()
+        ),
+    );
+    let (status, stdout, stderr) = oam_bounded(
+        &["run", file.to_str().unwrap(), "--no-check"],
+        std::time::Duration::from_secs(20),
+    );
+    let status = status.unwrap_or_else(|| {
+        panic!(
+            "still alive at 20s: an unref'd extra-fd child held the loop\nstdout: {stdout}\nstderr: {stderr}"
+        )
+    });
+    assert!(
+        status.success(),
+        "exit {status}\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    let after = exit_after_ms(&stdout);
+    assert!(
+        after < 1500,
+        "exited {after}ms after unref(): the extra-fd registry's wait held the loop\nstdout: {stdout}"
+    );
+}
+
+/// `child.ref()` / `child.unref()` return `undefined` (node's
+/// ChildProcess#ref/#unref end with `if (this._handle) this._handle.ref();`,
+/// no return value -- measured on v26.15.1), and a settled child's ref/unref
+/// is a no-op rather than re-inserting a handle key `spawnForget` dropped.
+#[test]
+fn child_ref_and_unref_return_undefined_and_ignore_a_settled_child() {
+    let file = write_temp(
+        "child_ref_return.mjs",
+        r#"
+import { spawn } from 'node:child_process';
+const c = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 200)'], { stdio: 'ignore' });
+console.log('unref_rc=' + (c.unref() === undefined) + ' ref_rc=' + (c.ref() === undefined));
+c.on('exit', () => {
+  let after;
+  try { after = (c.unref() === undefined) && (c.ref() === undefined) ? 'ok' : 'bad'; }
+  catch (e) { after = 'threw ' + (e.code || e.message); }
+  console.log('after_exit=' + after);
+});
+"#,
+    );
+    let mut cmd = oam_command(&["run", file.to_str().unwrap(), "--no-check"]);
+    let out = bounded_output(&mut cmd);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "exit {}\nstderr: {stderr}",
+        out.status
+    );
+    assert!(
+        stdout.contains("unref_rc=true ref_rc=true"),
+        "ref/unref must return undefined: {stdout}"
+    );
+    assert!(
+        stdout.contains("after_exit=ok"),
+        "ref/unref after exit must be a harmless no-op: {stdout}"
+    );
+}
+
 // #140 parity: net.connect({ timeout }) must arm the idle timer at
 // construction (createConnection wires options.timeout to setTimeout), where
 // the existing coverage only drives the setTimeout() method. A connection
@@ -35211,6 +35386,49 @@ server.listen(0, '127.0.0.1', () => {
 // server.unref() lets the process exit with the server still listening
 // (node), whether called before listen() -- remembered and applied once
 // bound -- or after.
+#[cfg(unix)] // the detached process group (`process_group(0)`) is a unix branch
+#[test]
+fn detached_child_leads_its_own_process_group() {
+    // The child prints its own process group id (`ps -o pgid=`) and the
+    // parent's; on node with `detached: true` the child's differs from the
+    // parent's (setsid/process_group(0)). Skip if `ps` cannot answer, rather
+    // than passing on a probe that saw nothing.
+    let out = bounded_output(std::process::Command::new("ps").args(["-o", "pgid=", "-p", "1"]));
+    if !out.status.success() {
+        eprintln!("skipping detached_child_leads_its_own_process_group: ps unavailable");
+        return;
+    }
+    let file = write_temp(
+        "detached_pgid.mjs",
+        r#"
+import { spawn } from 'node:child_process';
+import { execFileSync } from 'node:child_process';
+const pgidOf = (pid) => execFileSync('ps', ['-o', 'pgid=', '-p', String(pid)], { encoding: 'utf8' }).trim();
+const child = spawn(process.execPath, ['-e', 'console.log(process.pid); setTimeout(()=>{}, 4000)'], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+child.stdout.once('data', (d) => {
+  const childPid = Number(String(d).trim());
+  const parentPgid = pgidOf(process.pid);
+  const childPgid = pgidOf(childPid);
+  console.log('parent_pgid=' + parentPgid + ' child_pgid=' + childPgid + ' differs=' + (parentPgid !== childPgid));
+  child.kill();
+});
+"#,
+    );
+    let mut cmd = oam_command(&["run", file.to_str().unwrap(), "--no-check"]);
+    let out = bounded_output(&mut cmd);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "exit {}\nstderr: {stderr}",
+        out.status
+    );
+    assert!(
+        stdout.contains("differs=true"),
+        "detached child must lead its own process group (node parity): {stdout}\nstderr: {stderr}"
+    );
+}
+
 #[test]
 fn net_server_unref_releases_the_event_loop() {
     let file = write_temp(

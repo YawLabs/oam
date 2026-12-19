@@ -48223,7 +48223,12 @@
         } else {
           // No peer yet. The listener stays up until 'exit' so a child that
           // connects later is answered -- it is sent what was queued and then
-          // closed (below) -- rather than refused.
+          // closed (below) -- rather than refused. Unref it, though: a
+          // disconnected channel must not hold the loop open (node's exits at
+          // once after `child.unref(); child.disconnect()`; without this the
+          // accept loop pinned the parent until the child exited, measured
+          // 4060ms vs node's 25ms).
+          ipcServer.unref();
           emitDisconnect();
         }
       };
