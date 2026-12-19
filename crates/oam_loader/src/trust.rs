@@ -175,33 +175,59 @@ fn load_local_with(project_dir: &Path, strict_scripts: bool) -> TrustConfig {
 }
 
 fn read_config(path: &Path, strict_scripts: bool) -> Option<TrustConfig> {
-    let content = std::fs::read_to_string(path).ok()?;
+    let content = match std::fs::read_to_string(path) {
+        Ok(content) => content,
+        // A path that is not there is the ordinary case for the optional
+        // global and project-local files: an empty trust list, nothing to say.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(e) => {
+            // Something IS at the path but cannot be read (a directory, a file
+            // without read permission): the same skipped-scripts condition as
+            // a malformed file -- OAM-PKG0007, an error under strict mode --
+            // instead of silently treating a misconfigured path as trusting
+            // nothing.
+            queue_pkg0007(
+                strict_scripts,
+                format!(
+                    "trust config at {} could not be read ({e}); treating it as empty, so no lifecycle script is trusted through it",
+                    path.display()
+                ),
+            );
+            return None;
+        }
+    };
     match serde_json::from_str(&content) {
         Ok(cfg) => Some(cfg),
         Err(e) => {
-            // A malformed trust file is a skipped-scripts condition
-            // (OAM-PKG0007), so strict mode makes it an error -- the CLI
-            // fails the command on any error among the drained warnings.
-            let (severity, note) = if strict_scripts {
-                (oam_diagnostics::Severity::Error, STRICT_SCRIPTS_NOTE)
-            } else {
-                (oam_diagnostics::Severity::Warning, "")
-            };
-            // Queued, not printed: the loader never writes to stderr itself
-            // (warnings.rs), so `oam install --json` stays JSONL. The CLI
-            // drains the queue through its diagnostic renderer.
-            crate::warnings::push(oam_diagnostics::Diagnostic::new(
-                "OAM-PKG0007",
-                severity,
-                oam_diagnostics::Origin::Install,
+            queue_pkg0007(
+                strict_scripts,
                 format!(
-                    "trust config at {} is malformed ({e}); treating it as empty, so no lifecycle script is trusted through it{note}",
+                    "trust config at {} is malformed ({e}); treating it as empty, so no lifecycle script is trusted through it",
                     path.display()
                 ),
-            ));
+            );
             None
         }
     }
+}
+
+/// A skipped-scripts condition (`OAM-PKG0007`): a warning normally, an error
+/// under strict mode -- the CLI fails the command on any error among the
+/// drained warnings. Queued, not printed: the loader never writes to stderr
+/// itself (warnings.rs), so `oam install --json` stays JSONL. The CLI drains
+/// the queue through its diagnostic renderer.
+fn queue_pkg0007(strict_scripts: bool, message: String) {
+    let (severity, note) = if strict_scripts {
+        (oam_diagnostics::Severity::Error, STRICT_SCRIPTS_NOTE)
+    } else {
+        (oam_diagnostics::Severity::Warning, "")
+    };
+    crate::warnings::push(oam_diagnostics::Diagnostic::new(
+        "OAM-PKG0007",
+        severity,
+        oam_diagnostics::Origin::Install,
+        format!("{message}{note}"),
+    ));
 }
 
 fn save_config(config: &TrustConfig, path: &Path) -> std::io::Result<()> {
@@ -400,6 +426,7 @@ mod tests {
         let opts = crate::install::InstallOptions {
             allow_scripts: vec![" esbuild , @scope/pkg ".to_string(), "other".to_string()],
             strict_scripts: false,
+            strict_scripts_from_env: false,
         };
         assert_eq!(
             opts.allow_script_names(),
@@ -408,7 +435,59 @@ mod tests {
         let empty = crate::install::InstallOptions {
             allow_scripts: vec![" , ".to_string()],
             strict_scripts: false,
+            strict_scripts_from_env: false,
         };
         assert!(empty.allow_script_names().is_empty());
+    }
+
+    /// A trust path that exists but cannot be read (here a directory) is the
+    /// same skipped-scripts condition as a malformed file: OAM-PKG0007, a
+    /// warning normally and an error under strict mode -- never silent.
+    #[test]
+    fn unreadable_trust_path_is_a_warning_or_an_error_under_strict() {
+        let _serial = crate::warnings::test_serial();
+        let dir = std::env::temp_dir().join(format!(
+            "oam-trust-unreadable-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        // A directory named trust.json: read_to_string fails with something
+        // other than NotFound on every platform.
+        let path = dir.join("trust.json");
+        std::fs::create_dir_all(&path).unwrap();
+
+        let _ = crate::warnings::take_warnings();
+        assert!(read_config(&path, false).is_none());
+        let warnings = crate::warnings::take_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, "OAM-PKG0007");
+        assert_eq!(warnings[0].severity, oam_diagnostics::Severity::Warning);
+        assert!(
+            warnings[0].message.contains("could not be read"),
+            "{}",
+            warnings[0].message
+        );
+        assert!(!warnings[0].message.contains("strict mode"));
+
+        assert!(read_config(&path, true).is_none());
+        let errors = crate::warnings::take_warnings();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].code, "OAM-PKG0007");
+        assert_eq!(errors[0].severity, oam_diagnostics::Severity::Error);
+        assert!(
+            errors[0].message.contains("strict mode is on"),
+            "{}",
+            errors[0].message
+        );
+
+        // A path that is simply absent stays silent (the optional files).
+        let missing = dir.join("nope.json");
+        let _ = crate::warnings::take_warnings();
+        assert!(read_config(&missing, true).is_none());
+        assert!(crate::warnings::take_warnings().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -42064,6 +42064,7 @@ fn install_strict_scripts_fails_on_skipped_scripts() {
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_oam"));
     cmd.suite_env()
         .env_remove("OAM_IGNORE_SCRIPTS")
+        .env_remove("OAM_TRUST_FILE")
         .env("OAM_STRICT_SCRIPTS", "1")
         .args(["install"])
         .current_dir(&dir)
@@ -42094,6 +42095,7 @@ fn install_strict_scripts_fails_on_skipped_scripts() {
     std::fs::write(dir.join(".oam/trust.json"), r#"{"packages":["fake-pkg"]}"#).unwrap();
     let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_oam"));
     cmd.suite_env()
+        .env_remove("OAM_TRUST_FILE")
         .env("OAM_IGNORE_SCRIPTS", "1")
         .env("OAM_STRICT_SCRIPTS", "1")
         .args(["install"])
@@ -42147,6 +42149,61 @@ fn install_strict_scripts_fails_on_malformed_trust_file() {
     );
     assert!(stderr.contains("OAM-PKG0007"), "{stderr}");
     assert!(stderr.contains("strict mode is on"), "{stderr}");
+}
+
+#[test]
+fn remove_ignores_oam_strict_scripts() {
+    // `oam remove` writes the manifest and lockfile before it reconciles, so
+    // a skipped script on a surviving package must not turn the completed
+    // removal into a non-zero exit: OAM_STRICT_SCRIPTS gates install/add/update
+    // only. The removed package is gone and the surviving untrusted one still
+    // draws its ordinary OAM-PKG0007 warning (no strict note, exit 0).
+    let dir = lifecycle_fixture("remove-strict", &["keep-pkg", "drop-pkg"]);
+    let pj = dir.join("package.json");
+    std::fs::write(
+        &pj,
+        r#"{"name":"remove-strict","version":"1.0.0","dependencies":{"keep-pkg":"1.0.0","drop-pkg":"1.0.0"}}"#,
+    )
+    .unwrap();
+    let lock_path = dir.join("package-lock.json");
+    let lock = std::fs::read_to_string(&lock_path).unwrap();
+    // lifecycle_fixture writes the root entry compactly (no spaces); the
+    // root must name both dependencies or the reify prunes them as
+    // unreachable.
+    let lock = lock.replacen(
+        r#""":{"name":"remove-strict","version":"1.0.0"}"#,
+        r#""":{"name":"remove-strict","version":"1.0.0","dependencies":{"keep-pkg":"1.0.0","drop-pkg":"1.0.0"}}"#,
+        1,
+    );
+    std::fs::write(&lock_path, lock).unwrap();
+
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_oam"));
+    cmd.suite_env()
+        .env_remove("OAM_IGNORE_SCRIPTS")
+        .env_remove("OAM_TRUST_FILE")
+        .env("OAM_STRICT_SCRIPTS", "1")
+        .args(["remove", "drop-pkg"])
+        .current_dir(&dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"));
+    let out = cmd.output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "remove must not fail after writing the removal; stderr: {stderr}"
+    );
+    let manifest_after = std::fs::read_to_string(&pj).unwrap();
+    assert!(
+        !manifest_after.contains("drop-pkg") && manifest_after.contains("keep-pkg"),
+        "package.json should have lost only drop-pkg: {manifest_after}"
+    );
+    assert!(
+        stderr.contains("OAM-PKG0007"),
+        "the surviving untrusted package still warns; stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("strict mode is on"),
+        "strict env must not apply to remove; stderr: {stderr}"
+    );
 }
 
 #[test]
@@ -53229,6 +53286,34 @@ fn node_flags_source_maps_timeout_argv_and_binding_deprecation() {
     assert_eq!(
         run(&[allowed.to_str().unwrap()], None),
         "true true true true"
+    );
+
+    // process.execArgv lists argv's flags in the order given and as spelled,
+    // as node does -- not in oam's field-bucket order (measured on v26.15.1:
+    // ["--trace-deprecation","--no-warnings","--trace-warnings"] and
+    // ["--title","foo","--max-http-header-size","32768"]).
+    assert_eq!(
+        run(
+            &[
+                "--trace-deprecation",
+                "--no-warnings",
+                "--trace-warnings",
+                path
+            ],
+            None
+        ),
+        r#"["--trace-deprecation","--no-warnings","--trace-warnings"]"#
+    );
+    assert_eq!(
+        run(
+            &["--title", "foo", "--max-http-header-size", "32768", path],
+            None
+        ),
+        r#"["--title","foo","--max-http-header-size","32768"]"#
+    );
+    assert_eq!(
+        run(&["--tls-max-v1.3", "--tls-min-v1.0", path], None),
+        r#"["--tls-max-v1.3","--tls-min-v1.0"]"#
     );
 }
 
