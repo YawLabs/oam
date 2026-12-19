@@ -10216,17 +10216,53 @@ BP_UB_BODY="$(awk '/^use_pinned_bun\(\) \{/ {on = 1; next} on && /^}/ {exit} on 
 if grep -q 'bun_pin_strip_host' <<<"$BP_UB_BODY" && grep -q 'bun column is dropped' <<<"$BP_UB_BODY"; then pass
 else fail "use_pinned_bun body: $BP_UB_BODY"; fi
 
-it "bench-platforms.sh local leg pins node (fail-closed) and bun (warn and continue), and sets BENCH_HARDWARE_CLASS"
+it "bench-platforms.sh local leg pins node (leg skipped, never exit 1, when unavailable) and bun (warn and continue), and sets BENCH_HARDWARE_CLASS"
 BP_BP="$(sed 's/^[[:space:]]*#.*//' scripts/bench-platforms.sh)"
-BP_NODE_LINE="$(grep -n '^[[:space:]]*node_pin_use "\$REPO_DIR"' <<<"$BP_BP" | head -1 | cut -d: -f1)"
+BP_NODE_LINE="$(grep -n '^[[:space:]]*if ! node_pin_use "\$REPO_DIR"' <<<"$BP_BP" | head -1 | cut -d: -f1)"
 BP_BUN_LINE="$(grep -n '^[[:space:]]*if bun_pin_use "\$REPO_DIR"' <<<"$BP_BP" | head -1 | cut -d: -f1)"
 BP_CARGO_LINE="$(grep -n 'cargo run -p xtask -- bench --release --compare' <<<"$BP_BP" | head -1 | cut -d: -f1)"
 BP_HW_LINE="$(grep -n 'export BENCH_HARDWARE_CLASS' <<<"$BP_BP" | head -1 | cut -d: -f1)"
 if [ -n "$BP_NODE_LINE" ] && [ -n "$BP_BUN_LINE" ] && [ -n "$BP_CARGO_LINE" ] && [ -n "$BP_HW_LINE" ] \
    && [ "$BP_NODE_LINE" -lt "$BP_CARGO_LINE" ] && [ "$BP_BUN_LINE" -lt "$BP_CARGO_LINE" ] && [ "$BP_HW_LINE" -lt "$BP_CARGO_LINE" ] \
    && grep -qE '^[[:space:]]*\.[[:space:]]+"\$SCRIPT_DIR/lib/node-pin\.sh"' <<<"$BP_BP" \
-   && grep -qE '^[[:space:]]*\.[[:space:]]+"\$SCRIPT_DIR/lib/bun-pin\.sh"' <<<"$BP_BP"; then pass
+   && grep -qE '^[[:space:]]*\.[[:space:]]+"\$SCRIPT_DIR/lib/bun-pin\.sh"' <<<"$BP_BP" \
+   && ! grep -qE '(^|[;&|[:space:]])(exit|return)[[:space:]]+1' <<<"$(awk '/node_pin_use "\$REPO_DIR"/ {on = 1} on {print} on && /^  else$/ {exit}' <<<"$BP_BP")"; then pass
 else fail "node@${BP_NODE_LINE:-none} bun@${BP_BUN_LINE:-none} hw@${BP_HW_LINE:-none} cargo@${BP_CARGO_LINE:-none}"; fi
+
+# The local leg rewrites the tracked BENCHMARKS.md + bench/results.json, so it
+# must run LAST: a remote leg syncing after it would see `git status --porcelain`
+# dirty and stamp its results <sha>+wip (the 5988a192+wip sweep) instead of the
+# clean commit. Mac before Linux is also fixed (the Lima VM does not fit in the
+# Mac's memory alongside the mac leg).
+it "bench-platforms.sh runs the remote legs first -- preflight, then mac, then linux, then the local leg last"
+BP_ORDER="$(sed 's/^[[:space:]]*#.*//' scripts/bench-platforms.sh)"
+bp_line(){ grep -nF -- "$1" <<<"$BP_ORDER" | head -1 | cut -d: -f1; }
+BP_O_PRE="$(bp_line 'build-platforms-mac-linux.sh" --preflight-only')"
+BP_O_MAC="$(bp_line 'build-platforms-tailnet.sh" --mode=bench')"
+BP_O_LIN="$(bp_line 'build-platforms-mac-linux.sh" --mode=bench')"
+BP_O_LOC="$(bp_line 'cargo run -p xtask -- bench --release --compare')"
+if [ -n "$BP_O_PRE" ] && [ -n "$BP_O_MAC" ] && [ -n "$BP_O_LIN" ] && [ -n "$BP_O_LOC" ] \
+   && [ "$BP_O_PRE" -lt "$BP_O_MAC" ] && [ "$BP_O_MAC" -lt "$BP_O_LIN" ] && [ "$BP_O_LIN" -lt "$BP_O_LOC" ]; then pass
+else fail "preflight@${BP_O_PRE:-none} mac@${BP_O_MAC:-none} linux@${BP_O_LIN:-none} local@${BP_O_LOC:-none}"; fi
+
+# A local leg whose pinned Node cannot be provisioned skips with a warning --
+# it must NOT `exit 1`, which after the remote legs already ran would lose
+# their staged results and the LAST-stdout-line stage-dir contract the sweep's
+# callers parse. Run the real script from a bare tree (no Cargo.toml, so a
+# local leg that went on to cargo would say so) with both remote legs skipped.
+it "bench-platforms.sh skips the local leg (no exit 1, stage dir last) when the pinned Node is unavailable"
+BP_BARE="$SUITE_TMP/bp-bare"
+mkdir -p "$BP_BARE/scripts/lib"
+cp scripts/bench-platforms.sh "$BP_BARE/scripts/"
+cp scripts/lib/node-pin.sh "$BP_BARE/scripts/lib/"
+printf '9.8.6\n' > "$BP_BARE/.node-version"
+BP_BARE_OUT="$(cd "$BP_BARE" && OAM_SKIP_MAC=1 OAM_SKIP_LINUX=1 \
+  OAM_NODE_DIST_URL="file:///nonexistent-dist" OAM_NODE_CACHE="$SUITE_TMP/np-empty-cache-bp" \
+  bash scripts/bench-platforms.sh 2>"$SUITE_TMP/bp-bare.err")"; BP_BARE_RC=$?
+BP_BARE_LAST="$(printf '%s\n' "$BP_BARE_OUT" | tail -1)"
+if [ "$BP_BARE_RC" = "0" ] && grep -qF 'local leg skipped' "$SUITE_TMP/bp-bare.err" \
+   && [ -d "$BP_BARE_LAST" ] && ! grep -q 'Cargo.toml' "$SUITE_TMP/bp-bare.err"; then pass
+else fail "rc=$BP_BARE_RC last='$BP_BARE_LAST' err=$(tail -3 "$SUITE_TMP/bp-bare.err")"; fi
 
 it "local_hardware_class yields a non-empty single-line class string on this host"
 BP_LHC="$(awk '/^local_hardware_class\(\) \{/ {on = 1} on {print} on && /^}/ {exit}' scripts/bench-platforms.sh)"

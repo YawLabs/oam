@@ -18,6 +18,7 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use oam_diagnostics::{Diagnostic, Origin, Severity};
 
@@ -43,7 +44,45 @@ pub struct Resolver {
     /// `clear_caches` cannot be silently undone by an in-flight walk's
     /// back-fill (see `nearest_tsconfig_from_dir`).
     tsconfig_dirs: Mutex<TsconfigDirCache>,
+    /// `fs::canonicalize` answers (already verbatim-stripped) for paths that
+    /// exist. The engine keys every module by its canonical path and each
+    /// resolve canonicalizes its result; the same handful of files came up
+    /// hundreds of times per run on a warm MCP server start (measured: 987
+    /// duplicate canonicalize calls for a 151-module graph). Only successful
+    /// canonicalizations are cached -- a failed one can turn into a success
+    /// when a file appears -- and `clear_caches` drops them.
+    realpaths: Mutex<HashMap<PathBuf, PathBuf>>,
+    /// Directory -> the nearest `package.json` at or above it, recorded only
+    /// when one was found (see [`Resolver::package_scope`]): cuts the
+    /// ancestor `is_file` walk (556 walks / 340 repeats per warm run) to one
+    /// stat per directory. Cleared by `clear_caches`.
+    package_scopes: Mutex<HashMap<PathBuf, PathBuf>>,
+    /// Local generation of the filesystem-layout memos: bumped by every
+    /// clear (`clear_caches`, `fs_layout_changed`, a global sync). A lookup
+    /// snapshots it before reading the filesystem and a memo fill skips its
+    /// insert when the generation moved, so a fill that read the old layout
+    /// cannot land after the invalidation it raced.
+    layout_gen: AtomicU64,
+    /// The [`LAYOUT_EPOCH`] value this resolver last synced to. Only the
+    /// thread-local default resolvers (`follows_global_layout`) consult the
+    /// global epoch; an explicit `Resolver` is its owner's to clear, as
+    /// [`default_clear_caches`]' scope note says.
+    layout_seen: AtomicU64,
+    /// True for the thread-local default resolvers [`default_resolver`]
+    /// hands out: they drop their layout memos whenever
+    /// [`default_fs_layout_changed`] has announced a change. False for
+    /// `Resolver::new()`.
+    follows_global_layout: bool,
 }
+
+/// Process-wide filesystem-layout epoch. Bumped by
+/// [`default_fs_layout_changed`] -- which the engine's fs ops call after a
+/// rename, symlink, link, unlink, rm or mkdir -- so every thread's default
+/// `Resolver` drops its layout memos on its next lookup. A layout change can
+/// run on any thread (an async fs op's blocking work, a worker script), while
+/// each thread's default resolver lives on its own thread; the counter is
+/// what reaches them all without a lock.
+static LAYOUT_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// What `Resolver::probe_file` learned about one candidate path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -89,6 +128,155 @@ impl Resolver {
         let mut dirs = self.tsconfig_dirs.lock().unwrap_or_else(|e| e.into_inner());
         dirs.map.clear();
         dirs.generation = dirs.generation.wrapping_add(1);
+        drop(dirs);
+        self.clear_layout_memos();
+    }
+
+    /// Forget this resolver's filesystem-layout memos (`realpaths`,
+    /// `package_scopes`): after a rename, a symlink or hard link, an unlink,
+    /// rm, mkdir, mkdtemp or write. `clear_caches` calls this too. Only this
+    /// resolver is reached; [`default_fs_layout_changed`] is the process-wide
+    /// announce the engine's fs ops call.
+    pub fn fs_layout_changed(&self) {
+        self.clear_layout_memos();
+    }
+
+    /// Drop the layout memos and move the local generation on, so a fill
+    /// that read the tree before this cannot insert after it.
+    fn clear_layout_memos(&self) {
+        self.realpaths
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.package_scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.layout_gen.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// A default resolver drops its layout memos if a layout change has been
+    /// announced (`default_fs_layout_changed`) since it last looked. Runs at
+    /// the top of every lookup that reads them: the common case is one
+    /// relaxed load and no lock.
+    fn sync_layout(&self) {
+        if !self.follows_global_layout {
+            return;
+        }
+        let global = LAYOUT_EPOCH.load(Ordering::SeqCst);
+        if self.layout_seen.load(Ordering::Relaxed) != global {
+            self.clear_layout_memos();
+            self.layout_seen.store(global, Ordering::SeqCst);
+        }
+    }
+
+    /// Snapshot for the fill-race guard: `(local generation, global epoch)`.
+    /// `0` for the global when this resolver does not follow it.
+    fn layout_mark(&self) -> (u64, u64) {
+        let global = if self.follows_global_layout {
+            LAYOUT_EPOCH.load(Ordering::SeqCst)
+        } else {
+            0
+        };
+        (self.layout_gen.load(Ordering::SeqCst), global)
+    }
+
+    /// Whether nothing that invalidates the layout memos has happened since
+    /// `mark` was taken: a memo fill checks this under the cache lock before
+    /// inserting.
+    fn layout_still_at(&self, mark: (u64, u64)) -> bool {
+        let (generation, global) = mark;
+        self.layout_gen.load(Ordering::SeqCst) == generation && self.layout_mark().1 == global
+    }
+
+    /// `fs::canonicalize(path)` (verbatim prefix stripped), memoized per
+    /// resolver. Only hits are cached: a miss falls through to the filesystem
+    /// every time so a file created after a failed lookup is still found.
+    /// Returns `None` on the same errors `fs::canonicalize` does. Dropped by
+    /// `clear_caches` and by any announced layout change
+    /// ([`default_fs_layout_changed`]).
+    pub fn canonicalize(&self, path: &Path) -> Option<PathBuf> {
+        self.sync_layout();
+        {
+            let cache = self.realpaths.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = cache.get(path) {
+                return Some(hit.clone());
+            }
+        }
+        let mark = self.layout_mark();
+        let real = crate::pathutil::canonicalize_stripped(path)?;
+        let mut cache = self.realpaths.lock().unwrap_or_else(|e| e.into_inner());
+        // The canonicalize read the tree before any layout change since: its
+        // answer may describe the layout that was just replaced.
+        if self.layout_still_at(mark) {
+            cache.insert(path.to_path_buf(), real.clone());
+        }
+        Some(real)
+    }
+
+    /// The nearest `package.json` above `path` (as `package_scope` walks it),
+    /// memoized per starting directory. Only the directory a walk started in
+    /// (and the directories it passed through below a FOUND manifest) are
+    /// recorded, and only for a found manifest: a `None` stays uncached so a
+    /// package.json created later in the same run is still found, matching
+    /// the negative-probe cache's contract. Cleared by `clear_caches` and by
+    /// any announced layout change.
+    pub(crate) fn package_scope(&self, path: &Path) -> Option<PathBuf> {
+        self.sync_layout();
+        let start = path.parent()?;
+        {
+            let cache = self
+                .package_scopes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(hit) = cache.get(start) {
+                return Some(hit.clone());
+            }
+        }
+        let mark = self.layout_mark();
+        let mut visited: Vec<PathBuf> = Vec::new();
+        let mut dir = Some(start);
+        let mut found: Option<PathBuf> = None;
+        while let Some(current) = dir {
+            {
+                let cache = self
+                    .package_scopes
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(hit) = cache.get(current) {
+                    found = Some(hit.clone());
+                    break;
+                }
+            }
+            if current
+                .file_name()
+                .is_some_and(|name| name == "node_modules")
+            {
+                break;
+            }
+            let manifest_path = current.join("package.json");
+            if manifest_path.is_file() {
+                found = Some(manifest_path);
+                visited.push(current.to_path_buf());
+                break;
+            }
+            visited.push(current.to_path_buf());
+            dir = current.parent();
+        }
+        // Same rule as `canonicalize`: a walk that straddled a layout change
+        // tells nothing about the layout that exists now.
+        if let Some(found) = &found
+            && self.layout_still_at(mark)
+        {
+            let mut cache = self
+                .package_scopes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for visited_dir in visited {
+                cache.insert(visited_dir, found.clone());
+            }
+        }
+        found
     }
 
     pub(crate) fn tsconfigs(&self) -> &Mutex<HashMap<PathBuf, TsconfigEntry>> {
@@ -420,7 +608,19 @@ fn url_specifier_input(specifier: &str) -> std::borrow::Cow<'_, str> {
 // exit.
 
 thread_local! {
-    static DEFAULT: std::rc::Rc<Resolver> = std::rc::Rc::new(Resolver::new());
+    static DEFAULT: std::rc::Rc<Resolver> = std::rc::Rc::new(Resolver::for_default());
+}
+
+impl Resolver {
+    /// The thread-local default's constructor: a `Resolver::new()` that
+    /// follows the process-wide [`LAYOUT_EPOCH`] (see [`default_fs_layout_changed`]).
+    fn for_default() -> Resolver {
+        Resolver {
+            follows_global_layout: true,
+            layout_seen: AtomicU64::new(LAYOUT_EPOCH.load(Ordering::SeqCst)),
+            ..Resolver::new()
+        }
+    }
 }
 
 /// The current thread's default `Resolver` (a cheap handle to it; the
@@ -447,6 +647,20 @@ pub fn default_resolver() -> std::rc::Rc<Resolver> {
 /// a fresh `oam run` is a new process) this scope is sufficient.
 pub fn default_clear_caches() {
     default_resolver().clear_caches();
+}
+
+/// The filesystem layout changed (an fs op renamed, symlinked, linked,
+/// unlinked, removed or made a directory): bump [`LAYOUT_EPOCH`] so every
+/// thread's default `Resolver` drops its realpath and package-scope memos on
+/// its next lookup, whichever thread ran the op (`spawn_fs_layout_op` calls
+/// this once the op's work is done, success or not -- a partial rm is still
+/// a change). Cheaper than [`default_clear_caches`], and it leaves the
+/// tsconfig and negative-probe caches alone. An explicit `Resolver`
+/// (`Resolver::new()`) does not follow the epoch; its owner clears it with
+/// [`Resolver::clear_caches`], as the [`default_clear_caches`] scope note
+/// says.
+pub fn default_fs_layout_changed() {
+    LAYOUT_EPOCH.fetch_add(1, Ordering::SeqCst);
 }
 
 #[cfg(test)]
@@ -578,6 +792,181 @@ mod tests {
                 .unwrap_or_else(|e| e.into_inner())
                 .map
                 .contains_key(&sub)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The realpath memo answers the canonical path, is dropped by
+    /// `clear_caches`, and never caches a miss (a file created after a failed
+    /// canonicalize is still found).
+    #[test]
+    fn realpath_memo_hits_misses_and_clears() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "oam-resolver-realpath-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("mod.js");
+        let resolver = Resolver::new();
+
+        assert_eq!(
+            resolver.canonicalize(&file),
+            None,
+            "a missing file is a miss, not cached"
+        );
+        std::fs::write(&file, "export default 1;\n").unwrap();
+        let real = resolver.canonicalize(&file).expect("now it exists");
+        assert_eq!(real, crate::pathutil::canonicalize_stripped(&file).unwrap());
+        assert_eq!(
+            resolver.canonicalize(&file),
+            Some(real.clone()),
+            "second lookup is a hit"
+        );
+        resolver.clear_caches();
+        assert!(
+            resolver
+                .realpaths
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "clear_caches drops the realpath memo"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The package_scope memo records a FOUND manifest for every directory it
+    /// walked, shares the answer with a sibling file's scope, drops it on
+    /// `clear_caches`, and does not cache a `None` (a package.json added
+    /// later in the run is still found).
+    #[test]
+    fn package_scope_memo_shares_a_found_manifest_and_never_caches_none() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("oam-resolver-scope-{}-{nanos}", std::process::id()));
+        let nested = dir.join("a").join("b");
+        std::fs::create_dir_all(&nested).unwrap();
+        let resolver = Resolver::new();
+        let file = nested.join("mod.js");
+
+        assert_eq!(
+            resolver.package_scope(&file),
+            None,
+            "no manifest anywhere above"
+        );
+        std::fs::write(dir.join("package.json"), "{}").unwrap();
+        assert_eq!(
+            resolver.package_scope(&file),
+            Some(dir.join("package.json")),
+            "the None was not cached; the new manifest is found"
+        );
+        // The walk memoized every directory it passed, including the start.
+        let cache = resolver
+            .package_scopes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for d in [&nested, &dir.join("a"), &dir] {
+            assert_eq!(cache.get(d), Some(&dir.join("package.json")), "{d:?}");
+        }
+        drop(cache);
+        // A sibling file under the same scope answers from the memo.
+        let sibling = dir.join("a").join("other.js");
+        assert_eq!(
+            resolver.package_scope(&sibling),
+            Some(dir.join("package.json"))
+        );
+        resolver.clear_caches();
+        assert!(
+            resolver
+                .package_scopes
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .is_empty(),
+            "clear_caches drops the package_scope memo"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `fs_layout_changed` drops both layout memos at once: a file renamed
+    /// away is a miss again at its old path, and a package.json removed is no
+    /// longer the scope of the files under it. An announced change reaches a
+    /// default resolver without a direct clear; an explicit one is untouched.
+    #[test]
+    fn fs_layout_changed_drops_the_realpath_and_package_scope_memos() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "oam-resolver-layout-{}-{nanos}",
+            std::process::id()
+        ));
+        let nested = dir.join("pkg").join("src");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(dir.join("pkg").join("package.json"), "{}").unwrap();
+        let file = nested.join("mod.js");
+        std::fs::write(&file, "export default 1;\n").unwrap();
+        let resolver = Resolver::new();
+
+        assert!(resolver.canonicalize(&file).is_some());
+        assert_eq!(
+            resolver.package_scope(&file),
+            Some(dir.join("pkg").join("package.json"))
+        );
+        // The layout moves under the memo without anyone clearing it.
+        std::fs::rename(&file, nested.join("moved.js")).unwrap();
+        std::fs::remove_file(dir.join("pkg").join("package.json")).unwrap();
+        assert!(
+            resolver.canonicalize(&file).is_some(),
+            "the memo still answers for the old path until invalidated"
+        );
+        assert_eq!(
+            resolver.package_scope(&file),
+            Some(dir.join("pkg").join("package.json")),
+            "and still names the removed manifest until invalidated"
+        );
+
+        resolver.fs_layout_changed();
+        assert_eq!(
+            resolver.canonicalize(&file),
+            None,
+            "after invalidation the renamed-away path is a miss again"
+        );
+        assert_eq!(
+            resolver.package_scope(&file),
+            None,
+            "and the removed manifest is no longer the scope"
+        );
+        assert!(resolver.canonicalize(&nested.join("moved.js")).is_some());
+
+        // An announce alone (what an fs op does) reaches a default resolver
+        // without a direct clear; an explicit `Resolver::new()` is its
+        // owner's to clear and keeps its memo.
+        let explicit = Resolver::new();
+        let default_like = Resolver::for_default();
+        assert!(explicit.canonicalize(&nested.join("moved.js")).is_some());
+        assert!(
+            default_like
+                .canonicalize(&nested.join("moved.js"))
+                .is_some()
+        );
+        std::fs::rename(nested.join("moved.js"), &file).unwrap();
+        default_fs_layout_changed();
+        assert_eq!(
+            default_like.canonicalize(&nested.join("moved.js")),
+            None,
+            "an announced layout change invalidates a default resolver without a direct call"
+        );
+        assert!(default_like.canonicalize(&file).is_some());
+        assert!(
+            explicit.canonicalize(&nested.join("moved.js")).is_some(),
+            "an explicit Resolver is not touched by the announce"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
