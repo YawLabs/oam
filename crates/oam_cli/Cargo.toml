@@ -60,6 +60,15 @@ base64 = { workspace = true }
 # `oam run` on a real terminal and check what setRawMode does to it.
 [target.'cfg(unix)'.dev-dependencies]
 libc = "0.2"
+# Detached-child e2e (tests/e2e.rs,
+# detached_child_leads_its_own_process_group_and_session): reads the child's
+# process group and session ids from getpgid/getsid. NOT `ps -o ...sid=`: that
+# keyword is procps-only -- macOS `ps` rejects it (`ps: sid: keyword not
+# found`), and its `sess` alias prints 0 for every process (measured on the
+# build Air 2026-12-19, the v0.27.0 mac leg's failure). Safe API only, so no
+# `unsafe` block is added to oam_cli; rustix 1.1.4 is already in Cargo.lock
+# (oam_core depends on it).
+rustix = { version = "1.1.4", features = ["process"] }
 
 # Windows pseudoconsole e2e (tests/conpty.rs): CreatePseudoConsole + an
 # EXTENDED_STARTUPINFO child, so the raw-mode switch is exercised against a

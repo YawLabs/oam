@@ -2228,6 +2228,7 @@ dependencies = [
  "oam_test_registry",
  "oam_ts",
  "reqwest",
+ "rustix 1.1.4",
  "serde_json",
  "sha2 0.10.9",
  "ssh-key",

@@ -35583,57 +35583,141 @@ server.listen(0, '127.0.0.1', () => {
 // child's pgid differs from the parent's and its sid differs too; a child
 // spawned WITHOUT detached shares both. Unix-only: the branch is
 // `#[cfg(unix)]` in `oam_core::child`.
+//
+// The ids come from the kernel's getpgid(2)/getsid(2) (rustix's safe API),
+// NOT `ps -o ...sid=`: that keyword is procps-only -- macOS `ps` rejects it
+// (`ps: sid: keyword not found`) and its `sess` alias prints 0 for every
+// process (both measured on the build Air 2026-12-19, where it failed the
+// v0.27.0 mac leg: 816 passed, 1 failed).
 #[cfg(unix)]
 #[test]
 fn detached_child_leads_its_own_process_group_and_session() {
-    // `ps -o pgid=,sid=` for the parent and the child. `ps` is assumed present
-    // on a unix host (the script fails loudly if it is not: execFileSync
-    // throws). The plain control is the second spawn: same pgid and sid as
-    // the parent, so the assertions cannot pass for a runtime that gives
-    // every child its own session.
+    // The script starts one detached and one plain sleeper, prints all three
+    // pids, and holds them alive until its stdin closes. The test reads the
+    // ids while the children are alive, then closes stdin: the script kills
+    // them and exits. The children ignore their stdio, so neither holds the
+    // script's stdout pipe open after it exits.
     let file = write_temp(
         "detached_pgid.mjs",
         r#"
 import { spawn } from 'node:child_process';
-import { execFileSync } from 'node:child_process';
-const idsOf = (pid) => execFileSync('ps', ['-o', 'pgid=,sid=', '-p', String(pid)], { encoding: 'utf8' }).trim().split(/\s+/);
-const [parentPgid, parentSid] = idsOf(process.pid);
-const detached = spawn(process.execPath, ['-e', 'console.log(process.pid); setTimeout(()=>{}, 4000)'], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
-detached.stdout.once('data', (d) => {
-  const [childPgid, childSid] = idsOf(Number(String(d).trim()));
-  console.log('detached_pgid_differs=' + (parentPgid !== childPgid));
-  console.log('detached_sid_differs=' + (parentSid !== childSid));
-  detached.kill();
-  const plain = spawn(process.execPath, ['-e', 'console.log(process.pid); setTimeout(()=>{}, 4000)'], { stdio: ['ignore', 'pipe', 'ignore'] });
-  plain.stdout.once('data', (d2) => {
-    const [plainPgid, plainSid] = idsOf(Number(String(d2).trim()));
-    console.log('plain_pgid_same=' + (parentPgid === plainPgid));
-    console.log('plain_sid_same=' + (parentSid === plainSid));
-    plain.kill();
-  });
-});
+const sleeper = ['-e', 'setTimeout(() => {}, 30000)'];
+const detached = spawn(process.execPath, sleeper, { detached: true, stdio: 'ignore' });
+const plain = spawn(process.execPath, sleeper, { stdio: 'ignore' });
+console.log('parent=' + process.pid);
+console.log('detached=' + detached.pid);
+console.log('plain=' + plain.pid);
+for await (const _ of process.stdin) {}
+detached.kill();
+plain.kill();
 "#,
     );
-    let mut cmd = oam_command(&["run", file.to_str().unwrap(), "--no-check"]);
-    let out = bounded_output(&mut cmd);
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(
-        out.status.success(),
-        "exit {}\nstderr: {stderr}",
-        out.status
+    let cache = write_temp("oam-cache-detached-pgid/.keep", "")
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    let mut child = KillOnDrop(
+        oam_command(&["run", file.to_str().unwrap(), "--no-check"])
+            .env("OAM_CACHE_DIR", &cache)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("oam binary runs"),
     );
-    for expected in [
-        "detached_pgid_differs=true",
-        "detached_sid_differs=true",
-        "plain_pgid_same=true",
-        "plain_sid_same=true",
-    ] {
+    let stdout = drain_pipe(child.0.stdout.take().expect("piped stdout"));
+    let stderr = drain_pipe(child.0.stderr.take().expect("piped stderr"));
+    let stdin = child.0.stdin.take().expect("piped stdin");
+
+    let pid_of_line = |prefix: &str| -> Option<u32> {
+        let text = String::from_utf8_lossy(&stdout.taken()).into_owned();
+        text.lines()
+            .find_map(|l| l.strip_prefix(prefix))
+            .and_then(|v| v.trim().parse().ok())
+    };
+    let started = std::time::Instant::now();
+    let (parent, detached, plain) = loop {
+        if let (Some(parent), Some(detached), Some(plain)) = (
+            pid_of_line("parent="),
+            pid_of_line("detached="),
+            pid_of_line("plain="),
+        ) {
+            break (parent, detached, plain);
+        }
+        let text = String::from_utf8_lossy(&stdout.taken()).into_owned();
+        let err = String::from_utf8_lossy(&stderr.taken()).into_owned();
         assert!(
-            stdout.contains(expected),
-            "missing {expected} (node parity: detached = setsid, plain = same group/session): {stdout}\nstderr: {stderr}"
+            !stdout.at_eof(),
+            "script exited before printing its pids\nstdout: {text}\nstderr: {err}"
         );
-    }
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(60),
+            "no pid lines on stdout within 60s: {text}\nstderr: {err}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    };
+    let ids = |pid: u32| -> (i32, i32) {
+        let p = rustix::process::Pid::from_raw(pid as i32).unwrap_or_else(|| panic!("pid {pid}"));
+        let pgid = rustix::process::getpgid(Some(p)).expect("getpgid");
+        let sid = rustix::process::getsid(Some(p)).expect("getsid");
+        (pgid.as_raw_pid(), sid.as_raw_pid())
+    };
+    let (parent_pgid, parent_sid) = ids(parent);
+    let (detached_pgid, detached_sid) = ids(detached);
+    let (plain_pgid, plain_sid) = ids(plain);
+
+    // Done reading: EOF ends the script's stdin loop, and it kills both
+    // children and exits.
+    drop(stdin);
+    let exit_deadline = std::time::Instant::now() + OAM_DEADLINE;
+    let status = loop {
+        match child.0.try_wait().expect("child status readable") {
+            Some(status) => break status,
+            None if std::time::Instant::now() >= exit_deadline => {
+                panic!(
+                    "oam did not exit within {}s of stdin closing; stdout: {}",
+                    OAM_DEADLINE.as_secs(),
+                    String::from_utf8_lossy(&stdout.taken())
+                );
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(10)),
+        }
+    };
+    drain_after_exit(&stdout, &stderr, "oam", "detached_pgid script");
+    let out = String::from_utf8_lossy(&stdout.taken()).into_owned();
+    let err = String::from_utf8_lossy(&stderr.taken()).into_owned();
+    assert!(
+        status.success(),
+        "exit {status}\nstdout: {out}\nstderr: {err}"
+    );
+    assert!(
+        parent_pgid > 0 && parent_sid > 0,
+        "the script's own ids: pgid {parent_pgid}, sid {parent_sid}"
+    );
+    assert_eq!(
+        detached_pgid, detached as i32,
+        "detached child leads its own process group (pgid == pid)\nstdout: {out}\nstderr: {err}"
+    );
+    assert_eq!(
+        detached_sid, detached as i32,
+        "detached child leads its own session (sid == pid)\nstdout: {out}\nstderr: {err}"
+    );
+    assert_ne!(
+        detached_pgid, parent_pgid,
+        "detached pgid differs from the script's\nstdout: {out}\nstderr: {err}"
+    );
+    assert_ne!(
+        detached_sid, parent_sid,
+        "detached sid differs from the script's\nstdout: {out}\nstderr: {err}"
+    );
+    assert_eq!(
+        plain_pgid, parent_pgid,
+        "plain child shares the script's process group\nstdout: {out}\nstderr: {err}"
+    );
+    assert_eq!(
+        plain_sid, parent_sid,
+        "plain child shares the script's session\nstdout: {out}\nstderr: {err}"
+    );
 }
 
 // `process.kill(-pid, sig)` signals the process group of a child this runtime

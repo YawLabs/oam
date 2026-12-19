@@ -41,6 +41,15 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
 
 ### Fixed
 
+- **The detached-session tests read process group and session ids from the kernel,
+  not `ps`.** `detached_child_leads_its_own_process_group_and_session` and
+  `detached_children_start_a_new_session_on_every_spawn_path` (the macOS/Linux release
+  legs' coverage for `detached: true` starting a new session) ran `ps -o ...sid=`, a
+  keyword only procps has: macOS `ps` rejects it (`ps: sid: keyword not found`) and its
+  `sess` alias prints 0 for every process, so the v0.27.0 mac leg failed on it (816
+  passed, 1 failed, the rest of the workspace's test binaries never ran). Both now call
+  getpid/getpgid/getsid through rustix's safe API, and the `oam_core` test's two `libc`
+  unsafe blocks went with the change (its unsafe ceiling tightens 90 -> 88).
 - **`process.execArgv` lists argv's flags in the order given and as spelled, as node
   does** -- the argv scan records its tokens (an `=` spelling as one token, a spaced
   value as two) instead of rebuilding them in a fixed field order.

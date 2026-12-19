@@ -185,6 +185,11 @@ libc = "0.2"
 # where the raw number becomes the `std::io::Error` that `node_error_code` /
 # `node_errno` read to build Node's `errno`/`syscall`/`path` triple.
 rustix = { version = "1.1.4", features = ["event", "fs", "process"] }
+# tests/child_process.rs uses the same safe `process` API for
+# getpid/getpgid/getsid in the detached-session test: the kernel's ids, not
+# `ps`, whose session-id keyword macOS `ps` lacks (`sid`) and whose `sess`
+# prints 0 for every process -- measured on the build Air 2026-12-19 (the
+# v0.27.0 mac leg died on `ps -o pgid=,sid=`).
 
 # io_uring FS fast path: Linux-only async file I/O via io_uring, opt-in and
 # runtime-probed (see docs/design/io_uring.md). cfg-gated so non-Linux builds

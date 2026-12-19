@@ -1699,22 +1699,65 @@ async fn a_kill_recorded_after_the_exit_reports_the_real_exit_win() {
     }
 }
 
+/// The environment variable that turns this test binary into the `spawn_sync`
+/// probe child of `detached_children_start_a_new_session_on_every_spawn_path`:
+/// set, `probe_child_prints_its_ids` prints the ids and every other test is
+/// not selected (`--exact`). Never argv: the guard is the environment, as in
+/// `child.rs`'s `spawn_window_tests`.
+#[cfg(unix)]
+const CHILD_IDS_PROBE_VAR: &str = "OAM_TEST_CHILD_IDS_PROBE";
+#[cfg(unix)]
+const CHILD_IDS_PROBE_TEST: &str = "probe_child_prints_its_ids";
+#[cfg(unix)]
+const CHILD_IDS_PROBE_LINE: &str = "OAM-CHILD-IDS ";
+
+/// The child side of the `spawn_sync` leg below. `spawn_sync` blocks until its
+/// child has exited, so a parent-side getpgid/getsid on its pid would read a
+/// reaped pid; instead the child reports its own ids, in its own process --
+/// the kernel's getpid/getpgid/getsid (rustix, safe), NOT `ps`, whose
+/// session-id keyword macOS `ps` lacks (`ps: sid: keyword not found`) and
+/// whose `sess` prints 0 for every process (measured on the build Air
+/// 2026-12-19, where `ps -o ...sid=` failed the v0.27.0 mac leg). A no-op in
+/// an ordinary run and it never spawns.
+#[cfg(unix)]
+#[test]
+fn probe_child_prints_its_ids() {
+    if std::env::var_os(CHILD_IDS_PROBE_VAR).is_none() {
+        return;
+    }
+    let me = rustix::process::getpid();
+    let pgid = rustix::process::getpgid(Some(me)).expect("getpgid self");
+    let sid = rustix::process::getsid(Some(me)).expect("getsid self");
+    println!(
+        "{CHILD_IDS_PROBE_LINE}pid={} pgid={} sid={}",
+        me.as_raw_pid(),
+        pgid.as_raw_pid(),
+        sid.as_raw_pid()
+    );
+}
+
 /// On POSIX a child spawned `detached: true` starts a new session (`setsid`),
 /// as node's does: its pid is its process group id AND its session id, both
 /// different from this test process's. Each of the three spawn paths does it:
 /// `spawn_child` (tokio Command), `spawn_sync` (std Command), and the raw
 /// extra-fd `spawn_extra` (pre_exec). A plain child in each path is the
 /// control: same pgid and same sid as this process.
+///
+/// The ids are the kernel's (getpgid(2)/getsid(2), through rustix's safe
+/// API), never `ps`: `ps -o ...sid=` is procps-only -- macOS `ps` rejects the
+/// keyword and its `sess` alias prints 0 for every process (measured on the
+/// build Air 2026-12-19).
 #[cfg(unix)]
 #[tokio::test(flavor = "current_thread")]
 async fn detached_children_start_a_new_session_on_every_spawn_path() {
+    let pid_of = |pid: u32| rustix::process::Pid::from_raw(pid as i32).expect("a positive pid");
     let ids = |pid: u32| -> (i32, i32) {
-        // SAFETY: both calls take one by-value pid, write nothing into memory,
-        // and return an int (-1 on error).
-        unsafe { (libc::getpgid(pid as i32), libc::getsid(pid as i32)) }
+        let p = pid_of(pid);
+        let pgid = rustix::process::getpgid(Some(p)).expect("getpgid");
+        let sid = rustix::process::getsid(Some(p)).expect("getsid");
+        (pgid.as_raw_pid(), sid.as_raw_pid())
     };
-    // SAFETY: getpid takes nothing and returns this process's pid.
-    let self_pid = unsafe { libc::getpid() } as u32;
+    let self_pid = rustix::process::getpid().as_raw_pid() as u32;
     let (self_pgid, self_sid) = ids(self_pid);
     assert!(self_pgid > 0 && self_sid > 0, "this process has ids");
 
@@ -1730,10 +1773,6 @@ async fn detached_children_start_a_new_session_on_every_spawn_path() {
         }
     };
 
-    // The child prints its OWN pgid and sid (via getpgid/getsid on itself,
-    // before the sleep): `spawn_sync` blocks until the child has exited, so a
-    // parent-side getpgid on its pid would read -1 (already reaped).
-    let ids_script = "echo $$ $(ps -o pgid= -p $$) $(ps -o sid= -p $$); exec sleep 3";
     let pid_script = "echo $$; exec sleep 3";
 
     for detached in [true, false] {
@@ -1760,15 +1799,34 @@ async fn detached_children_start_a_new_session_on_every_spawn_path() {
             .status();
         drop(child);
 
-        // 2. spawn_sync (std Command). The child reports its own ids first.
+        // 2. spawn_sync (std Command). This test binary is the child, told by
+        // environment to print its own ids and exit at once: the parent is
+        // blocked in spawn_sync until then, so it cannot read them itself.
+        let exe = std::env::current_exe()
+            .expect("current_exe")
+            .to_string_lossy()
+            .into_owned();
+        let probe_args: Vec<String> = [
+            "--exact",
+            CHILD_IDS_PROBE_TEST,
+            "--nocapture",
+            "--test-threads=1",
+        ]
+        .map(String::from)
+        .to_vec();
+        let mut probe_env: Vec<(String, String)> = std::env::vars_os()
+            .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+            .filter(|(k, _)| !k.eq_ignore_ascii_case(CHILD_IDS_PROBE_VAR))
+            .collect();
+        probe_env.push((CHILD_IDS_PROBE_VAR.to_string(), "1".to_string()));
         let result = oam_core::child::spawn_sync(
-            "sh",
-            &["-c".to_string(), ids_script.to_string()],
+            &exe,
+            &probe_args,
             None,
-            None,
+            Some(&probe_env),
             None,
             false,
-            1_500, // the kill timeout ends the 3 s sleep; stdout is already read
+            120_000,
             1 << 20,
             None,
             stdio_pipe_all(),
@@ -1777,14 +1835,40 @@ async fn detached_children_start_a_new_session_on_every_spawn_path() {
             None,
             false,
         );
-        let line = String::from_utf8_lossy(&result.stdout);
-        let cols: Vec<u32> = line
-            .split_whitespace()
-            .take(3)
-            .filter_map(|c| c.parse::<u32>().ok())
-            .collect();
-        assert_eq!(cols.len(), 3, "spawn_sync child printed its ids: {line:?}");
-        let (cpid, cpgid, csid) = (cols[0], cols[1] as i32, cols[2] as i32);
+        assert!(
+            result.error.is_none(),
+            "spawn_sync probe child failed: {}",
+            result
+                .error
+                .as_ref()
+                .map(|e| format!("{} {}", e.code, e.message))
+                .unwrap_or_default()
+        );
+        assert_eq!(
+            result.status,
+            Some(0),
+            "spawn_sync probe child exited {}:\n{}",
+            result
+                .status
+                .map_or("by signal".to_string(), |c| c.to_string()),
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let line = String::from_utf8_lossy(&result.stdout).into_owned();
+        let probe = line
+            .lines()
+            .find_map(|l| {
+                l.find(CHILD_IDS_PROBE_LINE)
+                    .map(|at| &l[at + CHILD_IDS_PROBE_LINE.len()..])
+            })
+            .unwrap_or_else(|| panic!("no probe line in the child's stdout:\n{line}"));
+        let field = |name: &str| -> u32 {
+            probe
+                .split(' ')
+                .find_map(|kv| kv.strip_prefix(name)?.strip_prefix('='))
+                .and_then(|v| v.parse().ok())
+                .unwrap_or_else(|| panic!("no {name} in {probe:?}"))
+        };
+        let (cpid, cpgid, csid) = (field("pid"), field("pgid") as i32, field("sid") as i32);
         assert_ids(cpid, cpgid, csid, detached, &format!("spawn_sync {label}"));
 
         // 3. spawn_extra (pre_exec setsid), via the raw registry.
