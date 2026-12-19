@@ -22242,6 +22242,133 @@ exec("echo hello-exec-cb", (err, stdout, stderr) => {
     assert!(stdout.contains("exec-stderr-type: string"), "{stdout}");
 }
 
+/// node's `windowsVerbatimArguments` spawn option, end to end. Node's
+/// `normalizeSpawnArguments` passes it to libuv as
+/// `UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS`: on Windows every token reaches the
+/// command line as written, joined by single spaces, nothing quoted or escaped
+/// -- and a `shell` spawn forces it on. oam ignored the option for non-shell
+/// spawns, so a cross-spawn-style `cmd.exe` spawn (`['/d','/s','/c','"echo
+/// hi"']`, shell: false, verbatim) arrived with the quotes escaped and failed.
+///
+/// Each spawn path is checked: spawnSync, spawn, the extra-fd path, the argv0
+/// path (all on the raw CreateProcessW backend on Windows), plus the per-API
+/// type check measured on node v26.15.1 (spawn/spawnSync/fork and the Sync
+/// exec forms throw ERR_INVALID_ARG_TYPE; exec and execFile forward
+/// `!!options.windowsVerbatimArguments` and never throw).
+#[test]
+fn child_process_windows_verbatim_arguments() {
+    let f = write_temp(
+        "cp_windows_verbatim.mjs",
+        r#"
+import cp from "node:child_process";
+const NODE = process.execPath;
+const argvScript = ["-e", "console.log(JSON.stringify(process.argv.slice(1)))", "x y", "z"];
+const out = (s) => JSON.stringify(String(s).trim());
+const collect = (child) =>
+  new Promise((res) => {
+    let s = "";
+    if (child.stdout) child.stdout.on("data", (d) => (s += d));
+    else if (child.stdio && child.stdio[1]) child.stdio[1].on("data", (d) => (s += d));
+    child.on("close", (code) => res([code, s.trim()]));
+    child.on("error", (e) => res(["ERR:" + e.code, s.trim()]));
+  });
+
+const def = cp.spawnSync(NODE, argvScript, {});
+const verb = cp.spawnSync(NODE, argvScript, { windowsVerbatimArguments: true });
+console.log("spawnSync default", out(def.stdout), def.status);
+console.log("spawnSync verbatim", out(verb.stdout), verb.status);
+console.log("execFileSync verbatim", out(cp.execFileSync(NODE, argvScript, { windowsVerbatimArguments: true })));
+console.log("spawn verbatim", JSON.stringify(await collect(cp.spawn(NODE, argvScript, { windowsVerbatimArguments: true }))));
+console.log("extra-fd verbatim", JSON.stringify(await collect(cp.spawn(NODE, argvScript, { stdio: ["ignore", "pipe", "pipe", "ignore"], windowsVerbatimArguments: true }))));
+const a0 = cp.spawn(NODE, argvScript, { argv0: "renamed", stdio: ["ignore", "pipe", "pipe"], windowsVerbatimArguments: true });
+console.log("argv0 verbatim", JSON.stringify(await collect({ stdio: a0.stdio, stdout: a0.stdout, on: (ev, fn) => a0.on(ev, fn) })));
+await new Promise((res) => cp.execFile(NODE, argvScript, { windowsVerbatimArguments: true }, (e, o) => { console.log("execFile verbatim", out(o)); res(); }));
+await new Promise((res) => cp.execFile(NODE, argvScript, { windowsVerbatimArguments: 1 }, (e, o) => { console.log("execFile truthy non-boolean", e && e.code, out(o)); res(); }));
+
+// Windows-only shapes: cmd.exe as the program with verbatim arguments.
+const cross = cp.spawnSync("cmd.exe", ["/d", "/s", "/c", '"echo hi"'], { shell: false, windowsVerbatimArguments: true, encoding: "utf8" });
+console.log("cross-spawn sync", cross.status, out(cross.stdout));
+console.log("cross-spawn async", JSON.stringify(await collect(cp.spawn("cmd.exe", ["/d", "/s", "/c", '"echo hi"'], { shell: false, windowsVerbatimArguments: true }))));
+const echoVerb = cp.spawnSync("cmd.exe", ["/c", "echo", "a b", "c"], { windowsVerbatimArguments: true, encoding: "utf8" });
+const echoDef = cp.spawnSync("cmd.exe", ["/c", "echo", "a b", "c"], { encoding: "utf8" });
+console.log("cmd echo default", out(echoDef.stdout));
+console.log("cmd echo verbatim", out(echoVerb.stdout));
+const shellCmd = cp.spawnSync("echo hi", [], { shell: "cmd.exe", windowsVerbatimArguments: false, encoding: "utf8" });
+console.log("named cmd shell verbatim:false", shellCmd.status, out(shellCmd.stdout));
+const q = (args, o) => cp.spawnSync(NODE, ["-e", "console.log(JSON.stringify(process.argv.slice(1)))", ...args], o).stdout.toString().trim();
+console.log("quoted default", JSON.stringify(q(['a"b', "c d"], {})));
+console.log("quoted verbatim", JSON.stringify(q(['a"b', "c d"], { windowsVerbatimArguments: true })));
+
+// The type check, form by form (value 1).
+const bad = 1;
+for (const [name, fn] of [
+  ["spawn", () => cp.spawn(NODE, ["-e", "0"], { stdio: "ignore", windowsVerbatimArguments: bad })],
+  ["spawnSync", () => cp.spawnSync(NODE, ["-e", "0"], { windowsVerbatimArguments: bad })],
+  ["fork", () => cp.fork("-e", [], { execArgv: [], windowsVerbatimArguments: bad })],
+  ["execSync", () => cp.execSync("echo hi", { windowsVerbatimArguments: bad })],
+  ["execFileSync", () => cp.execFileSync(NODE, ["-e", "0"], { windowsVerbatimArguments: bad })],
+  ["exec", () => cp.exec("echo hi", { windowsVerbatimArguments: bad }, () => {})],
+  ["execFile", () => cp.execFile(NODE, ["-e", "0"], { windowsVerbatimArguments: bad }, () => {})],
+]) {
+  try {
+    const r = fn();
+    if (r && r.on) r.on("error", () => {});
+    console.log("validate", name, "OK");
+  } catch (e) {
+    console.log("validate", name, e.code);
+  }
+}
+setTimeout(() => process.exit(0), 500);
+"#,
+    );
+    let out = oam(&["run", "--no-check", f.to_str().unwrap()]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "exit {}: {stdout}", out.status);
+    let expected = if cfg!(windows) {
+        r#"spawnSync default "[\"x y\",\"z\"]" 0
+spawnSync verbatim "[\"x\",\"y\",\"z\"]" 0
+execFileSync verbatim "[\"x\",\"y\",\"z\"]"
+spawn verbatim [0,"[\"x\",\"y\",\"z\"]"]
+extra-fd verbatim [0,"[\"x\",\"y\",\"z\"]"]
+argv0 verbatim [0,"[\"x\",\"y\",\"z\"]"]
+execFile verbatim "[\"x\",\"y\",\"z\"]"
+execFile truthy non-boolean null "[\"x\",\"y\",\"z\"]"
+cross-spawn sync 0 "hi"
+cross-spawn async [0,"hi"]
+cmd echo default "\"a b\" c"
+cmd echo verbatim "a b c"
+named cmd shell verbatim:false 0 "hi"
+quoted default "[\"a\\\"b\",\"c d\"]"
+quoted verbatim "[\"ab c d\"]"#
+    } else {
+        r#"spawnSync default "[\"x y\",\"z\"]" 0
+spawnSync verbatim "[\"x y\",\"z\"]" 0
+execFileSync verbatim "[\"x y\",\"z\"]"
+spawn verbatim [0,"[\"x y\",\"z\"]"]
+extra-fd verbatim [0,"[\"x y\",\"z\"]"]
+argv0 verbatim [0,"[\"x y\",\"z\"]"]
+execFile verbatim "[\"x y\",\"z\"]"
+execFile truthy non-boolean null "[\"x y\",\"z\"]"
+quoted default "[\"a\\\"b\",\"c d\"]"
+quoted verbatim "[\"a\\\"b\",\"c d\"]"#
+    };
+    for line in expected.lines() {
+        assert!(stdout.contains(line), "missing {line:?} in:\n{stdout}");
+    }
+    for name in ["spawn", "spawnSync", "fork", "execSync", "execFileSync"] {
+        assert!(
+            stdout.contains(&format!("validate {name} ERR_INVALID_ARG_TYPE")),
+            "validate {name}: {stdout}"
+        );
+    }
+    for name in ["exec", "execFile"] {
+        assert!(
+            stdout.contains(&format!("validate {name} OK")),
+            "validate {name}: {stdout}"
+        );
+    }
+}
+
 /// #165: dns.ADDRCONFIG / V4MAPPED / ALL are the platform's AI_* values,
 /// and Android's bionic has the BSD ones (AI_ADDRCONFIG 0x400, AI_V4MAPPED
 /// 0x800, AI_ALL 0x100 -- the libc crate's android/mod.rs), not glibc's 32 /

@@ -1224,6 +1224,30 @@ still can.
 
 On POSIX `windowsHide` does nothing, as under node.
 
+### 53a. `windowsVerbatimArguments`: the program token stays quoted
+
+oam honors `windowsVerbatimArguments` on Windows as node's
+`normalizeSpawnArguments` does: `shell` truthy forces it on (the JS layer's
+`shellSpawnPlan`), otherwise `!!options.windowsVerbatimArguments`, and the
+option is validated the way node validates it (spawn/spawnSync/fork and the
+Sync exec forms throw `ERR_INVALID_ARG_TYPE` for a non-null non-boolean; exec
+and execFile forward `!!`). The arguments reach the command line as libuv's
+`UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS` puts them there: every token as
+written, joined by single spaces, nothing quoted or escaped (measured on node
+v26.15.1: `["x y","z"]` default, `["x","y","z"]` verbatim, `'a"b'` -> `ab`).
+That covers the cross-spawn shape `spawn("cmd.exe", ["/d","/s","/c","\"echo
+hi\""], { windowsVerbatimArguments: true })`.
+
+One difference: libuv writes the FIRST token verbatim too, so a program path
+containing a space is split (`C:\Program Files\x.exe` starts `C:\Program`).
+oam's std-backed paths (`spawn`, `spawnSync`) still quote the program token --
+`raw_arg` reaches only the arguments -- so a spaced program still runs there
+with its argv0 intact; node fails with ENOENT (`/s/c` output, measured).
+The raw CreateProcessW path (`child_win::spawn_extra_verbatim`: argv0,
+extra-fd stdio) joins the program token verbatim like libuv.
+
+On POSIX `windowsVerbatimArguments` does nothing, as under node.
+
 _Extra-fd stdio and `destroy()`._ Destroying a readable stream on a numbered slot closes
 the pipe, as node's does, so the child's next write to it fails (case 452, run on Windows).
 On POSIX a read in flight holds the parent's end until it returns (`child_unix.rs` reads

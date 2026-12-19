@@ -26,6 +26,19 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
 
 ### Fixed
 
+- **`child_process` honors `windowsVerbatimArguments` on non-shell Windows spawns.**
+  Node's `normalizeSpawnArguments` sets it for a shell spawn (oam already did) and
+  otherwise takes `!!options.windowsVerbatimArguments`, putting every token on the
+  command line as written, joined by single spaces, nothing quoted or escaped (libuv's
+  `UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS`). oam validated nothing and quoted normally,
+  so `spawn(cmd, ['/d','/s','/c','"..."'], { windowsVerbatimArguments: true })` -- the
+  shape cross-spawn uses for an MCP SDK server -- handed cmd.exe a mangled command
+  line. `spawn`, `spawnSync`, `execFile`, `execFileSync` and `fork` now match node
+  v26.15.1: the option is validated as a boolean by `spawn`/`spawnSync`/`fork` and
+  the Sync exec forms (`ERR_INVALID_ARG_TYPE`), while `exec`/`execFile` forward `!!`.
+  One difference: a program path containing a space is not split (Rust std quotes the
+  program token; node's does not), so a spaced program still runs here where node
+  fails with ENOENT.
 - **`child.unref()` / `child.ref()` work (`node:child_process`).** Both were no-ops, so
   `spawn(cmd, { detached: true, stdio: 'ignore' }).unref()` still held the parent's event
   loop until the child exited. The child's parked wait is now filed under a handle key
