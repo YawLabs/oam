@@ -23721,6 +23721,14 @@
       // object read as a URL. A private field can only exist on an object this
       // constructor produced, and `#brand in value` asks that without throwing.
       #brand = true;
+      // What href was parsed from, for _ensure's re-parse fallback. A private
+      // field, not an own property: it differs between URLs with the same href
+      // ('HTTP://A/' vs 'http://a/') and must stay invisible to
+      // util.isDeepStrictEqual, urlToHttpOptions and Object.keys -- Node keeps
+      // its URL state in private fields too. The non-enumerable own property
+      // (Object.defineProperty) this replaced was ~23% of oam's `new URL()`
+      // cost in the url-parse benchmark.
+      #src = null;
       static [Symbol.for("oam.isURL")](value) {
         return value !== null && typeof value === "object" && #brand in value;
       }
@@ -23738,16 +23746,7 @@
         this._href = href;
         this._c = null;
         this._params = null;
-        // What href was parsed from, for _ensure. Non-enumerable: it differs
-        // between URLs with the same href ('HTTP://A/' vs 'http://a/'), so
-        // as an own enumerable property it made them unequal to
-        // util.isDeepStrictEqual and leaked into url.urlToHttpOptions().
-        Object.defineProperty(this, "_src", {
-          value: base === undefined ? [input] : [input, base],
-          writable: true,
-          configurable: true,
-          enumerable: false,
-        });
+        this.#src = base === undefined ? [input] : [input, base];
       }
       static canParse(input, base = undefined) {
         if (arguments.length === 0) throw new codes.ERR_MISSING_ARGS("url");
@@ -23772,8 +23771,8 @@
         try {
           this._c = globalThis.__oam.node.urlParse(this._href);
         } catch (err) {
-          if (!this._src) throw err;
-          this._c = globalThis.__oam.node.urlParse(...this._src);
+          if (!this.#src) throw err;
+          this._c = globalThis.__oam.node.urlParse(...this.#src);
         }
       }
       _update(part, value) {
@@ -23800,7 +23799,7 @@
         }
         this._href = href;
         this._c = null;
-        this._src = [value];
+        this.#src = [value];
         if (this._params) {
           this._ensure();
           this._params._parse(this._c.search);
