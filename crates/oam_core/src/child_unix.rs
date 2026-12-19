@@ -255,11 +255,9 @@ pub(crate) fn signal_name(num: i32) -> String {
 /// `env`, when given, is the child's whole environment, as in
 /// `child::spawn_child`; with none the child inherits this process's.
 ///
-/// `_detached` keeps the signature shared with child_win.rs, where it decides
-/// kill-on-close job membership. It is not yet honored here: node
-/// `setsid()`s the child, and without that a `detached` child stays in this
-/// process's session and process group, so a terminal's Ctrl+C (SIGINT) and
-/// hangup (SIGHUP) reach it as they reach oam (`child::spawn_child`).
+/// `detached` is node's option, honored here as in `child::spawn_child`: the
+/// child leads its own process group, so a terminal's Ctrl+C (SIGINT) sent to
+/// the parent's group does not reach it.
 /// `_windows_hide` is node's `windowsHide`, which node ignores on POSIX too.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_extra(
@@ -268,7 +266,7 @@ pub fn spawn_extra(
     cwd: Option<&str>,
     env: Option<&[(String, String)]>,
     stdio: &[StdioFd],
-    _detached: bool,
+    detached: bool,
     _windows_hide: bool,
     argv0: Option<&str>,
 ) -> Result<RawChild, String> {
@@ -376,6 +374,9 @@ pub fn spawn_extra(
     cmd.args(args);
     if let Some(argv0) = argv0 {
         cmd.arg0(argv0);
+    }
+    if detached {
+        cmd.process_group(0);
     }
     // 0/1/2 inherit by default; pre_exec overrides them when the spec says so.
     cmd.stdin(Stdio::inherit())

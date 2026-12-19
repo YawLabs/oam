@@ -502,9 +502,12 @@ cache, **on by default**, for ESM (static and dynamic import) and CJS user modul
   evaluation compiled (`modules.rs:1847-1878`).
 - `OAM_CODE_CACHE=0` turns it off (`:62-70`); `oam cache info|clean`; `oam compile`
   seeds embedded bytecode; e2e coverage at `e2e.rs:31889-32335`.
-- Eviction is age-only: once a day a detached thread deletes blobs older than 30 days
-  (`:370-489`). There is no size cap, and a hit never refreshes a blob's mtime, so a
-  blob used daily is still evicted at 30 days (a documented trade, `:380-384`).
+- Eviction is age-only in the 0.19.0 measurement below: once a day a detached thread
+  deletes blobs older than 30 days (`:370-489`). There is no size cap, and a hit never
+  refreshes a blob's mtime, so a blob used daily is still evicted at 30 days (a documented
+  trade, `:380-384`). *(Updated 2026-12-18: the sweep now also enforces a total-size cap --
+  default 512 MiB, `OAM_CODE_CACHE_MAX_BYTES` -- deleting the oldest-written blobs past it;
+  still no touch on hit. Landed on the `typed-oam-asks` branch.)*
 
 So the 3.0-3.6 s oam baseline was almost certainly a warm-cache number, and node's
 `NODE_COMPILE_CACHE` cold-warm delta is not headroom a new cache could add. The other
@@ -682,7 +685,9 @@ subdirectory (not `<dir>/oam/`), `enableCompileCache()` with no directory answer
 ENABLED with oam's default root and does not move the cache, and `process.exit()` /
 `flushCompileCache()` also write CommonJS modules whose body is still running. The size
 cap and the touch on hit are NOT on the branch (its `code_cache.rs` still says blobs are
-never rewritten on a hit), and neither are the smaller gaps listed last. The proposal is
+never rewritten on a hit), and neither are the smaller gaps listed last. *(Updated 2026-12-18:
+the size cap landed on `typed-oam-asks` -- `OAM_CODE_CACHE_MAX_BYTES`, default 512 MiB,
+oldest-written first -- with the touch on hit still not done.)* The proposal is
 kept below as the record of what was asked.
 
 - **API parity.** On `main`, `node:module` exports only `createRequire`, `builtinModules`,
@@ -761,7 +766,7 @@ warm compile cache, with the design's rules tested.
 | 4 | Gap 3 native fs.watch (PR 0 stopgap: probably drop) | 8-11 | PR #409 open; macOS kqueue file path, surface-gaps counts, measure-first, gate-3 ruling open |
 | 5 | Gap 1 extras: +1 cross-isolate Worker snapshot, +1.5-2 other 8 v8 names | 2.5-3 | not started |
 | 6 | Gap 2 step 2 full inheritance parity | +1.5-2 | test + fix branches committed (stacked on step 1); PRs to be opened |
-| 7 | Gap 4b node compile-cache API + size cap/LRU | 2-3 (inferred) | API implemented on `feat/compile-cache`, no PR yet; size cap/LRU not started |
+| 7 | Gap 4b node compile-cache API + size cap/LRU | 2-3 (inferred) | API implemented on `feat/compile-cache`, no PR yet; size cap landed on `typed-oam-asks` (2026-12-18); no LRU / touch on hit |
 | 8 | Gap 4c startup snapshot, after design review | see its design doc | design draft |
 | - | Gap 2 follow-up: HANDLE_LIST in spawn_child | 3-5, separate | not started |
 | - | Re-measure the `--help` linger in an idle ConPTY | < 0.5 | unowned |
