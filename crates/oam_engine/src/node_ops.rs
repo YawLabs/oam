@@ -579,6 +579,8 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, context: v8::Local<v8::C
         ("spawnWrite", op_spawn_write),
         ("spawnCloseStdin", op_spawn_close_stdin),
         ("spawnWait", op_spawn_wait),
+        ("spawnSetRef", op_spawn_set_ref),
+        ("spawnForget", op_spawn_forget),
         // Windows extra-fd stdio (CDP-over-pipe for browsers). Real on Windows,
         // platform-error stubs elsewhere.
         ("spawnExtra", op_spawn_extra),
@@ -11318,11 +11320,47 @@ fn op_spawn_wait(
         return;
     };
     let children = core_runtime!(scope).children();
-    crate::ops::spawn_op(
+    crate::ops::spawn_handle_op(
         scope,
         &mut rv,
+        oam_core::HandleKey::Child(handle),
         oam_core::child::child_wait(children, handle),
     );
+}
+
+/// `__oam.node.spawnSetRef(handle, referenced)`: `child.ref()` /
+/// `child.unref()` (node's ChildProcess#ref/#unref). The child keeps running
+/// either way; only whether its parked wait holds the event loop open
+/// changes. Applies to both registries: the plain one and the raw
+/// extra-fd/argv0 one, whose wait ops share the same `HandleKey::Child(handle)`
+/// key. Piped stdio reads are not filed under it (node keeps those alive
+/// after unref() too).
+fn op_spawn_set_ref(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    _rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    let Some(handle) = arg_child_handle(scope, &args, 0) else {
+        throw_type_error(scope, "spawnSetRef: valid child handle required");
+        return;
+    };
+    let referenced = args.get(1).boolean_value(scope);
+    core_runtime_mut!(scope).set_handle_ref(oam_core::HandleKey::Child(handle), referenced);
+}
+
+/// `__oam.node.spawnForget(handle)`: drop the child's handle-ref bookkeeping
+/// once its `spawnWait` settled (the child is gone; node drops the handle at
+/// that point too). Without it an unref'd child's entry would stay in the
+/// runtime's handle map for the rest of the process.
+fn op_spawn_forget(
+    scope: &mut v8::PinScope<'_, '_>,
+    args: v8::FunctionCallbackArguments<'_>,
+    _rv: v8::ReturnValue<'_, v8::Value>,
+) {
+    let Some(handle) = arg_child_handle(scope, &args, 0) else {
+        return;
+    };
+    core_runtime_mut!(scope).forget_handle(oam_core::HandleKey::Child(handle));
 }
 
 // ------------------------------------- extra-fd stdio (the raw-create spawn)
@@ -11562,7 +11600,12 @@ fn op_spawn_extra_wait(
         return;
     };
     let reg = core_runtime!(scope).raw_children();
-    crate::ops::spawn_op(scope, &mut rv, oam_core::child_extra::raw_wait(reg, handle));
+    crate::ops::spawn_handle_op(
+        scope,
+        &mut rv,
+        oam_core::HandleKey::Child(handle),
+        oam_core::child_extra::raw_wait(reg, handle),
+    );
 }
 
 #[cfg(any(windows, unix))]

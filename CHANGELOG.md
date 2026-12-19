@@ -37,6 +37,28 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
   saying strict mode is on. The untrusted-script warning also names
   `--allow-scripts=<pkg>`.
 
+### Fixed
+
+- **`child.unref()` / `child.ref()` work (`node:child_process`).** Both were no-ops, so
+  `spawn(cmd, { detached: true, stdio: 'ignore' }).unref()` still held the parent's event
+  loop until the child exited. The child's parked wait is now filed under a handle key
+  (`HandleKey::Child`) and `unref()`/`ref()` flip its reference count. Piped stdio still
+  holds the loop through its reads, as node's does.
+- **`detached: true` on Linux and macOS puts the child in its own process group.** It was
+  ignored on POSIX, so terminal signals sent to oam's group (Ctrl+C's `SIGINT` and the
+  terminal's hangup `SIGHUP`) reached the child. A full new session (`setsid`) is still not
+  started: a signal sent by pid still reaches the child, and a detached child that keeps the
+  terminal (`stdio: 'inherit'`) is a background process group, so a tty read stops it with
+  `SIGTTIN`. `setsid` needs a pre_exec unsafe hook; the unsafe-budget gate requires a
+  reviewed bump for one.
+- **The V8 bytecode cache sweep enforces a total-size cap (`OAM_CODE_CACHE_MAX_BYTES`,
+  default 512 MiB), oldest-written blobs first.** The 30-day age rule alone let one big
+  bundle recompiled by every release keep a ~28 MB blob per build for a month.
+- **An ipc child's `unref()` + `disconnect()` releases the loop.** `disconnect()` before the
+  child connected left the internal ipc listener referenced (`TCPServerWrap` in
+  `getActiveResourcesInfo`), so a parent waiting on it hung until the child exited
+  (measured 4060ms; node exits at 25ms). The listener is now unref'd on that path.
+
 ## [0.26.0] - 2026-12-18
 
 ### Fixed

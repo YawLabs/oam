@@ -1448,6 +1448,13 @@ pub enum HandleKey {
     /// when its last 'message' listener goes, and the worker may then exit
     /// with the receive still waiting (#401).
     ParentPort,
+    /// A `child_process` child (both the plain and the raw extra-fd/argv0
+    /// registry): its parked wait (`spawnWait` / `spawnExtraWait`).
+    /// `child.unref()` lets the loop exit with the child still running, and
+    /// `child.ref()` puts it back (node's ChildProcess#ref/#unref). Piped
+    /// stdout/stderr reads are NOT filed here: they hold the loop on their
+    /// own after unref(), as node's do.
+    Child(u64),
 }
 
 /// What [`CoreRuntime`] remembers per [`HandleKey`].
@@ -10659,6 +10666,32 @@ mod tests {
         assert!(core.has_inflight(), "Tls(7) alone still pins the loop");
         core.set_handle_ref(other, false);
         assert!(!core.has_inflight());
+    }
+
+    #[test]
+    fn child_handle_ref_releases_only_that_child() {
+        let mut core = CoreRuntime::new().unwrap();
+        let child = HandleKey::Child(1);
+        core.spawn_handle_op(child, ops::sleep(60_000));
+        core.spawn_handle_op(HandleKey::Child(2), ops::sleep(60_000));
+        assert!(
+            core.has_inflight(),
+            "a child's wait pins the loop by default"
+        );
+        // child.unref(): only child 1 is released; child 2 still pins it.
+        core.set_handle_ref(child, false);
+        assert!(core.has_inflight(), "Child(2) is still referenced");
+        core.set_handle_ref(HandleKey::Child(2), false);
+        assert!(!core.has_inflight());
+        // child.ref() puts it back.
+        core.set_handle_ref(child, true);
+        assert!(core.has_inflight(), "Child(1) referenced again");
+        // forget_handle (spawnForget on exit) leaves no residue.
+        core.forget_handle(child);
+        assert!(
+            core.has_inflight(),
+            "the still-running op keeps its ref-ness"
+        );
     }
 
     #[test]
