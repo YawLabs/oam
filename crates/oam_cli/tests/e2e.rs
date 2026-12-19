@@ -35034,6 +35034,90 @@ server.listen(0, '127.0.0.1', () => {
     );
 }
 
+/// child.unref() releases the event loop (node's ChildProcess#ref/#unref):
+/// a detached child spawned with ignored stdio and then unref'd lets the
+/// parent exit at once, as it does on node. A piped child is a separate
+/// case -- its stdio streams still hold the loop, as they do on node -- so
+/// this pins the ignore case only. The child is `oam run -e`-less: a tiny
+/// script that sleeps longer than the parent's deadline, so a parent that
+/// still waited for its exit would be caught.
+#[test]
+fn child_unref_releases_the_event_loop() {
+    let sleeper = write_temp("child_unref_sleeper.mjs", "setTimeout(() => {}, 4000);\n");
+    let file = write_temp(
+        "child_unref_releases.mjs",
+        &format!(
+            r#"
+import {{ spawn }} from 'node:child_process';
+let t0 = 0;
+process.on('exit', (code) => console.log('exit=' + code + ' after=' + (Date.now() - t0)));
+const child = spawn(process.execPath, ['run', '--no-check', {sleeper:?}], {{ detached: true, stdio: 'ignore' }});
+child.unref();
+t0 = Date.now();
+"#,
+            sleeper = sleeper.to_str().unwrap()
+        ),
+    );
+    let (status, stdout, stderr) = oam_bounded(
+        &["run", file.to_str().unwrap(), "--no-check"],
+        std::time::Duration::from_secs(20),
+    );
+    let status = status.unwrap_or_else(|| {
+        panic!(
+            "still alive at 20s: an unref'd child held the loop\nstdout: {stdout}\nstderr: {stderr}"
+        )
+    });
+    assert!(
+        status.success(),
+        "exit {status}\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    let after = exit_after_ms(&stdout);
+    assert!(
+        after < 1500,
+        "exited {after}ms after child.unref(): the loop was held\nstdout: {stdout}"
+    );
+}
+
+/// ref() after unref() pins the loop again: a child unref'd then re-ref'd
+/// keeps the parent alive until the child exits.
+#[test]
+fn child_ref_after_unref_keeps_the_event_loop() {
+    let sleeper = write_temp("child_ref_sleeper.mjs", "setTimeout(() => {}, 1200);\n");
+    let file = write_temp(
+        "child_ref_keeps.mjs",
+        &format!(
+            r#"
+import {{ spawn }} from 'node:child_process';
+let t0 = 0;
+process.on('exit', (code) => console.log('exit=' + code + ' after=' + (Date.now() - t0)));
+const child = spawn(process.execPath, ['run', '--no-check', {sleeper:?}], {{ stdio: 'ignore' }});
+child.unref();
+child.ref();
+t0 = Date.now();
+"#,
+            sleeper = sleeper.to_str().unwrap()
+        ),
+    );
+    let (status, stdout, stderr) = oam_bounded(
+        &["run", file.to_str().unwrap(), "--no-check"],
+        std::time::Duration::from_secs(20),
+    );
+    let status = status.unwrap_or_else(|| {
+        panic!(
+            "still alive at 20s: ref() did not re-pin the loop\nstdout: {stdout}\nstderr: {stderr}"
+        )
+    });
+    assert!(
+        status.success(),
+        "exit {status}\nstdout: {stdout}\nstderr: {stderr}"
+    );
+    let after = exit_after_ms(&stdout);
+    assert!(
+        after >= 900,
+        "exited {after}ms after ref(): the child's ~1200ms lifetime did not hold the loop\nstdout: {stdout}"
+    );
+}
+
 // #140 parity: net.connect({ timeout }) must arm the idle timer at
 // construction (createConnection wires options.timeout to setTimeout), where
 // the existing coverage only drives the setTimeout() method. A connection

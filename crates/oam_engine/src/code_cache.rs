@@ -783,6 +783,31 @@ const TMP_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 /// (under a user-named directory a superseded build is a sibling directory,
 /// which [`maybe_sweep`] visits too).
 const BLOB_MAX_AGE: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+/// Default total-size cap on the `.v8c` blobs kept under one cache root: 512
+/// MiB. Age alone does not bound the directory: one big bundle recompiled by
+/// every release is a new content-addressed blob per build (a 20 MB CLI bundle
+/// here measured ~28 MB of bytecode per build), and a month of daily builds
+/// keeps them all. When the surviving blobs total more than this, the
+/// oldest-written go first until the total fits -- blobs are never rewritten
+/// on a hit, so mtime is the write time, not a last-use time.
+///
+/// `OAM_CODE_CACHE_MAX_BYTES` overrides the cap (a positive whole number of
+/// bytes); unset, empty, `0` or non-numeric keeps the default, the same shape
+/// as `OAM_MAX_BODY_BYTES`.
+const BLOB_TOTAL_MAX_BYTES: u64 = 512 * 1024 * 1024;
+
+/// The total-size cap a sweep enforces, from `OAM_CODE_CACHE_MAX_BYTES`
+/// (see [`BLOB_TOTAL_MAX_BYTES`]). Read once: the env is fixed for a run.
+fn blob_total_cap() -> u64 {
+    static CAP: OnceLock<u64> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        std::env::var("OAM_CODE_CACHE_MAX_BYTES")
+            .ok()
+            .and_then(|raw| raw.trim().parse::<u64>().ok())
+            .filter(|&n| n > 0)
+            .unwrap_or(BLOB_TOTAL_MAX_BYTES)
+    })
+}
 
 /// Opportunistic eviction. At most once per process for each cache root, and
 /// only when the stamp says the last STARTED sweep is older than
@@ -893,6 +918,10 @@ struct SweepReport {
     tmp_files: usize,
     blobs: usize,
     seed_tombstones: usize,
+    /// Blobs removed by the total-size cap (also counted in `blobs`): the
+    /// oldest-written `.v8c` files when the surviving total exceeded
+    /// [`BLOB_TOTAL_MAX_BYTES`].
+    capped_blobs: usize,
 }
 
 /// Delete stale entries under `root` (see [`maybe_sweep`]). The stamp is
@@ -906,7 +935,21 @@ struct SweepReport {
 /// unit-tested against files with set mtimes. Shard directories are left in
 /// place: removing an empty one would race a concurrent `store`'s
 /// `create_dir_all` + write.
+///
+/// Two passes over the `.v8c` blobs: the age rule above, then -- only when
+/// the blobs that survive it still total more than the cap
+/// ([`BLOB_TOTAL_MAX_BYTES`], or `OAM_CODE_CACHE_MAX_BYTES`) -- the
+/// oldest-written are removed until the total fits. Blobs are never rewritten
+/// on a hit, so mtime is the write time, not a last-use time; the cap is a
+/// bound on disk use, not an LRU.
 fn sweep(root: &Path, now: SystemTime) -> SweepReport {
+    sweep_capped(root, now, blob_total_cap())
+}
+
+/// [`sweep`] with the total-size cap passed in, so the cap rule is unit-tested
+/// against a fixture without the environment (the cap is read once per run by
+/// [`blob_total_cap`]).
+fn sweep_capped(root: &Path, now: SystemTime, cap: u64) -> SweepReport {
     fn older_than(path: &Path, now: SystemTime, age: Duration) -> bool {
         std::fs::metadata(path)
             .and_then(|m| m.modified())
@@ -914,7 +957,13 @@ fn sweep(root: &Path, now: SystemTime) -> SweepReport {
             .and_then(|m| now.duration_since(m).ok())
             .is_some_and(|elapsed| elapsed >= age)
     }
-    fn walk(dir: &Path, now: SystemTime, report: &mut SweepReport) {
+    /// One surviving `.v8c` blob: its path, size, and mtime (the write time).
+    fn walk(
+        dir: &Path,
+        now: SystemTime,
+        report: &mut SweepReport,
+        kept: &mut Vec<(PathBuf, u64, SystemTime)>,
+    ) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
@@ -927,7 +976,7 @@ fn sweep(root: &Path, now: SystemTime) -> SweepReport {
                 continue;
             };
             if file_type.is_dir() {
-                walk(&path, now, report);
+                walk(&path, now, report, kept);
                 continue;
             }
             if !file_type.is_file() {
@@ -939,11 +988,15 @@ fn sweep(root: &Path, now: SystemTime) -> SweepReport {
                 if older_than(&path, now, TMP_MAX_AGE) && std::fs::remove_file(&path).is_ok() {
                     report.tmp_files += 1;
                 }
-            } else if name.ends_with(".v8c")
-                && older_than(&path, now, BLOB_MAX_AGE)
-                && std::fs::remove_file(&path).is_ok()
-            {
-                report.blobs += 1;
+            } else if name.ends_with(".v8c") {
+                if older_than(&path, now, BLOB_MAX_AGE) {
+                    if std::fs::remove_file(&path).is_ok() {
+                        report.blobs += 1;
+                    }
+                } else if let Ok(meta) = entry.metadata() {
+                    let written = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                    kept.push((path, meta.len(), written));
+                }
             } else if name.ends_with(".seedrej")
                 && older_than(&path, now, BLOB_MAX_AGE)
                 && std::fs::remove_file(&path).is_ok()
@@ -958,7 +1011,23 @@ fn sweep(root: &Path, now: SystemTime) -> SweepReport {
     if !write_stamp(&root.join(SWEEP_STAMP), now) {
         return report;
     }
-    walk(root, now, &mut report);
+    let mut kept = Vec::new();
+    walk(root, now, &mut report, &mut kept);
+    // Size-cap pass: oldest-written first until the total fits.
+    let mut total: u64 = kept.iter().map(|(_, len, _)| *len).sum();
+    if total > cap {
+        kept.sort_by_key(|(_, _, written)| *written);
+        for (path, len, _) in kept {
+            if total <= cap {
+                break;
+            }
+            if std::fs::remove_file(&path).is_ok() {
+                total = total.saturating_sub(len);
+                report.blobs += 1;
+                report.capped_blobs += 1;
+            }
+        }
+    }
     report
 }
 
@@ -1340,7 +1409,8 @@ mod tests {
             SweepReport {
                 tmp_files: 1,
                 blobs: 1,
-                seed_tombstones: 1
+                seed_tombstones: 1,
+                capped_blobs: 0
             }
         );
         assert!(!shard.join(".1.0.tmp").exists());
@@ -1355,6 +1425,42 @@ mod tests {
             root.join(SWEEP_STAMP).exists(),
             "a completed sweep is stamped"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Blobs younger than `BLOB_MAX_AGE` that still total more than the cap:
+    /// the oldest-written go first until the total fits, and the newest is
+    /// kept. A second sweep under the cap removes nothing more.
+    #[test]
+    fn sweep_caps_total_bytes_oldest_written_first() {
+        let root = scratch("sweep-cap");
+        let shard = root.join("ab");
+        std::fs::create_dir_all(&shard).unwrap();
+        let now = SystemTime::now();
+        // Three 100-byte blobs, written an hour apart (newest last).
+        for (name, hours) in [("a.v8c", 3u64), ("b.v8c", 2), ("c.v8c", 1)] {
+            let p = shard.join(name);
+            std::fs::write(&p, vec![b'x'; 100]).unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(now - Duration::from_secs(hours * 3600))
+                .unwrap();
+        }
+        // Cap 250: one 100-byte blob must go (oldest = a), leaving 200 <= 250.
+        let report = sweep_capped(&root, now, 250);
+        assert_eq!(
+            report,
+            SweepReport {
+                tmp_files: 0,
+                blobs: 1,
+                seed_tombstones: 0,
+                capped_blobs: 1
+            }
+        );
+        assert!(!shard.join("a.v8c").exists(), "oldest written goes first");
+        assert!(shard.join("b.v8c").exists());
+        assert!(shard.join("c.v8c").exists());
+        // Under the cap nothing more is removed on the next sweep.
+        assert_eq!(sweep_capped(&root, now, 250), SweepReport::default());
         let _ = std::fs::remove_dir_all(&root);
     }
 

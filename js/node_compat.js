@@ -47528,6 +47528,10 @@
         this._extra = false;
         // A kill() issued before the native handle resolves parks here.
         this._pendingKill = null;
+        // node's ChildProcess#_handle ref-ness: true until unref(), and the
+        // value a handle that lands LATER (an ipc-bound spawn, a fork) must
+        // inherit through spawnSetRef.
+        this._refed = true;
       }
       // node (lib/internal/child_process.js): `using` a child kills it on
       // scope exit unless it was already killed.
@@ -47592,8 +47596,25 @@
         this._pendingKill = null;
         this.kill(signal);
       }
-      ref() { return this; }
-      unref() { return this; }
+      /** Apply a ref-ness set before the handle landed (an ipc-bound spawn). */
+      _flushPendingRef() {
+        if (this._handle != null && !this._refed) natives.spawnSetRef(this._handle, false);
+      }
+      // node's ChildProcess#ref/#unref: the child keeps running either way;
+      // only whether its parked wait holds the event loop open changes. Piped
+      // stdio reads still count on their own (measured on node v26.15.1:
+      // `stdio: 'pipe'` + unref() still waits for the child to exit,
+      // `'ignore'`/`'inherit'` + unref() lets the parent exit at once).
+      ref() {
+        this._refed = true;
+        if (this._handle != null) natives.spawnSetRef(this._handle, true);
+        return this;
+      }
+      unref() {
+        this._refed = false;
+        if (this._handle != null) natives.spawnSetRef(this._handle, false);
+        return this;
+      }
     }
 
     // Run `onReady` once the child has spawned, or invoke `callback(err)` if
@@ -47891,6 +47912,7 @@
       }
       cp._handle = info.handle;
       cp._flushPendingKill();
+      cp._flushPendingRef();
       cp.pid = info.pid;
 
       // A stream destroyed while the launch waited had no pipe to close
@@ -47940,6 +47962,7 @@
 
       natives.spawnExtraWait(cp._handle).then((result) => {
         cp._exited = true;
+        natives.spawnForget(cp._handle);
         cp.exitCode = result.code;
         cp.signalCode = result.signal;
         const emitExit = () => {
@@ -48587,6 +48610,7 @@
       if (info) {
         cp._handle = info.handle;
       cp._flushPendingKill();
+        cp._flushPendingRef();
         cp.pid = info.pid;
 
         queueMicrotask(() => {
@@ -48601,6 +48625,7 @@
 
         natives.spawnWait(info.handle).then((result) => {
           cp._exited = true;
+          natives.spawnForget(info.handle);
           cp.exitCode = result.code;
           cp.signalCode = result.signal;
           const emitExit = () => {
@@ -49111,6 +49136,7 @@
         if (info) {
           cp._handle = info.handle;
       cp._flushPendingKill();
+          cp._flushPendingRef();
           cp.pid = info.pid;
           queueMicrotask(() => {
           cp.emit("spawn");
@@ -49145,6 +49171,7 @@
 
           natives.spawnWait(info.handle).then((result) => {
             cp._exited = true;
+            natives.spawnForget(info.handle);
             cp.exitCode = result.code;
             cp.signalCode = result.signal;
             // 'exit' once the channel has been read to the child's end

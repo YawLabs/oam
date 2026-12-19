@@ -24,6 +24,22 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`child.unref()` / `child.ref()` work (`node:child_process`).** Both were no-ops, so
+  `spawn(cmd, { detached: true, stdio: 'ignore' }).unref()` still held the parent's event
+  loop until the child exited. The child's parked wait is now filed under a handle key
+  (`HandleKey::Child`) and `unref()`/`ref()` flip its reference count. Piped stdio still
+  holds the loop through its reads, as node's does.
+- **`detached: true` on Linux and macOS puts the child in its own process group.** It was
+  ignored on POSIX, so a terminal's Ctrl+C (`SIGINT`) sent to oam's group reached the
+  child. A full new session (`setsid`, which also detaches from the terminal's `SIGHUP`)
+  still needs a pre_exec unsafe hook; the unsafe-budget gate requires a reviewed bump for
+  one.
+- **The V8 bytecode cache sweep enforces a total-size cap (`OAM_CODE_CACHE_MAX_BYTES`,
+  default 512 MiB), oldest-written blobs first.** The 30-day age rule alone let one big
+  bundle recompiled by every release keep a ~28 MB blob per build for a month.
+
 ## [0.26.0] - 2026-12-18
 
 ### Fixed
