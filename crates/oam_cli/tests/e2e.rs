@@ -35213,7 +35213,8 @@ t0 = Date.now();
 /// A child routed through the raw extra-fd/argv0 registry (`spawnExtra`)
 /// shares `HandleKey::Child` with the plain registry: `unref()` must release
 /// its wait too. A 4-entry stdio array routes to that registry on
-/// win32/unix; slot 4 is 'ignore' so no extra stream holds the loop.
+/// win32/unix; the extra slot (index 3) is 'ignore' so no extra stream holds
+/// the loop.
 #[test]
 fn child_unref_releases_the_extra_fd_registry() {
     let sleeper = write_temp(
@@ -35383,21 +35384,16 @@ server.listen(0, '127.0.0.1', () => {
     }
 }
 
-// server.unref() lets the process exit with the server still listening
-// (node), whether called before listen() -- remembered and applied once
-// bound -- or after.
+// A detached child leads its own process group on POSIX (`process_group(0)`),
+// as node's does with `setsid`: the child's pgid differs from the parent's.
+// Unix-only: the branch is `#[cfg(unix)]` in `oam_core::child`.
 #[cfg(unix)] // the detached process group (`process_group(0)`) is a unix branch
 #[test]
 fn detached_child_leads_its_own_process_group() {
     // The child prints its own process group id (`ps -o pgid=`) and the
     // parent's; on node with `detached: true` the child's differs from the
-    // parent's (setsid/process_group(0)). Skip if `ps` cannot answer, rather
-    // than passing on a probe that saw nothing.
-    let out = bounded_output(std::process::Command::new("ps").args(["-o", "pgid=", "-p", "1"]));
-    if !out.status.success() {
-        eprintln!("skipping detached_child_leads_its_own_process_group: ps unavailable");
-        return;
-    }
+    // parent's (setsid/process_group(0)). `ps` is assumed present on a unix
+    // host (the script fails loudly if it is not: execFileSync throws).
     let file = write_temp(
         "detached_pgid.mjs",
         r#"
@@ -35429,6 +35425,9 @@ child.stdout.once('data', (d) => {
     );
 }
 
+// server.unref() lets the process exit with the server still listening
+// (node), whether called before listen() -- remembered and applied once
+// bound -- or after.
 #[test]
 fn net_server_unref_releases_the_event_loop() {
     let file = write_temp(
@@ -42433,6 +42432,99 @@ fn code_cache_opt_out_disables_produce() {
         count_v8c(&cache.join("bytecode")),
         0,
         "OAM_CODE_CACHE=0 must produce no bytecode blobs"
+    );
+
+    let _ = std::fs::remove_dir_all(&project_dir);
+}
+
+// OAM_CODE_CACHE_MAX_BYTES reaches the sweep through the real binary: a run
+// over a cache root whose blobs total more than the cap deletes the
+// oldest-written until the rest fit (and the program still works). The sweep
+// runs on a detached thread, so the script sleeps long enough for it to
+// finish before the process exits.
+#[test]
+fn code_cache_max_bytes_caps_the_bytecode_directory() {
+    let project_dir = scratch_dir("bytecode-cap");
+    let cache = project_dir.join("oam-cache");
+    let bytecode = cache.join("bytecode");
+
+    // Two modules so the first run writes more than one blob.
+    std::fs::write(project_dir.join("lib.cjs"), "module.exports = 21 * 2;\n").unwrap();
+    let entry = project_dir.join("main.cjs");
+    std::fs::write(
+        &entry,
+        "const v = require('./lib.cjs');\nconsole.log('v=' + v);\nsetTimeout(() => {}, 1500);\n",
+    )
+    .unwrap();
+
+    let run = |cap: Option<&str>| {
+        let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_oam"));
+        cmd.suite_env()
+            .args(["run", entry.to_str().unwrap()])
+            .current_dir(&project_dir)
+            .env("OAM_CACHE_DIR", &cache);
+        if let Some(cap) = cap {
+            cmd.env("OAM_CODE_CACHE_MAX_BYTES", cap);
+        }
+        cmd.output_within_deadline()
+    };
+
+    // Run 1: populate the cache (no sweep: the root did not exist at load).
+    let out1 = run(None);
+    assert!(
+        out1.status.success(),
+        "first run should succeed; stderr: {}",
+        String::from_utf8_lossy(&out1.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out1.stdout).contains("v=42"));
+    let mut blobs = Vec::new();
+    collect_v8c(&bytecode, &mut blobs);
+    let total1: u64 = blobs
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .sum();
+    assert!(
+        blobs.len() >= 2 && total1 > 0,
+        "first run should write blobs; found {} totaling {total1}",
+        blobs.len()
+    );
+
+    // Run 2: cap at half the total. The sweep is due (no stamp yet), so it
+    // deletes the oldest-written blobs until the survivors fit.
+    let cap = (total1 / 2).max(1);
+    let out2 = run(Some(&cap.to_string()));
+    assert!(
+        out2.status.success(),
+        "capped run should succeed; stderr: {}",
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert!(String::from_utf8_lossy(&out2.stdout).contains("v=42"));
+
+    let mut after = Vec::new();
+    collect_v8c(&bytecode, &mut after);
+    let total2: u64 = after
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .sum();
+    assert!(
+        after.len() < blobs.len(),
+        "cap {cap} should have removed blobs: {} -> {}",
+        blobs.len(),
+        after.len()
+    );
+    // A blob the capped run itself re-produced after the sweep can land past
+    // the cap, so allow one blob's worth of slack over it.
+    let slack = after
+        .iter()
+        .filter_map(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .max()
+        .unwrap_or(0);
+    assert!(
+        total2 <= cap + slack,
+        "survivors total {total2} exceed cap {cap} (+ one blob of slack {slack})"
     );
 
     let _ = std::fs::remove_dir_all(&project_dir);

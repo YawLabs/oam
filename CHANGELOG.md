@@ -32,10 +32,12 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
   (`HandleKey::Child`) and `unref()`/`ref()` flip its reference count. Piped stdio still
   holds the loop through its reads, as node's does.
 - **`detached: true` on Linux and macOS puts the child in its own process group.** It was
-  ignored on POSIX, so a terminal's Ctrl+C (`SIGINT`) sent to oam's group reached the
-  child. A full new session (`setsid`, which also detaches from the terminal's `SIGHUP`)
-  still needs a pre_exec unsafe hook; the unsafe-budget gate requires a reviewed bump for
-  one.
+  ignored on POSIX, so terminal signals sent to oam's group (Ctrl+C's `SIGINT` and the
+  terminal's hangup `SIGHUP`) reached the child. A full new session (`setsid`) is still not
+  started: a signal sent by pid still reaches the child, and a detached child that keeps the
+  terminal (`stdio: 'inherit'`) is a background process group, so a tty read stops it with
+  `SIGTTIN`. `setsid` needs a pre_exec unsafe hook; the unsafe-budget gate requires a
+  reviewed bump for one.
 - **The V8 bytecode cache sweep enforces a total-size cap (`OAM_CODE_CACHE_MAX_BYTES`,
   default 512 MiB), oldest-written blobs first.** The 30-day age rule alone let one big
   bundle recompiled by every release keep a ~28 MB blob per build for a month.
