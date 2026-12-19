@@ -22242,6 +22242,133 @@ exec("echo hello-exec-cb", (err, stdout, stderr) => {
     assert!(stdout.contains("exec-stderr-type: string"), "{stdout}");
 }
 
+/// node's `windowsVerbatimArguments` spawn option, end to end. Node's
+/// `normalizeSpawnArguments` passes it to libuv as
+/// `UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS`: on Windows every token reaches the
+/// command line as written, joined by single spaces, nothing quoted or escaped
+/// -- and a `shell` spawn forces it on. oam ignored the option for non-shell
+/// spawns, so a cross-spawn-style `cmd.exe` spawn (`['/d','/s','/c','"echo
+/// hi"']`, shell: false, verbatim) arrived with the quotes escaped and failed.
+///
+/// Each spawn path is checked: spawnSync, spawn, the extra-fd path, the argv0
+/// path (all on the raw CreateProcessW backend on Windows), plus the per-API
+/// type check measured on node v26.15.1 (spawn/spawnSync/fork and the Sync
+/// exec forms throw ERR_INVALID_ARG_TYPE; exec and execFile forward
+/// `!!options.windowsVerbatimArguments` and never throw).
+#[test]
+fn child_process_windows_verbatim_arguments() {
+    let f = write_temp(
+        "cp_windows_verbatim.mjs",
+        r#"
+import cp from "node:child_process";
+const NODE = process.execPath;
+const argvScript = ["-e", "console.log(JSON.stringify(process.argv.slice(1)))", "x y", "z"];
+const out = (s) => JSON.stringify(String(s).trim());
+const collect = (child) =>
+  new Promise((res) => {
+    let s = "";
+    if (child.stdout) child.stdout.on("data", (d) => (s += d));
+    else if (child.stdio && child.stdio[1]) child.stdio[1].on("data", (d) => (s += d));
+    child.on("close", (code) => res([code, s.trim()]));
+    child.on("error", (e) => res(["ERR:" + e.code, s.trim()]));
+  });
+
+const def = cp.spawnSync(NODE, argvScript, {});
+const verb = cp.spawnSync(NODE, argvScript, { windowsVerbatimArguments: true });
+console.log("spawnSync default", out(def.stdout), def.status);
+console.log("spawnSync verbatim", out(verb.stdout), verb.status);
+console.log("execFileSync verbatim", out(cp.execFileSync(NODE, argvScript, { windowsVerbatimArguments: true })));
+console.log("spawn verbatim", JSON.stringify(await collect(cp.spawn(NODE, argvScript, { windowsVerbatimArguments: true }))));
+console.log("extra-fd verbatim", JSON.stringify(await collect(cp.spawn(NODE, argvScript, { stdio: ["ignore", "pipe", "pipe", "ignore"], windowsVerbatimArguments: true }))));
+const a0 = cp.spawn(NODE, argvScript, { argv0: "renamed", stdio: ["ignore", "pipe", "pipe"], windowsVerbatimArguments: true });
+console.log("argv0 verbatim", JSON.stringify(await collect({ stdio: a0.stdio, stdout: a0.stdout, on: (ev, fn) => a0.on(ev, fn) })));
+await new Promise((res) => cp.execFile(NODE, argvScript, { windowsVerbatimArguments: true }, (e, o) => { console.log("execFile verbatim", out(o)); res(); }));
+await new Promise((res) => cp.execFile(NODE, argvScript, { windowsVerbatimArguments: 1 }, (e, o) => { console.log("execFile truthy non-boolean", e && e.code, out(o)); res(); }));
+
+// Windows-only shapes: cmd.exe as the program with verbatim arguments.
+const cross = cp.spawnSync("cmd.exe", ["/d", "/s", "/c", '"echo hi"'], { shell: false, windowsVerbatimArguments: true, encoding: "utf8" });
+console.log("cross-spawn sync", cross.status, out(cross.stdout));
+console.log("cross-spawn async", JSON.stringify(await collect(cp.spawn("cmd.exe", ["/d", "/s", "/c", '"echo hi"'], { shell: false, windowsVerbatimArguments: true }))));
+const echoVerb = cp.spawnSync("cmd.exe", ["/c", "echo", "a b", "c"], { windowsVerbatimArguments: true, encoding: "utf8" });
+const echoDef = cp.spawnSync("cmd.exe", ["/c", "echo", "a b", "c"], { encoding: "utf8" });
+console.log("cmd echo default", out(echoDef.stdout));
+console.log("cmd echo verbatim", out(echoVerb.stdout));
+const shellCmd = cp.spawnSync("echo hi", [], { shell: "cmd.exe", windowsVerbatimArguments: false, encoding: "utf8" });
+console.log("named cmd shell verbatim:false", shellCmd.status, out(shellCmd.stdout));
+const q = (args, o) => cp.spawnSync(NODE, ["-e", "console.log(JSON.stringify(process.argv.slice(1)))", ...args], o).stdout.toString().trim();
+console.log("quoted default", JSON.stringify(q(['a"b', "c d"], {})));
+console.log("quoted verbatim", JSON.stringify(q(['a"b', "c d"], { windowsVerbatimArguments: true })));
+
+// The type check, form by form (value 1).
+const bad = 1;
+for (const [name, fn] of [
+  ["spawn", () => cp.spawn(NODE, ["-e", "0"], { stdio: "ignore", windowsVerbatimArguments: bad })],
+  ["spawnSync", () => cp.spawnSync(NODE, ["-e", "0"], { windowsVerbatimArguments: bad })],
+  ["fork", () => cp.fork("-e", [], { execArgv: [], windowsVerbatimArguments: bad })],
+  ["execSync", () => cp.execSync("echo hi", { windowsVerbatimArguments: bad })],
+  ["execFileSync", () => cp.execFileSync(NODE, ["-e", "0"], { windowsVerbatimArguments: bad })],
+  ["exec", () => cp.exec("echo hi", { windowsVerbatimArguments: bad }, () => {})],
+  ["execFile", () => cp.execFile(NODE, ["-e", "0"], { windowsVerbatimArguments: bad }, () => {})],
+]) {
+  try {
+    const r = fn();
+    if (r && r.on) r.on("error", () => {});
+    console.log("validate", name, "OK");
+  } catch (e) {
+    console.log("validate", name, e.code);
+  }
+}
+setTimeout(() => process.exit(0), 500);
+"#,
+    );
+    let out = oam(&["run", "--no-check", f.to_str().unwrap()]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(out.status.success(), "exit {}: {stdout}", out.status);
+    let expected = if cfg!(windows) {
+        r#"spawnSync default "[\"x y\",\"z\"]" 0
+spawnSync verbatim "[\"x\",\"y\",\"z\"]" 0
+execFileSync verbatim "[\"x\",\"y\",\"z\"]"
+spawn verbatim [0,"[\"x\",\"y\",\"z\"]"]
+extra-fd verbatim [0,"[\"x\",\"y\",\"z\"]"]
+argv0 verbatim [0,"[\"x\",\"y\",\"z\"]"]
+execFile verbatim "[\"x\",\"y\",\"z\"]"
+execFile truthy non-boolean null "[\"x\",\"y\",\"z\"]"
+cross-spawn sync 0 "hi"
+cross-spawn async [0,"hi"]
+cmd echo default "\"a b\" c"
+cmd echo verbatim "a b c"
+named cmd shell verbatim:false 0 "hi"
+quoted default "[\"a\\\"b\",\"c d\"]"
+quoted verbatim "[\"ab c d\"]"#
+    } else {
+        r#"spawnSync default "[\"x y\",\"z\"]" 0
+spawnSync verbatim "[\"x y\",\"z\"]" 0
+execFileSync verbatim "[\"x y\",\"z\"]"
+spawn verbatim [0,"[\"x y\",\"z\"]"]
+extra-fd verbatim [0,"[\"x y\",\"z\"]"]
+argv0 verbatim [0,"[\"x y\",\"z\"]"]
+execFile verbatim "[\"x y\",\"z\"]"
+execFile truthy non-boolean null "[\"x y\",\"z\"]"
+quoted default "[\"a\\\"b\",\"c d\"]"
+quoted verbatim "[\"a\\\"b\",\"c d\"]"#
+    };
+    for line in expected.lines() {
+        assert!(stdout.contains(line), "missing {line:?} in:\n{stdout}");
+    }
+    for name in ["spawn", "spawnSync", "fork", "execSync", "execFileSync"] {
+        assert!(
+            stdout.contains(&format!("validate {name} ERR_INVALID_ARG_TYPE")),
+            "validate {name}: {stdout}"
+        );
+    }
+    for name in ["exec", "execFile"] {
+        assert!(
+            stdout.contains(&format!("validate {name} OK")),
+            "validate {name}: {stdout}"
+        );
+    }
+}
+
 /// #165: dns.ADDRCONFIG / V4MAPPED / ALL are the platform's AI_* values,
 /// and Android's bionic has the BSD ones (AI_ADDRCONFIG 0x400, AI_V4MAPPED
 /// 0x800, AI_ALL 0x100 -- the libc crate's android/mod.rs), not glibc's 32 /
@@ -41733,6 +41860,293 @@ fn install_lifecycle_script_suppressed_by_trust() {
         out.status.success(),
         "should succeed when lifecycle scripts are trusted; stderr: {stderr}"
     );
+}
+
+/// A warm-tree project (no network) with the given `node_modules/<name>`
+/// packages, each a `package.json` with a `postinstall` writing a marker file,
+/// plus a matching package-lock.json. Returns the project directory.
+fn lifecycle_fixture(tag: &str, packages: &[&str]) -> PathBuf {
+    let pj = write_temp(
+        &format!("{tag}/package.json"),
+        &format!(r#"{{"name":"{tag}","version":"1.0.0"}}"#),
+    );
+    let dir = pj.parent().unwrap().to_path_buf();
+    let mut lock_packages = format!(r#""":{{"name":"{tag}","version":"1.0.0"}}"#);
+    for name in packages {
+        let pkg_dir = dir.join("node_modules").join(name);
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        std::fs::write(
+            pkg_dir.join("package.json"),
+            format!(
+                r#"{{"name":"{name}","version":"1.0.0","scripts":{{"postinstall":"echo ran > ran.txt"}}}}"#
+            ),
+        )
+        .unwrap();
+        lock_packages.push_str(&format!(
+            r#","node_modules/{name}":{{"version":"1.0.0","resolved":"https://example.invalid/{name}-1.0.0.tgz","integrity":"sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="}}"#
+        ));
+    }
+    std::fs::write(
+        dir.join("package-lock.json"),
+        format!(
+            r#"{{"name":"{tag}","version":"1.0.0","lockfileVersion":3,"packages":{{{lock_packages}}}}}"#
+        ),
+    )
+    .unwrap();
+    dir
+}
+
+fn lifecycle_install(dir: &std::path::Path, args: &[&str]) -> std::process::Output {
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_oam"));
+    cmd.suite_env()
+        .env_remove("OAM_IGNORE_SCRIPTS")
+        .env_remove("OAM_STRICT_SCRIPTS")
+        .env_remove("OAM_TRUST_FILE")
+        .args(args)
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"));
+    cmd.output_within_deadline()
+}
+
+#[test]
+fn install_allow_scripts_runs_named_packages_without_writing_trust_file() {
+    // `--allow-scripts=a,b` (comma-separated and repeatable, including a
+    // scoped name) runs those packages' scripts for this invocation only.
+    let dir = lifecycle_fixture("allow-scripts", &["fake-pkg", "@scope/widget"]);
+    let out = lifecycle_install(&dir, &["install", "--allow-scripts=fake-pkg,@scope/widget"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(
+        !stderr.contains("OAM-PKG0007"),
+        "no skip diagnostic for allowed packages; stderr: {stderr}"
+    );
+    assert!(
+        dir.join("node_modules/fake-pkg/ran.txt").is_file(),
+        "the allowed package's postinstall should have run; stderr: {stderr}"
+    );
+    assert!(
+        dir.join("node_modules/@scope/widget/ran.txt").is_file(),
+        "the allowed scoped package's postinstall should have run; stderr: {stderr}"
+    );
+    assert!(
+        !dir.join(".oam/trust.json").exists(),
+        "no project trust file may be written by --allow-scripts"
+    );
+
+    // Repeatable form, and a package NOT named is still skipped.
+    let dir = lifecycle_fixture("allow-scripts-dir", &["a", "b", "c"]);
+    let out = lifecycle_install(&dir, &["install", "--allow-scripts=a", "--allow-scripts=b"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(dir.join("node_modules/a/ran.txt").is_file());
+    assert!(dir.join("node_modules/b/ran.txt").is_file());
+    assert!(!dir.join("node_modules/c/ran.txt").exists());
+    assert!(stderr.contains("OAM-PKG0007"), "c is not allowed: {stderr}");
+    assert!(
+        stderr.contains("c@1.0.0"),
+        "the skipped package is named: {stderr}"
+    );
+    assert!(
+        stderr.contains("--allow-scripts=c"),
+        "the hint names the one-off flag: {stderr}"
+    );
+}
+
+#[test]
+fn install_allow_scripts_does_not_persist() {
+    // After an --allow-scripts install, a plain install is back to untrusted.
+    let dir = lifecycle_fixture("allow-scripts-persist", &["fake-pkg"]);
+    let out = lifecycle_install(&dir, &["install", "--allow-scripts=fake-pkg"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(dir.join("node_modules/fake-pkg/ran.txt").is_file());
+
+    // Drop the run-once stamp so the package is checked again. A plain
+    // install then skips it again (the allowed run left no trust entry) and
+    // says so; the earlier marker only shows it was not re-created.
+    std::fs::remove_dir_all(dir.join("node_modules/.oam/scripts-ran")).unwrap();
+    std::fs::remove_file(dir.join("node_modules/fake-pkg/ran.txt")).unwrap();
+    let out = lifecycle_install(&dir, &["install"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "warning-only skip exits 0: {stderr}");
+    assert!(
+        stderr.contains("OAM-PKG0007"),
+        "a later plain install must warn again; stderr: {stderr}"
+    );
+    assert!(
+        !dir.join("node_modules/fake-pkg/ran.txt").exists(),
+        "the script must not have run on the plain install; stderr: {stderr}"
+    );
+}
+
+#[test]
+fn install_trust_file_env_replaces_default_trust_files() {
+    // The override file trusts `override-pkg`; the project-local file trusts
+    // `local-pkg`. With OAM_TRUST_FILE set only the override list applies.
+    let dir = lifecycle_fixture("trust-file-env", &["override-pkg", "local-pkg"]);
+    std::fs::create_dir_all(dir.join(".oam")).unwrap();
+    std::fs::write(dir.join(".oam/trust.json"), r#"{"packages":["local-pkg"]}"#).unwrap();
+    let override_path = dir.join("override-trust.json");
+    std::fs::write(&override_path, r#"{"packages":["override-pkg"]}"#).unwrap();
+
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_oam"));
+    cmd.suite_env()
+        .env_remove("OAM_IGNORE_SCRIPTS")
+        .env_remove("OAM_STRICT_SCRIPTS")
+        .env("OAM_TRUST_FILE", &override_path)
+        .args(["install"])
+        .current_dir(&dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"));
+    let out = cmd.output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(
+        dir.join("node_modules/override-pkg/ran.txt").is_file(),
+        "override list is trusted; stderr: {stderr}"
+    );
+    assert!(
+        !dir.join("node_modules/local-pkg/ran.txt").exists(),
+        "the project-local file is replaced, not merged; stderr: {stderr}"
+    );
+    assert!(stderr.contains("OAM-PKG0007"), "{stderr}");
+    assert!(stderr.contains("local-pkg"), "{stderr}");
+
+    // A RELATIVE OAM_TRUST_FILE is ignored: the default files apply, so
+    // local-pkg runs and no override file is read.
+    let dir = lifecycle_fixture("trust-file-relative", &["override-pkg", "local-pkg"]);
+    std::fs::create_dir_all(dir.join(".oam")).unwrap();
+    std::fs::write(dir.join(".oam/trust.json"), r#"{"packages":["local-pkg"]}"#).unwrap();
+    std::fs::write(dir.join("trust.json"), r#"{"packages":["override-pkg"]}"#).unwrap();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_oam"));
+    cmd.suite_env()
+        .env_remove("OAM_IGNORE_SCRIPTS")
+        .env_remove("OAM_STRICT_SCRIPTS")
+        .env("OAM_TRUST_FILE", "trust.json")
+        .args(["install"])
+        .current_dir(&dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"));
+    let out = cmd.output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+    assert!(
+        dir.join("node_modules/local-pkg/ran.txt").is_file(),
+        "{stderr}"
+    );
+    assert!(
+        !dir.join("node_modules/override-pkg/ran.txt").exists(),
+        "a relative OAM_TRUST_FILE is ignored; stderr: {stderr}"
+    );
+}
+
+#[test]
+fn install_strict_scripts_fails_on_skipped_scripts() {
+    // Untrusted + --strict-scripts: OAM-PKG0007 is an error and exit != 0,
+    // and the diagnostic says strict mode is on.
+    let dir = lifecycle_fixture("strict-flag", &["fake-pkg"]);
+    let out = lifecycle_install(&dir, &["install", "--strict-scripts"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "strict mode must exit non-zero; stderr: {stderr}"
+    );
+    assert!(stderr.contains("OAM-PKG0007"), "{stderr}");
+    assert!(
+        stderr.contains("strict mode is on"),
+        "diagnostic must say strict mode is on; stderr: {stderr}"
+    );
+    assert!(!dir.join("node_modules/fake-pkg/ran.txt").exists());
+
+    // The env var does the same.
+    let dir = lifecycle_fixture("strict-env", &["fake-pkg"]);
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_oam"));
+    cmd.suite_env()
+        .env_remove("OAM_IGNORE_SCRIPTS")
+        .env("OAM_STRICT_SCRIPTS", "1")
+        .args(["install"])
+        .current_dir(&dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"));
+    let out = cmd.output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "OAM_STRICT_SCRIPTS=1 must fail; stderr: {stderr}"
+    );
+    assert!(stderr.contains("OAM-PKG0007"), "{stderr}");
+    assert!(stderr.contains("strict mode is on"), "{stderr}");
+
+    // Allowed for this invocation: nothing is skipped, so strict mode passes.
+    let dir = lifecycle_fixture("strict-allowed", &["fake-pkg"]);
+    let out = lifecycle_install(
+        &dir,
+        &["install", "--strict-scripts", "--allow-scripts=fake-pkg"],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "no skip, no error; stderr: {stderr}");
+    assert!(dir.join("node_modules/fake-pkg/ran.txt").is_file());
+    assert!(!stderr.contains("OAM-PKG0007"), "{stderr}");
+
+    // OAM_IGNORE_SCRIPTS skips a trusted package: strict fails on that too.
+    let dir = lifecycle_fixture("strict-ignore", &["fake-pkg"]);
+    std::fs::create_dir_all(dir.join(".oam")).unwrap();
+    std::fs::write(dir.join(".oam/trust.json"), r#"{"packages":["fake-pkg"]}"#).unwrap();
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_oam"));
+    cmd.suite_env()
+        .env("OAM_IGNORE_SCRIPTS", "1")
+        .env("OAM_STRICT_SCRIPTS", "1")
+        .args(["install"])
+        .current_dir(&dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"));
+    let out = cmd.output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "stderr: {stderr}");
+    assert!(stderr.contains("OAM-PKG0007"), "{stderr}");
+    assert!(stderr.contains("strict mode is on"), "{stderr}");
+}
+
+#[test]
+fn install_strict_scripts_fails_on_malformed_trust_file() {
+    // A malformed trust file is the same OAM-PKG0007 skip: a warning (exit 0)
+    // normally, an error (exit != 0) under strict mode.
+    let dir = lifecycle_fixture("strict-malformed", &["fake-pkg"]);
+    let bad_trust = dir.join("bad-trust.json");
+    std::fs::write(&bad_trust, "{ not json").unwrap();
+
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_oam"));
+    cmd.suite_env()
+        .env_remove("OAM_IGNORE_SCRIPTS")
+        .env_remove("OAM_STRICT_SCRIPTS")
+        .env("OAM_TRUST_FILE", &bad_trust)
+        .args(["install"])
+        .current_dir(&dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"));
+    let out = cmd.output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "warning-only is exit 0; stderr: {stderr}"
+    );
+    assert!(stderr.contains("OAM-PKG0007"), "{stderr}");
+    assert!(stderr.contains("malformed"), "{stderr}");
+
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_oam"));
+    cmd.suite_env()
+        .env_remove("OAM_IGNORE_SCRIPTS")
+        .env("OAM_STRICT_SCRIPTS", "1")
+        .env("OAM_TRUST_FILE", &bad_trust)
+        .args(["install"])
+        .current_dir(&dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"));
+    let out = cmd.output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "strict mode fails on a malformed trust file; stderr: {stderr}"
+    );
+    assert!(stderr.contains("OAM-PKG0007"), "{stderr}");
+    assert!(stderr.contains("strict mode is on"), "{stderr}");
 }
 
 #[test]

@@ -859,7 +859,7 @@ const KNOWN_CODES: &[(&str, &str)] = &[
     ),
     (
         "OAM-PKG0007",
-        "Warning: a package's lifecycle scripts were skipped. The message names the package, its version and the scripts; skipping dependency code is the default, not a failure. Allow one package with `oam trust add <package>`. The same code covers the blanket skip when OAM_IGNORE_SCRIPTS is set, a package whose own name does not match the name and registry path the lockfile gives it (its scripts are skipped whatever the trust list holds), and a trust file that does not parse (it is treated as empty).",
+        "Warning: a package's lifecycle scripts were skipped. The message names the package, its version and the scripts; skipping dependency code is the default, not a failure. Allow one package persistently with `oam trust add <package>`, or for one invocation only with `oam install --allow-scripts=<package>`. The trust list is read from `OAM_TRUST_FILE` (an absolute path) in place of the default files when that is set. The same code covers the blanket skip when OAM_IGNORE_SCRIPTS is set, a package whose own name does not match the name and registry path the lockfile gives it (its scripts are skipped whatever the trust list holds), and a trust file that does not parse (it is treated as empty). With `--strict-scripts` or `OAM_STRICT_SCRIPTS=1` every case is an error instead of a warning and fails the install.",
     ),
     (
         "OAM-PKG0008",

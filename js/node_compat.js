@@ -47033,6 +47033,22 @@
       }
     }
 
+    // node's normalizeSpawnArguments validates `windowsVerbatimArguments` the
+    // same way (measured on v26.15.1): a non-null non-boolean throws
+    // ERR_INVALID_ARG_TYPE from spawn, spawnSync and fork, and from execSync /
+    // execFileSync through spawnSync. exec and execFile hand spawn
+    // `!!options.windowsVerbatimArguments` (execFile's whitelist) and so never
+    // throw it -- a truthy non-boolean reaches spawn as true.
+    function validateWindowsVerbatimArguments(opts) {
+      if (opts.windowsVerbatimArguments != null && typeof opts.windowsVerbatimArguments !== "boolean") {
+        throw codes.ERR_INVALID_ARG_TYPE(
+          "options.windowsVerbatimArguments",
+          "boolean",
+          opts.windowsVerbatimArguments,
+        );
+      }
+    }
+
     /** Whether `cmd` names this runtime's own binary, for the self-spawn
      *  rewrite in normalizeArgs. A matching FILE NAME is not enough for a
      *  path: with oam installed or linked under another name (`node`), a
@@ -47364,6 +47380,7 @@
       const norm = normalizeArgs(command, args, options);
       const opts = norm.options;
       validateWindowsHide(opts);
+      validateWindowsVerbatimArguments(opts);
       const nativeOpts = {
         cwd: opts.cwd || undefined,
         // Exactly the child's environment, which replaces oam's own as node's
@@ -47378,6 +47395,10 @@
         // does; without it a console child shares this process's console
         // instead of paying for a hidden conhost.exe of its own.
         windowsHide: !!opts.windowsHide,
+        // Windows: the command line as written, joined by spaces and unquoted
+        // (libuv's UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS), node's
+        // normalizeSpawnArguments output. Ignored on POSIX, as under node.
+        windowsVerbatimArguments: !!opts.windowsVerbatimArguments,
         timeout: opts.timeout || 0,
         // What ends a child that outlives `timeout` or overflows `maxBuffer`:
         // a validated signal NAME, or undefined for the default (SIGTERM).
@@ -47810,6 +47831,8 @@
         shell: shellSpawnPlan(norm).shell,
         detached: !!opts.detached,
         windowsHide: !!opts.windowsHide,
+        // See spawnSync: verbatim command line on Windows.
+        windowsVerbatimArguments: !!opts.windowsVerbatimArguments,
         argv0: opts.argv0 || undefined,
       };
 
@@ -48463,6 +48486,7 @@
       const norm = normalizeArgs(command, args, options);
       const opts = norm.options;
       validateWindowsHide(opts);
+      validateWindowsVerbatimArguments(opts);
       const limits = spawnLimits(opts);
       // stdio: [..., 'ipc'] asks for a message channel, the same one fork()
       // sets up. Splice the slot out FIRST so a 4-entry array does not get
@@ -48585,6 +48609,9 @@
         // with this process, as under node; a detached one is left out.
         detached: !!opts.detached,
         windowsHide: !!opts.windowsHide,
+        // Windows: the command line as written, joined by spaces and unquoted
+        // (libuv's UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS); ignored on POSIX.
+        windowsVerbatimArguments: !!opts.windowsVerbatimArguments,
         argv0: opts.argv0 || undefined,
       };
 
@@ -48778,6 +48805,10 @@
       // The whitelist hands spawn `!!options.windowsHide`, so exec never
       // throws spawn's type check for it.
       spawnOpts.windowsHide = !!opts.windowsHide;
+      // On the whitelist too (node's execFile builds both as `!!`): exec
+      // forces shell: true so cmd.exe is already verbatim, but a truthy
+      // non-boolean arrives as true, matching node.
+      spawnOpts.windowsVerbatimArguments = !!opts.windowsVerbatimArguments;
       return collectExec(spawn(command, [], spawnOpts), command, opts, callback);
     }
 
@@ -48947,6 +48978,10 @@
       delete spawnOpts.timeout;
       delete spawnOpts.killSignal;
       spawnOpts.windowsHide = !!opts.windowsHide;
+      // Same whitelist treatment: `!!`, never the type check (measured on node
+      // v26.15.1 -- execFile(..., { windowsVerbatimArguments: 'yes' }) runs
+      // verbatim, and { ...: 1 } prints ["x","y","z"] rather than throwing).
+      spawnOpts.windowsVerbatimArguments = !!opts.windowsVerbatimArguments;
       const display = norm.args.length
         ? `${norm.command} ${norm.args.join(" ")}`
         : norm.command;
@@ -49017,6 +49052,7 @@
       args = (args || []).map(String);
       const opts = Object.assign({}, options);
       validateWindowsHide(opts);
+      validateWindowsVerbatimArguments(opts);
       // node's fork is a spawn(), so `timeout`, `signal` and `killSignal`
       // apply to it the same way.
       const limits = spawnLimits(opts);
@@ -49121,10 +49157,11 @@
           cwd: opts.cwd || undefined,
           env: forkEnv,
           shell: false,
-          // node's fork() forwards its options to spawn(), detached and
-          // windowsHide included.
+          // node's fork() forwards its options to spawn(), detached,
+          // windowsHide and windowsVerbatimArguments included.
           detached: !!opts.detached,
           windowsHide: !!opts.windowsHide,
+          windowsVerbatimArguments: !!opts.windowsVerbatimArguments,
         };
 
         // Synchronous spawn (node parity: fork() also yields a live pid

@@ -167,6 +167,21 @@ pub fn stdio_pipe_all() -> StdioSpec {
 /// and every child starts under `STARTF_USESHOWWINDOW` with `SW_HIDE` for it,
 /// else `SW_SHOWDEFAULT` (`child_win::show_window_for`), so a GUI child's
 /// first window opens hidden. Ignored on POSIX, as under node.
+///
+/// `windows_verbatim` is node's `windowsVerbatimArguments`, applied as libuv's
+/// `UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS` applies it: every token goes onto
+/// the command line as written, joined by single spaces, with no MSVCRT
+/// quoting or escaping (`make_program_args` in libuv src/win/process.c copies
+/// each token verbatim). Node's `normalizeSpawnArguments` turns it on for any
+/// truthy `shell` too, and oam's `shell` flag is already the cmd.exe rewrite
+/// (`shell_command`), which needs it. Ignored on POSIX, as under node.
+///
+/// One deliberate difference from libuv: it writes the FIRST token verbatim
+/// too, so a program path with a space is split (`C:\Program Files\tool.exe`
+/// becomes `C:\Program` + `Files\tool.exe`); Rust std always quotes the
+/// program token and `raw_arg` only reaches the arguments, so here a spaced
+/// program still runs, with intact argv0. Every caller node's SDKs use
+/// (`cmd.exe` by name, or an unspaced path) is unaffected.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_child(
     command: String,
@@ -178,6 +193,7 @@ pub fn spawn_child(
     detached: bool,
     windows_hide: bool,
     argv0: Option<String>,
+    windows_verbatim: bool,
 ) -> Result<(tokio::process::Child, u32), String> {
     let (prog, final_args) = if shell {
         shell_command(&command, &args)
@@ -199,10 +215,12 @@ pub fn spawn_child(
     let mut cmd = tokio::process::Command::new(&prog);
     #[cfg(windows)]
     {
-        if shell {
-            // Verbatim: hand cmd.exe the string as written (node's
-            // windowsVerbatimArguments). tokio's Command has raw_arg
-            // natively; the sync path below needs the std CommandExt trait.
+        // Verbatim for a shell spawn (cmd.exe parses its own quoting) and for
+        // the caller's `windowsVerbatimArguments: true`: the tokens as written,
+        // joined by spaces, nothing quoted -- libuv's
+        // UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS. tokio's Command has raw_arg
+        // natively; the sync path below needs the std CommandExt trait.
+        if shell || windows_verbatim {
             for a in &final_args {
                 cmd.raw_arg(a);
             }
@@ -251,7 +269,7 @@ pub fn spawn_child(
             // tokio's Command::arg0 is inherent on Unix (no CommandExt needed).
             cmd.arg0(argv0);
         }
-        let _ = windows_hide;
+        let _ = (detached, windows_hide, windows_verbatim);
     }
     // A detached child leads its own process group, as oam's tsgo daemon does
     // (`oam_ts/src/daemon.rs`): terminal signals sent to the parent's group
@@ -752,6 +770,11 @@ fn spawn_sync_failure(e: &std::io::Error, message: String) -> SpawnSyncResult {
 /// `kill_signal` is node's `killSignal`, by name: what ends a child that
 /// outlives `timeout_ms` or writes past `max_buffer` (`None` is SIGTERM, the
 /// default). See `end_sync_child` for what each platform does with it.
+///
+/// `windows_verbatim` is node's `windowsVerbatimArguments` as `spawn_child`
+/// documents it: on Windows the arguments go onto the command line joined by
+/// spaces and unquoted (libuv's UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS), forced
+/// on for a `shell` spawn, ignored on POSIX.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_sync(
     command: &str,
@@ -767,6 +790,7 @@ pub fn spawn_sync(
     detached: bool,
     windows_hide: bool,
     argv0: Option<String>,
+    windows_verbatim: bool,
 ) -> SpawnSyncResult {
     let (prog, final_args) = if shell {
         shell_command(command, args)
@@ -787,7 +811,9 @@ pub fn spawn_sync(
     let mut cmd = std::process::Command::new(&prog);
     #[cfg(windows)]
     {
-        if shell {
+        // Verbatim for a shell spawn and for windowsVerbatimArguments, as
+        // spawn_child applies them: the tokens as written, nothing quoted.
+        if shell || windows_verbatim {
             use std::os::windows::process::CommandExt;
             for a in &final_args {
                 cmd.raw_arg(a);
@@ -851,7 +877,7 @@ pub fn spawn_sync(
             use std::os::unix::process::CommandExt;
             cmd.arg0(argv0);
         }
-        let _ = windows_hide;
+        let _ = (detached, windows_hide, windows_verbatim);
     }
     // As in `spawn_child`: a detached child leads its own process group.
     #[cfg(unix)]
@@ -2452,6 +2478,7 @@ mod spawn_window_tests {
             detached,
             windows_hide,
             None,
+            false,
         );
         if let Some(e) = &result.error {
             panic!("spawn_sync failed: {} {}", e.code, e.message);
@@ -2477,6 +2504,7 @@ mod spawn_window_tests {
             false,
             windows_hide,
             None,
+            false,
         )
         .expect("spawn_child");
         // Bounded like the spawn_sync probes' 120 s timeout: a child that never
