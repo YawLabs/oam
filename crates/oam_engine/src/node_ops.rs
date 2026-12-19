@@ -10698,6 +10698,24 @@ fn opt_windows_hide(
     .is_some_and(|v| v.is_true())
 }
 
+/// node's `windowsVerbatimArguments` spawn option, read as the JS layer
+/// normalized it (`!!`, after node's boolean check). On Windows it decides the
+/// command line form as libuv's `UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS` does:
+/// every token as written, joined by single spaces, nothing quoted or escaped
+/// (`child::spawn_child` / `child::spawn_sync` / `child_win::spawn_extra_with`
+/// all take it; the shell paths already imply it). Ignored on POSIX, as under
+/// node.
+fn opt_windows_verbatim(
+    scope: &mut v8::PinScope<'_, '_>,
+    opts: Option<v8::Local<'_, v8::Object>>,
+) -> bool {
+    opts.and_then(|o| {
+        let key = v8::String::new(scope, "windowsVerbatimArguments")?;
+        o.get(scope, key.into())
+    })
+    .is_some_and(|v| v.is_true())
+}
+
 /// The `argv0` spawn option: the name the child's command line starts with.
 /// Node unshifts it onto the child's argv (lib/child_process.js, after any
 /// `shell` rewrite), so it becomes the child's `process.argv0` and -- under an
@@ -10893,6 +10911,7 @@ fn op_spawn_sync(
         .unwrap_or(0.0) as u64;
     let detached = opt_detached(scope, opts);
     let windows_hide = opt_windows_hide(scope, opts);
+    let windows_verbatim = opt_windows_verbatim(scope, opts);
     let max_buffer = opts
         .and_then(|o| {
             let key = v8::String::new(scope, "maxBuffer")?;
@@ -10973,7 +10992,9 @@ fn op_spawn_sync(
             timeout_ms,
             max_buffer,
             kill_signal.as_deref(),
-            shell,
+            // Verbatim command line: a shell spawn always (cmd.exe parses its
+            // own quoting), or the caller's windowsVerbatimArguments.
+            shell || windows_verbatim,
         );
         rv.set(spawn_sync_result_to_js(scope, result).into());
         return;
@@ -10993,6 +11014,7 @@ fn op_spawn_sync(
         detached,
         windows_hide,
         argv0,
+        windows_verbatim,
     );
 
     let obj = spawn_sync_result_to_js(scope, result);
@@ -11095,6 +11117,7 @@ fn op_spawn_async(
     let stdio = arg_stdio_spec(scope, opts, &core_runtime!(scope).sync_files());
     let detached = opt_detached(scope, opts);
     let windows_hide = opt_windows_hide(scope, opts);
+    let windows_verbatim = opt_windows_verbatim(scope, opts);
 
     // Read argv0 from the options object (node's spawn/child_process API).
     // Honored here on POSIX only (spawn_child: Command::arg0). On Windows an
@@ -11126,6 +11149,7 @@ fn op_spawn_async(
             detached,
             windows_hide,
             argv0,
+            windows_verbatim,
         )
     };
     match spawned {
@@ -11416,6 +11440,7 @@ fn op_spawn_extra(
 
     let detached = opt_detached(scope, opts);
     let windows_hide = opt_windows_hide(scope, opts);
+    let windows_verbatim = opt_windows_verbatim(scope, opts);
 
     // Read argv0 from the options object (node's spawn/child_process API).
     let argv0 = opt_argv0(scope, opts);
@@ -11435,10 +11460,12 @@ fn op_spawn_extra(
     let reg = core_runtime!(scope).raw_children();
     let ids = core_runtime!(scope).body_ids();
     // Windows hands cmd.exe its command line verbatim (see
-    // child_win::spawn_extra_verbatim); POSIX passes argv as an array either
-    // way.
+    // child_win::spawn_extra_verbatim), and does the same for a caller's
+    // windowsVerbatimArguments: true (node's option, libuv's
+    // UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS); POSIX passes argv as an array
+    // either way.
     #[cfg(windows)]
-    let spawned = if shell {
+    let spawned = if shell || windows_verbatim {
         oam_core::child_extra::spawn_extra_verbatim(
             &program,
             &program_args,

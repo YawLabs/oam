@@ -72,6 +72,7 @@ fn spawn_echoer(marker: &str) -> (tokio::process::Child, u32) {
         false,
         false,
         None,
+        false,
     )
     .expect("spawn echoer")
 }
@@ -239,6 +240,7 @@ async fn a_kill_recorded_after_the_exit_reports_the_real_exit() {
             false,
             false,
             None,
+            false,
         )
         .expect("spawn immediate-exit child");
         let (reg, handle) = register(child, pid);
@@ -819,6 +821,7 @@ fn run_sync(
         false,
         false,
         None,
+        false,
     )
 }
 
@@ -925,6 +928,7 @@ fn sync_sh_ended(
             false,
             false,
             None,
+            false,
         );
         let _ = done.send((
             result.error.map(|e| e.code),
@@ -1274,6 +1278,7 @@ async fn a_windows_exit_code_past_i32_max_is_the_unsigned_dword() {
         false,
         false,
         None,
+        false,
     )
     .expect("spawn exit -1 child");
     let (reg, handle) = register(child, pid);
@@ -1338,6 +1343,7 @@ async fn output_written_before_the_exit_is_read_after_the_wait() {
         false,
         false,
         None,
+        false,
     )
     .expect("spawn one-line writer");
     let (reg, handle) = register(child, pid);
@@ -1405,6 +1411,7 @@ async fn spawn_ready_sh(script: &str) -> (ChildRegistry, u64, tokio::task::JoinH
         false,
         false,
         None,
+        false,
     )
     .expect("spawn sh");
     let (reg, handle) = register(child, pid);
@@ -1475,6 +1482,168 @@ async fn a_signal_ignored_by_default_does_not_end_the_child() {
     );
 }
 
+/// node's `windowsVerbatimArguments: true` on a non-shell Windows spawn: the
+/// command line is written as libuv's `UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS`
+/// writes it -- the program, then every argument joined by single spaces, no
+/// MSVCRT quoting (`make_program_args` copies each token verbatim). Measured
+/// against node v26.15.1: `spawnSync(process.execPath, [..., "x y", "z"],
+/// { windowsVerbatimArguments: true })` gives `["x","y","z"]`, the default
+/// gives `["x y","z"]`.
+///
+/// cmd.exe stands in for node here because it does not consume its argv the
+/// way the CRT does -- it reads the raw command line itself, so `echo` prints
+/// the quotes back: the default quoting is visible as `"a b" c`, the verbatim
+/// command line as `a b c`. The cross-spawn shape (`cmd.exe` as the program,
+/// `['/d','/s','/c','"echo hi"']` verbatim, no shell) is the one an MCP SDK's
+/// spawn needs to reach cmd.exe's own `/s` quote stripping, and only works
+/// verbatim: quoted, cmd.exe sees `\"echo hi\"`.
+#[cfg(windows)]
+fn verbatim_sync(args: &[&str], verbatim: bool) -> oam_core::child::SpawnSyncResult {
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    oam_core::child::spawn_sync(
+        "cmd.exe",
+        &args,
+        None,
+        None,
+        None,
+        false,
+        20_000,
+        1 << 20,
+        None,
+        stdio_pipe_all(),
+        false,
+        false,
+        None,
+        verbatim,
+    )
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_verbatim_arguments_reaches_the_command_line_unquoted() {
+    // Control: the default command line is MSVCRT-quoted, visible through
+    // cmd.exe's own echo.
+    let default = verbatim_sync(&["/c", "echo", "a b", "c"], false);
+    assert_eq!(sync_error(&default), None);
+    assert_eq!(String::from_utf8_lossy(&default.stdout).trim(), "\"a b\" c");
+
+    let verbatim = verbatim_sync(&["/c", "echo", "a b", "c"], true);
+    assert_eq!(sync_error(&verbatim), None);
+    assert_eq!(verbatim.status, Some(0));
+    assert_eq!(
+        String::from_utf8_lossy(&verbatim.stdout).trim(),
+        "a b c",
+        "windows_verbatim_arguments: tokens joined by spaces, nothing quoted"
+    );
+
+    // An embedded quote reaches cmd.exe raw rather than as `\"` (node gives
+    // `x"y z` verbatim, `"x\"y" z` by default).
+    let quoted = verbatim_sync(&["/c", "echo", "x\"y", "z"], true);
+    assert_eq!(sync_error(&quoted), None);
+    assert_eq!(String::from_utf8_lossy(&quoted.stdout).trim(), "x\"y z");
+
+    // The cross-spawn shape: cmd.exe as the program, its `/c` argument
+    // carrying the outer quotes cmd's `/s` strips. Only the verbatim line
+    // reaches cmd.exe as `"echo hi"`.
+    let cross = ["/d", "/s", "/c", "\"echo hi\""];
+    let default_cross = verbatim_sync(&cross, false);
+    assert_ne!(
+        String::from_utf8_lossy(&default_cross.stdout).trim(),
+        "hi",
+        "control: the quoted line does not hand cmd.exe a bare echo hi"
+    );
+    let verbatim_cross = verbatim_sync(&cross, true);
+    assert_eq!(
+        sync_error(&verbatim_cross),
+        None,
+        "cross-spawn shape verbatim"
+    );
+    assert_eq!(verbatim_cross.status, Some(0));
+    assert_eq!(String::from_utf8_lossy(&verbatim_cross.stdout).trim(), "hi");
+}
+
+/// The same option through `spawn_child` (async) and the raw CreateProcessW
+/// path (`spawn_extra_verbatim`, which is also the argv0 path's backend):
+/// `cmd.exe /c echo "a b" c` prints its quotes back unless the command line
+/// is verbatim.
+#[cfg(windows)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn windows_verbatim_arguments_on_the_async_and_raw_paths() {
+    let args = || {
+        vec![
+            "/c".to_string(),
+            "echo".to_string(),
+            "a b".to_string(),
+            "c".to_string(),
+        ]
+    };
+    let (child, _pid) = spawn_child(
+        "cmd.exe".to_string(),
+        args(),
+        None,
+        None,
+        false,
+        stdio_pipe_all(),
+        false,
+        false,
+        None,
+        true,
+    )
+    .expect("spawn_child verbatim");
+    let output = tokio::time::timeout(std::time::Duration::from_secs(20), child.wait_with_output())
+        .await
+        .expect("wait")
+        .expect("wait_with_output");
+    assert!(output.status.success(), "spawn_child verbatim exit");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "a b c",
+        "spawn_child windows_verbatim_arguments"
+    );
+
+    let raw = oam_core::child_extra::spawn_extra_verbatim(
+        "cmd.exe",
+        &args(),
+        None,
+        None,
+        &[StdioFd::Ignore, StdioFd::ChildWrite, StdioFd::ChildWrite],
+        false,
+        false,
+        None,
+    )
+    .expect("spawn_extra_verbatim");
+    let reg: RawChildRegistry = Arc::new(Mutex::new(HashMap::new()));
+    let handle = 1u64;
+    reg.lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(handle, raw);
+    let mut got = Vec::new();
+    loop {
+        match tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            raw_read(reg.clone(), handle, 1),
+        )
+        .await
+        .expect("raw_read")
+        {
+            OpOutcome::Bytes(b) => got.extend_from_slice(&b),
+            OpOutcome::Done => break,
+            other => panic!("unexpected raw_read outcome {other:?}"),
+        }
+    }
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        raw_wait(reg.clone(), handle),
+    )
+    .await
+    .expect("raw_wait");
+    assert_eq!(
+        String::from_utf8_lossy(&got).trim(),
+        "a b c",
+        "spawn_extra_verbatim windows_verbatim_arguments"
+    );
+}
+
 /// Windows twin of the kill-after-exit test above: a kill recorded for a
 /// child that has already exited terminates nothing, so the report is the
 /// real exit code, not `{code: null, signal}`.
@@ -1492,6 +1661,7 @@ async fn a_kill_recorded_after_the_exit_reports_the_real_exit_win() {
             false,
             false,
             None,
+            false,
         )
         .expect("spawn immediate-exit child");
         let (reg, handle) = register(child, pid);
