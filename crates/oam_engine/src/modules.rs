@@ -1469,23 +1469,6 @@ fn normalize_lexically(path: &Path) -> PathBuf {
     out
 }
 
-/// Strip Windows verbatim (`\\?\`) prefixes that `std::fs::canonicalize`
-/// prepends, so a module identity never carries a form userland/JS never sees.
-/// No-op on non-Windows and on already-plain paths.
-fn strip_verbatim(path: PathBuf) -> PathBuf {
-    #[cfg(windows)]
-    {
-        let s = path.as_os_str().to_string_lossy();
-        if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-            return PathBuf::from(format!(r"\\{rest}"));
-        }
-        if let Some(rest) = s.strip_prefix(r"\\?\") {
-            return PathBuf::from(rest.to_string());
-        }
-    }
-    path
-}
-
 /// Whether `path` names a virtual module -- a `node:` builtin or an `oam:`
 /// runtime module -- rather than a file. The one spelling of that test.
 pub(crate) fn is_virtual_module(path: &Path) -> bool {
@@ -1519,18 +1502,19 @@ pub(crate) fn module_key(path: &Path) -> std::io::Result<PathBuf> {
     if is_virtual_module(path) {
         return Ok(path.to_path_buf());
     }
+    let resolver = oam_loader::default_resolver();
     #[cfg(windows)]
     if let Some(given) = path.to_str().filter(|s| !s.is_empty()) {
         let os = oam_core::FsPath::new(given.to_string());
-        return match std::fs::canonicalize(os.os()) {
-            Ok(real) => Ok(strip_verbatim(real)),
-            Err(_) => Ok(PathBuf::from(os.shown().into_owned())),
+        return match resolver.canonicalize(std::path::Path::new(os.os())) {
+            Some(real) => Ok(real),
+            None => Ok(PathBuf::from(os.shown().into_owned())),
         };
     }
     let absolute = std::path::absolute(path)?;
-    match std::fs::canonicalize(&absolute) {
-        Ok(real) => Ok(strip_verbatim(real)),
-        Err(_) => Ok(normalize_lexically(&absolute)),
+    match resolver.canonicalize(&absolute) {
+        Some(real) => Ok(real),
+        None => Ok(normalize_lexically(&absolute)),
     }
 }
 
@@ -5841,7 +5825,7 @@ pub(crate) fn dynamic_import_callback<'s>(
 /// separator -- a backslash as `%5C`.
 ///
 /// On Windows a backslash is a separator and becomes `/`, and a UNC path
-/// (`\\server\share\x`, which [`strip_verbatim`] makes of `\\?\UNC\...`)
+/// (`\\server\share\x`, which the loader's canonicalize makes of `\\?\UNC\...`)
 /// puts its server in the URL's host: `file://server/share/x`, as node's
 /// `pathToFileURL` does, not `file:////server/share/x` with an empty host
 /// that `fileURLToPath` rejects. The host is ASCII-lowercased as the URL

@@ -135,7 +135,35 @@ type H2Sender = http2::SendRequest<ReqBody>;
 /// the 400-fresh-origins loop; a slower link or a busier host widens the
 /// race this window covers. 0 us was tried in the aborted run before this
 /// one with no recorded sweep, so it is not claimed here.
+///
+/// A PROVEN origin (see [`FRESH_PROOFS`]) skips the wait for a request that
+/// may be resent: two parked connections in a row found still open
+/// [`SETTLE`] after parking is what proves it, never a response head (an
+/// origin that answers and closes still answers a reuse that beats its FIN),
+/// and a `POST` pays the gate whatever its origin has proven.
 const FRESH_GATE: Duration = Duration::from_micros(250);
+
+/// How many parked h1 connections an unmarked origin must have kept open
+/// past [`SETTLE`] before it stops paying [`FRESH_GATE`] on its just-parked
+/// entries. The evidence is the idle survival, never a response head: a
+/// connection an origin answers on and then closes still answers a reuse that
+/// beats its FIN, so counting heads would prove an origin that closes right
+/// after answering -- the very behaviour the gate covers -- and skip the gate
+/// for the next just-parked entry (#155 again). A connection found still open
+/// at a checkout at least [`SETTLE`] after it was parked is one the origin
+/// did not close after its last answer. Two in a row rather than one, because
+/// an origin can mix the two behaviours on one host:port (a `/redir` that
+/// answers and closes, a `/final` that keeps alive), and one surviving
+/// connection is not evidence about the next. A failure resets the count and
+/// marks the origin ([`PoolInner::saw_an_early_close`]), which clears it
+/// outright; a mark that runs out ([`DISTRUST`]) leaves the origin unproven,
+/// gated until it proves itself again.
+///
+/// And the proof never skips the gate for a request that may not be sent
+/// twice (a method [`super::send::is_idempotent`] refuses, `POST` above all):
+/// a hop written into a close is repaired by a resend, a lost `POST` is not.
+/// So a proven origin's `GET`s skip [`FRESH_GATE`]; its `POST`s still pay it.
+const FRESH_PROOFS: u8 = 2;
 
 /// How long a connection has to sit idle before it has shown it is staying
 /// open, for an origin that has closed one right after answering on it
@@ -280,6 +308,13 @@ struct PoolInner {
     /// Origins that closed a connection right after answering on it, and
     /// until when each is remembered for it: see [`SETTLE`].
     closes_early: Mutex<HashMap<PoolKey, Instant>>,
+    /// Consecutive parked connections found still open past [`SETTLE`], per
+    /// origin (capped at [`FRESH_PROOFS`]): an origin at the cap is proven to
+    /// keep parked connections alive and skips [`FRESH_GATE`] for requests
+    /// that may be resent (see [`Pool::reuse_h1`]). Cleared by an early close
+    /// ([`PoolInner::saw_an_early_close`]), so a marked origin is never
+    /// proven.
+    fresh_proven: Mutex<HashMap<PoolKey, u8>>,
 }
 
 struct IdleH1 {
@@ -327,6 +362,7 @@ impl Pool {
                 generation: AtomicU64::new(0),
                 reaper_started: AtomicBool::new(false),
                 closes_early: Mutex::new(HashMap::new()),
+                fresh_proven: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -355,6 +391,20 @@ impl Pool {
             .clear();
         self.inner
             .h2
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        // An emptied pool has learned nothing about its origins either: the
+        // marks and proofs describe connections that no longer exist, and a
+        // long-lived runtime would otherwise keep one entry per origin ever
+        // contacted.
+        self.inner
+            .closes_early
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        self.inner
+            .fresh_proven
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
@@ -392,6 +442,9 @@ impl Pool {
             }));
         };
         let is_connect = req.method() == Method::CONNECT;
+        // A method that may go out again (RFC 9110 s9.2.2): only those may
+        // skip the fresh gate on a proven origin (see [`FRESH_PROOFS`]).
+        let may_resend = super::send::is_idempotent(req.method());
         // Only a request that could not be sent again needs its method after
         // the send (a standard method's clone allocates nothing).
         let unresendable = follows
@@ -411,7 +464,7 @@ impl Pool {
             // out of the pool it emptied (`on_success`, `PoolInner::park`).
             let generation = self.inner.generation.load(Ordering::Relaxed);
             let conn = match self
-                .checkout(&key, allow_reuse, &mut dial, generation)
+                .checkout(&key, allow_reuse, may_resend, &mut dial, generation)
                 .await
             {
                 Ok(conn) => conn,
@@ -572,6 +625,7 @@ impl Pool {
         &self,
         key: &PoolKey,
         allow_reuse: bool,
+        may_resend: bool,
         dial: &mut Dial,
         generation: u64,
     ) -> Result<Conn, Checkout> {
@@ -579,7 +633,7 @@ impl Pool {
             if let Some(conn) = self.reuse_h2(key) {
                 return Ok(conn);
             }
-            if let Some(conn) = self.reuse_h1(key).await {
+            if let Some(conn) = self.reuse_h1(key, may_resend).await {
                 return Ok(conn);
             }
         }
@@ -697,7 +751,7 @@ impl Pool {
     /// the timer resolution -- so every back-to-back reuse paid that, not the
     /// window (fetch and `http.get` on loopback: 10.08 ms per request against
     /// 1.06 ms with the requests spaced past the window, node 0.41 ms).
-    async fn reuse_h1(&self, key: &PoolKey) -> Option<Conn> {
+    async fn reuse_h1(&self, key: &PoolKey, may_resend: bool) -> Option<Conn> {
         loop {
             let now = Instant::now();
             // Read before the idle lock: the two are never held together.
@@ -733,7 +787,20 @@ impl Pool {
                 }
                 continue;
             }
-            if let Some(delay) = fresh_delay(entry.parked_at, now, FRESH_GATE) {
+            // Still open this long after it was parked: the origin keeps
+            // parked connections alive (see [`FRESH_PROOFS`]). Evidence taken
+            // here, at the survival, never from a response head.
+            if parked_for >= SETTLE {
+                self.inner.note_reuse_success(key);
+            }
+            // Proven origins skip the wait (see [`FRESH_PROOFS`]) -- but only
+            // for a request that may be sent twice; a never-proven origin and
+            // a marked one (whose proof an early close clears) pay it too.
+            // The proof is only consulted when there is a wait to skip, and
+            // only for a method that could go out again.
+            if let Some(delay) = fresh_delay(entry.parked_at, now, FRESH_GATE)
+                && !(may_resend && self.inner.fresh_proven(key))
+            {
                 yield_until(now + delay, || entry.is_dead()).await;
                 if entry.is_dead() {
                     // The close landed during the wait -> drop.
@@ -941,6 +1008,43 @@ impl PoolInner {
         // Kept small: the marks that have run out go when one is added.
         marked.retain(|_, until| *until > now);
         marked.insert(key.clone(), now + DISTRUST);
+        // A marked origin is not proven: it pays the gate again until it has
+        // shown, twice over, that it keeps parked connections alive.
+        self.fresh_proven
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key);
+    }
+
+    /// A parked h1 connection was found still open [`SETTLE`] after it was
+    /// parked: the origin keeps parked connections alive. Counted up to
+    /// [`FRESH_PROOFS`], at which point the origin stops paying
+    /// [`FRESH_GATE`] at checkout for a request that may be resent. A marked
+    /// origin earns no proof: it keeps paying the gate while it is
+    /// distrusted, and starts from zero once the mark runs out.
+    ///
+    /// Locks: `closes_early` then `fresh_proven`, the order
+    /// [`PoolInner::saw_an_early_close`] takes them in, so a mark and a
+    /// proof never interleave (the check and the increment are atomic
+    /// against a mark). Callers hold no other pool lock.
+    fn note_reuse_success(&self, key: &PoolKey) {
+        let marked = self.closes_early.lock().unwrap_or_else(|e| e.into_inner());
+        if marked.get(key).is_some_and(|until| *until > Instant::now()) {
+            return;
+        }
+        let mut counts = self.fresh_proven.lock().unwrap_or_else(|e| e.into_inner());
+        let count = counts.entry(key.clone()).or_insert(0);
+        *count = (*count).saturating_add(1).min(FRESH_PROOFS);
+    }
+
+    /// Whether `key`'s origin has reached [`FRESH_PROOFS`] settled parks and
+    /// so skips [`FRESH_GATE`] for a request that may be resent.
+    fn fresh_proven(&self, key: &PoolKey) -> bool {
+        self.fresh_proven
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .is_some_and(|&count| count >= FRESH_PROOFS)
     }
 
     /// Park `entry`, the newest for `key`, or drop it (closing its
@@ -1049,9 +1153,28 @@ impl PoolInner {
             });
             !deque.is_empty()
         });
+        let live_keys: Vec<PoolKey> = idle
+            .iter()
+            .filter(|(_, deque)| !deque.is_empty())
+            .map(|(key, _)| key.clone())
+            .collect();
         drop(idle);
         let mut h2 = self.h2.lock().unwrap_or_else(|e| e.into_inner());
         h2.retain(|_, entry| !entry.sender.is_closed());
+        drop(h2);
+        // The two per-origin maps are pruned on the same pass as the idle
+        // entries: a mark that has run out says nothing, and a proof only
+        // means something while the origin has a parked connection to skip
+        // the gate for. Without this a long-lived runtime keeps one entry
+        // per origin ever contacted.
+        self.closes_early
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, until| *until > now);
+        self.fresh_proven
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|key, _| live_keys.contains(key));
         next
     }
 }
@@ -1591,7 +1714,7 @@ mod tests {
         let mut ages = Vec::new();
         for attempt in 0..3 {
             let started = Instant::now();
-            let mut young = pool.reuse_h1(&key).await;
+            let mut young = pool.reuse_h1(&key, true).await;
             let waited = started.elapsed();
             let age = young
                 .as_ref()
@@ -1661,7 +1784,7 @@ mod tests {
         released.settled().await;
         // Baseline: the same pop path once the entry is past the gate.
         tokio::time::sleep(FRESH_GATE * 2).await;
-        let old = pool.reuse_h1(&key).await;
+        let old = pool.reuse_h1(&key, true).await;
         assert!(
             old.is_some(),
             "the second parked entry must be available to the checkout once the gate is past"
@@ -1861,7 +1984,7 @@ mod tests {
         // "just parked" holds however long this thread is descheduled.
         let just_parked = Instant::now() + Duration::from_secs(5);
         push_idle(&pool, &key, dead_h1_sender().await, just_parked);
-        assert!(pool.reuse_h1(&key).await.is_none());
+        assert!(pool.reuse_h1(&key, true).await.is_none());
         assert!(pool.inner.closes_early(&key, Instant::now()));
         assert!(!pool.inner.closes_early(&other, Instant::now()));
 
@@ -1872,7 +1995,7 @@ mod tests {
         let (second, _keep_second) = h1_sender().await;
         push_idle(&pool, &key, sender, just_parked);
         push_idle(&pool, &key, second, just_parked);
-        assert!(pool.reuse_h1(&key).await.is_none());
+        assert!(pool.reuse_h1(&key, true).await.is_none());
         assert!(!pool.has_idle(&uri, Alpn::default()));
         assert_eq!(idle_count(&pool, &key), 2);
         pool.inner
@@ -1894,7 +2017,7 @@ mod tests {
             .parked_at = Instant::now() - SETTLE - Duration::from_millis(1);
         assert!(pool.has_idle(&uri, Alpn::default()));
         let conn = pool
-            .reuse_h1(&key)
+            .reuse_h1(&key, true)
             .await
             .expect("a settled entry is reused");
         assert!(conn.parked_for.is_some_and(|parked| parked >= SETTLE));
@@ -1903,7 +2026,7 @@ mod tests {
         // Another origin is untouched: its just-parked entry is handed out.
         let (sender, _keep_other) = h1_sender().await;
         push_idle(&pool, &other, sender, Instant::now());
-        assert!(pool.reuse_h1(&other).await.is_some());
+        assert!(pool.reuse_h1(&other, true).await.is_some());
     }
 
     fn idle_entry(sender: H1Sender, parked_at: Instant) -> IdleH1 {
@@ -2145,7 +2268,7 @@ mod tests {
             .entry(key.clone())
             .or_default()
             .push_back(entry);
-        assert!(pool.reuse_h1(&key).await.is_none());
+        assert!(pool.reuse_h1(&key, true).await.is_none());
         assert_eq!(idle_count(&pool, &key), 0);
         assert!(!pool.inner.closes_early(&key, Instant::now()));
     }
@@ -2159,7 +2282,7 @@ mod tests {
         let key = pool_key(&"http://gate.test/".parse().unwrap(), Alpn::default()).unwrap();
         let long_ago = Instant::now() - SETTLE - Duration::from_millis(1);
         push_idle(&pool, &key, dead_h1_sender().await, long_ago);
-        assert!(pool.reuse_h1(&key).await.is_none());
+        assert!(pool.reuse_h1(&key, true).await.is_none());
         assert!(!pool.inner.closes_early(&key, Instant::now()));
 
         pool.inner.saw_an_early_close(&key);
@@ -2195,7 +2318,7 @@ mod tests {
         // the entry is "just parked" however long this thread is descheduled
         // before the first poll, and the gate waits its whole window.
         push_idle(&pool, &key, sender, Instant::now() + Duration::from_secs(5));
-        let mut checkout = Box::pin(pool.reuse_h1(&key));
+        let mut checkout = Box::pin(pool.reuse_h1(&key, true));
         assert!(
             poll_once(checkout.as_mut()).is_pending(),
             "a just-parked live entry must enter the gate wait, not be handed out"
@@ -2238,6 +2361,113 @@ mod tests {
         );
     }
 
+    /// An origin that has proven (two parked connections still open
+    /// [`SETTLE`] after parking) it keeps parked connections alive is handed a
+    /// just-parked entry without the [`FRESH_GATE`] wait -- for a request that
+    /// may be resent. A request that may not (`POST`) pays the gate either
+    /// way; a marked origin earns no proof, an early close takes the proof
+    /// back, and a never-seen origin still waits. Evidence is taken only from
+    /// a parked entry that survived its [`SETTLE`], never from a response head.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_proven_origin_skips_the_fresh_gate_and_an_early_close_takes_the_proof_back() {
+        use std::task::{Context, Poll, Waker};
+        fn poll_once<F: Future + ?Sized>(fut: std::pin::Pin<&mut F>) -> Poll<F::Output> {
+            fut.poll(&mut Context::from_waker(Waker::noop()))
+        }
+        let pool = test_pool(Some(Duration::from_secs(90)));
+        let key = pool_key(&"http://gate.test/".parse().unwrap(), Alpn::default()).unwrap();
+        let other = pool_key(&"http://gate.test:8081/".parse().unwrap(), Alpn::default()).unwrap();
+        let settled = || Instant::now() - SETTLE - Duration::from_millis(1);
+        let young = || Instant::now() + Duration::from_secs(5);
+        assert!(
+            !pool.inner.fresh_proven(&key),
+            "a fresh origin starts unproven"
+        );
+
+        // A park that does NOT survive SETTLE proves nothing: found dead at
+        // the checkout (the very close the gate covers), the origin is
+        // marked, not proven.
+        push_idle(&pool, &key, dead_h1_sender().await, young());
+        assert!(pool.reuse_h1(&key, true).await.is_none());
+        assert!(!pool.inner.fresh_proven(&key));
+        assert!(pool.inner.closes_early(&key, Instant::now()));
+        pool.inner.fresh_proven.lock().unwrap().clear();
+        pool.inner.closes_early.lock().unwrap().remove(&key);
+
+        // One settled survivor is one proof, not enough: the just-parked
+        // entry still enters the wait.
+        let (sender, _keep) = h1_sender().await;
+        push_idle(&pool, &key, sender, settled());
+        assert!(pool.reuse_h1(&key, true).await.is_some());
+        assert_eq!(
+            pool.inner.fresh_proven.lock().unwrap().get(&key).copied(),
+            Some(1),
+            "a leader open past SETTLE counts as one proof"
+        );
+        let (sender, _keep) = h1_sender().await;
+        push_idle(&pool, &key, sender, young());
+        let mut checkout = Box::pin(pool.reuse_h1(&key, true));
+        assert!(
+            poll_once(checkout.as_mut()).is_pending(),
+            "an unproven origin's just-parked entry must still enter the fresh-gate wait"
+        );
+        drop(checkout);
+
+        // The second proof flips it: a just-parked entry is handed out at
+        // once for a request that may go out again (a GET).
+        let (sender, _keep) = h1_sender().await;
+        push_idle(&pool, &key, sender, settled());
+        assert!(pool.reuse_h1(&key, true).await.is_some());
+        assert!(pool.inner.fresh_proven(&key));
+        assert!(!pool.inner.fresh_proven(&other), "proof is per origin");
+        let (sender, _keep) = h1_sender().await;
+        push_idle(&pool, &key, sender, young());
+        let mut checkout = Box::pin(pool.reuse_h1(&key, true));
+        let handed = match poll_once(checkout.as_mut()) {
+            Poll::Ready(conn) => conn,
+            Poll::Pending => {
+                panic!("a proven origin's just-parked entry must not enter the gate wait")
+            }
+        };
+        let Proto::H1(sender, _) = handed.expect("the live entry is handed out").proto else {
+            panic!("an h1 pool must hand out an h1 sender");
+        };
+        assert!(!sender.is_closed());
+
+        // ...and NOT for one that may not be sent twice: a POST to the same
+        // proven origin still pays the full gate.
+        let (sender, _keep) = h1_sender().await;
+        push_idle(&pool, &key, sender, young());
+        let mut checkout = Box::pin(pool.reuse_h1(&key, false));
+        assert!(
+            poll_once(checkout.as_mut()).is_pending(),
+            "a proven origin's POST must still enter the fresh-gate wait"
+        );
+        drop(checkout);
+
+        // An early close takes the proof back, and a proof earned while the
+        // origin is marked does not count.
+        pool.inner.saw_an_early_close(&key);
+        assert!(!pool.inner.fresh_proven(&key));
+        pool.inner.note_reuse_success(&key);
+        pool.inner.note_reuse_success(&key);
+        assert!(
+            !pool.inner.fresh_proven(&key),
+            "a marked origin earns no proof"
+        );
+        assert!(pool.inner.closes_early(&key, Instant::now()));
+
+        // The gate is back: a just-parked entry waits again.
+        let (sender, _keep) = h1_sender().await;
+        push_idle(&pool, &other, sender, young());
+        let mut checkout = Box::pin(pool.reuse_h1(&other, true));
+        assert!(
+            poll_once(checkout.as_mut()).is_pending(),
+            "an unproven origin's just-parked entry must enter the gate wait"
+        );
+        drop(checkout);
+    }
+
     /// The pop-first invariant of [`Pool::reuse_h1`] (#155): the entry
     /// leaves the idle map when the checkout pops it, BEFORE the gate wait,
     /// so a concurrent checkout under the same key finds nothing rather
@@ -2258,14 +2488,14 @@ mod tests {
         let key = pool_key(&"http://gate.test/".parse().unwrap(), Alpn::default()).unwrap();
         // Stamped ahead of the clock, as in the FIN test above.
         push_idle(&pool, &key, sender, Instant::now() + Duration::from_secs(5));
-        let mut first = Box::pin(pool.reuse_h1(&key));
+        let mut first = Box::pin(pool.reuse_h1(&key, true));
         assert!(
             poll_once(first.as_mut()).is_pending(),
             "a just-parked live entry must enter the gate wait, not be handed out"
         );
         // While the first checkout sleeps, the entry is already its own.
         assert!(
-            pool.reuse_h1(&key).await.is_none(),
+            pool.reuse_h1(&key, true).await.is_none(),
             "a concurrent checkout must not steal the entry the first popped"
         );
         assert!(
@@ -2321,7 +2551,7 @@ mod tests {
         push_idle(&pool, &key, dead, parked_at);
         push_idle(&pool, &key, live, parked_at);
         let conn = pool
-            .reuse_h1(&key)
+            .reuse_h1(&key, true)
             .await
             .expect("the live entry behind the dead front must be handed out");
         let Proto::H1(handed, _) = conn.proto else {
@@ -2332,7 +2562,7 @@ mod tests {
             "the handed-out sender must be the live entry's, not the dead front's"
         );
         assert!(
-            pool.reuse_h1(&key).await.is_none(),
+            pool.reuse_h1(&key, true).await.is_none(),
             "both entries were consumed: the dead front dropped, the live one handed out"
         );
     }
@@ -2355,14 +2585,73 @@ mod tests {
             Instant::now() - IDLE - Duration::from_millis(10),
         );
         assert!(
-            pool.reuse_h1(&key).await.is_none(),
+            pool.reuse_h1(&key, true).await.is_none(),
             "an entry past the idle timeout must be dropped, not handed out"
         );
         let (fresh, _keep2) = h1_sender().await;
         push_idle(&pool, &key, fresh, Instant::now());
         assert!(
-            pool.reuse_h1(&key).await.is_some(),
+            pool.reuse_h1(&key, true).await.is_some(),
             "a fresh entry under the same pool must be handed out"
+        );
+    }
+
+    /// The two per-origin maps do not grow for the life of a long-lived pool:
+    /// [`Pool::destroy`] clears the marks and proofs, and a reaper pass
+    /// (`clear_expired`) drops a mark that has run out and a proof for an
+    /// origin with no parked connection left -- while a proof with a parked
+    /// connection behind it stays.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn destroy_clears_marks_and_proofs_and_a_reaper_pass_prunes_a_retained_origin() {
+        let pool = test_pool(Some(Duration::from_secs(90)));
+        let key = pool_key(&"http://gate.test/".parse().unwrap(), Alpn::default()).unwrap();
+        let other = pool_key(&"http://gate.test:8081/".parse().unwrap(), Alpn::default()).unwrap();
+
+        pool.inner.saw_an_early_close(&key);
+        pool.inner.note_reuse_success(&other);
+        pool.inner.note_reuse_success(&other);
+        assert!(pool.inner.closes_early(&key, Instant::now()));
+        assert!(pool.inner.fresh_proven(&other));
+        pool.destroy();
+        assert!(
+            pool.inner.closes_early.lock().unwrap().is_empty(),
+            "destroy clears the marks"
+        );
+        assert!(
+            pool.inner.fresh_proven.lock().unwrap().is_empty(),
+            "destroy clears the proofs"
+        );
+
+        // A reaper pass: the mark has run out, the proof has no parked
+        // connection behind it -- both go.
+        pool.inner
+            .closes_early
+            .lock()
+            .unwrap()
+            .insert(key.clone(), Instant::now() - Duration::from_secs(1));
+        pool.inner.note_reuse_success(&other);
+        pool.inner.note_reuse_success(&other);
+        assert!(pool.inner.fresh_proven(&other));
+        pool.inner.clear_expired(Duration::from_secs(90));
+        assert!(
+            !pool.inner.closes_early.lock().unwrap().contains_key(&key),
+            "a mark that has run out is pruned"
+        );
+        assert!(
+            !pool.inner.fresh_proven(&other),
+            "a proof for an origin with no parked connection is pruned"
+        );
+
+        // The same proof with a parked connection behind it survives.
+        let (sender, _keep) = h1_sender().await;
+        push_idle(&pool, &key, sender, Instant::now());
+        pool.inner.note_reuse_success(&key);
+        pool.inner.note_reuse_success(&key);
+        assert!(pool.inner.fresh_proven(&key));
+        pool.inner.clear_expired(Duration::from_secs(90));
+        assert!(
+            pool.inner.fresh_proven(&key),
+            "a proof with a parked connection under its origin stays"
         );
     }
 }

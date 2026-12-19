@@ -84,7 +84,7 @@ use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
 use oxc_span::SourceType;
 use oxc_transformer::{JsxOptions, JsxRuntime, TransformOptions, Transformer};
-pub use resolver::{Resolver, default_resolver};
+pub use resolver::{Resolver, default_fs_layout_changed, default_resolver};
 
 /// Transpilation failure: one or more ODIF diagnostics (origin: parse).
 #[derive(Debug, thiserror::Error)]
