@@ -24,6 +24,8 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
 
 ## [Unreleased]
 
+## [0.27.0] - 2026-12-19
+
 ### Added
 
 - **Per-invocation lifecycle-script trust for `oam install` (and `add` / `update`).**
@@ -7459,7 +7461,8 @@ releases.
 - The `fork` prewarm pool warms lazily, on first `fork()`.
 - `io_uring` read chunks grow from 64 KiB to 4 MiB, fixing large-file reads.
 
-[Unreleased]: https://github.com/YawLabs/oam/compare/v0.26.0...HEAD
+[Unreleased]: https://github.com/YawLabs/oam/compare/v0.27.0...HEAD
+[0.27.0]: https://github.com/YawLabs/oam/compare/v0.26.0...v0.27.0
 [0.26.0]: https://github.com/YawLabs/oam/compare/v0.25.0...v0.26.0
 [0.25.0]: https://github.com/YawLabs/oam/compare/v0.24.0...v0.25.0
 [0.24.0]: https://github.com/YawLabs/oam/compare/v0.23.1...v0.24.0
