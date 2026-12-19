@@ -313,6 +313,39 @@ pub enum InstallOutcome {
 
 // ── Public entry point ──────────────────────────────────────────────────
 
+/// Per-invocation lifecycle-script policy for [`install_with_options`].
+///
+/// The default (`--allow-scripts` empty, strict off) is what [`install`]
+/// uses: the trust list on disk decides, and a skipped script is a warning.
+#[derive(Debug, Default, Clone)]
+pub struct InstallOptions {
+    /// Package names whose lifecycle scripts are allowed for THIS call only,
+    /// unioned with the trust list. Nothing is written to disk. Each entry is
+    /// one name (`esbuild`, `@scope/pkg`); a comma-separated value
+    /// (`a,b`) is split too.
+    pub allow_scripts: Vec<String>,
+    /// Strict mode (`--strict-scripts`, `OAM_STRICT_SCRIPTS=1`): a skipped
+    /// lifecycle script -- an untrusted package, an identity mismatch,
+    /// `OAM_IGNORE_SCRIPTS`, or a malformed trust file -- is reported as an
+    /// `OAM-PKG0007` with `Severity::Error` (so the caller fails the
+    /// install) instead of a warning, and the message says strict mode is on.
+    pub strict_scripts: bool,
+}
+
+impl InstallOptions {
+    /// Split every entry on `,` and trim, dropping empties, so `a,b` and
+    /// repeated `--allow-scripts a --allow-scripts b` agree.
+    pub fn allow_script_names(&self) -> Vec<String> {
+        self.allow_scripts
+            .iter()
+            .flat_map(|raw| raw.split(','))
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+}
+
 /// Install packages from a lockfile.
 ///
 /// `project_dir` is the directory containing `package-lock.json`.
@@ -377,6 +410,20 @@ pub fn install(
     project_dir: &Path,
     frozen: bool,
     precompile: bool,
+) -> Result<InstallOutcome, Vec<Diagnostic>> {
+    install_with_options(project_dir, frozen, precompile, &InstallOptions::default())
+}
+
+/// [`install`], with the per-invocation lifecycle-script policy (see
+/// [`InstallOptions`]): `--allow-scripts` allows named packages for this call
+/// without writing a trust file, and `--strict-scripts` turns every skipped
+/// lifecycle script (`OAM-PKG0007`) into an error.
+#[allow(clippy::result_large_err)]
+pub fn install_with_options(
+    project_dir: &Path,
+    frozen: bool,
+    precompile: bool,
+    options: &InstallOptions,
 ) -> Result<InstallOutcome, Vec<Diagnostic>> {
     // `frozen` is the CI contract and nothing more: it says the lockfile must
     // not be *written*. It does not make this function resolve, and it cannot
@@ -463,7 +510,18 @@ pub fn install(
     // loop and run in one pass AFTER link_bins, so a script can call tools in
     // node_modules/.bin (which isn't populated until then).
     let mut pending_scripts: Vec<PendingScripts> = Vec::new();
-    let trust = crate::trust::TrustConfig::load(project_dir);
+    // Strict mode: the flag, or OAM_STRICT_SCRIPTS in the environment, so
+    // every command that reifies through this function (`install`, `add`,
+    // `update`, `remove`) obeys the variable, not just `oam install`.
+    let strict_scripts = options.strict_scripts || strict_scripts_env();
+    // The trust list, honoring `OAM_TRUST_FILE` (an absolute path replacing
+    // both default files) and strict mode for a malformed file's OAM-PKG0007.
+    let mut trust = crate::trust::TrustConfig::load_with(project_dir, strict_scripts);
+    // `--allow-scripts=<pkg,...>`: trust these packages for THIS call only.
+    // In memory -- no trust file is written.
+    for name in options.allow_script_names() {
+        trust.add(&name);
+    }
     // Per-package "scripts already ran" stamps live here. A marker is written
     // AFTER a package's lifecycle scripts complete successfully, so a warm
     // install can tell "extracted AND scripts ran" (skip) apart from
@@ -584,6 +642,7 @@ pub fn install(
                     &scripts_ran_dir,
                     &trust,
                     entry.optional,
+                    strict_scripts,
                     &mut errors,
                 )
             {
@@ -654,6 +713,7 @@ pub fn install(
                     &scripts_ran_dir,
                     &trust,
                     entry.optional,
+                    strict_scripts,
                     &mut errors,
                 ) {
                     pending_scripts.push(ps);
@@ -695,7 +755,7 @@ pub fn install(
 
     // A4: now that the tree and .bin shims are in place, run the lifecycle
     // scripts collected from trusted packages.
-    run_lifecycle_scripts(&pending_scripts, &node_modules, &mut errors);
+    run_lifecycle_scripts(&pending_scripts, &node_modules, strict_scripts, &mut errors);
 
     // --precompile walks EVERY package in the lockfile, not just the ones
     // extracted by THIS call: a warm tree (a prior `oam install` without the
@@ -1995,6 +2055,7 @@ fn check_lifecycle_scripts(
     scripts_ran_dir: &Path,
     trust: &crate::trust::TrustConfig,
     is_optional: bool,
+    strict_scripts: bool,
     errors: &mut Vec<Diagnostic>,
 ) -> Option<PendingScripts> {
     let content = std::fs::read_to_string(dest.join("package.json")).ok()?;
@@ -2032,12 +2093,13 @@ fn check_lifecycle_scripts(
     if manifest_name != Some(declared_name) || !url_agrees {
         errors.push(Diagnostic::new(
             "OAM-PKG0007",
-            Severity::Warning,
+            pkg0007_severity(strict_scripts),
             Origin::Install,
             format!(
-                "{declared_name}@{version} has lifecycle script(s) ({script_list}) -- skipped: the package in {} names itself '{}' and does not match the name and registry path the lockfile gives it, so no trust entry applies",
+                "{declared_name}@{version} has lifecycle script(s) ({script_list}) -- skipped: the package in {} names itself '{}' and does not match the name and registry path the lockfile gives it, so no trust entry applies{}",
                 dest.display(),
-                manifest_name.unwrap_or("?")
+                manifest_name.unwrap_or("?"),
+                pkg0007_strict_note(strict_scripts)
             ),
         ));
         return None;
@@ -2046,10 +2108,11 @@ fn check_lifecycle_scripts(
     if !trust.is_trusted(declared_name) {
         errors.push(Diagnostic::new(
             "OAM-PKG0007",
-            Severity::Warning,
+            pkg0007_severity(strict_scripts),
             Origin::Install,
             format!(
-                "{declared_name}@{version} has lifecycle script(s) ({script_list}) -- skipped; run 'oam trust add {declared_name}' to allow"
+                "{declared_name}@{version} has lifecycle script(s) ({script_list}) -- skipped; run 'oam trust add {declared_name}' to allow, or allow it for one install with --allow-scripts={declared_name}{}",
+                pkg0007_strict_note(strict_scripts)
             ),
         ));
         return None;
@@ -2090,6 +2153,7 @@ fn resolved_url_names(url: &str, name: &str) -> bool {
 fn run_lifecycle_scripts(
     pending: &[PendingScripts],
     node_modules: &Path,
+    strict_scripts: bool,
     errors: &mut Vec<Diagnostic>,
 ) {
     if pending.is_empty() {
@@ -2099,11 +2163,12 @@ fn run_lifecycle_scripts(
         for pkg in pending {
             errors.push(Diagnostic::new(
                 "OAM-PKG0007",
-                Severity::Warning,
+                pkg0007_severity(strict_scripts),
                 Origin::Install,
                 format!(
-                    "{}: lifecycle scripts skipped (OAM_IGNORE_SCRIPTS set)",
-                    pkg.pkg_name
+                    "{}: lifecycle scripts skipped (OAM_IGNORE_SCRIPTS set){}",
+                    pkg.pkg_name,
+                    pkg0007_strict_note(strict_scripts)
                 ),
             ));
         }
@@ -2157,10 +2222,41 @@ fn run_lifecycle_scripts(
     }
 }
 
+/// The severity of a "lifecycle scripts were skipped" diagnostic
+/// (`OAM-PKG0007`): a warning normally, an error under `--strict-scripts` /
+/// `OAM_STRICT_SCRIPTS=1` so the caller fails the install.
+fn pkg0007_severity(strict_scripts: bool) -> Severity {
+    if strict_scripts {
+        Severity::Error
+    } else {
+        Severity::Warning
+    }
+}
+
+/// What a strict-mode skip appends to its message, so the diagnostic itself
+/// says why it is an error; empty when strict mode is off.
+fn pkg0007_strict_note(strict_scripts: bool) -> &'static str {
+    if strict_scripts {
+        crate::trust::STRICT_SCRIPTS_NOTE
+    } else {
+        ""
+    }
+}
+
 /// Whether `OAM_IGNORE_SCRIPTS` requests skipping all lifecycle execution.
 fn scripts_globally_ignored() -> bool {
     matches!(
         std::env::var("OAM_IGNORE_SCRIPTS").as_deref(),
+        Ok("1") | Ok("true") | Ok("on") | Ok("yes")
+    )
+}
+
+/// Whether `OAM_STRICT_SCRIPTS` requests strict mode: every skipped lifecycle
+/// script (`OAM-PKG0007`) is an error instead of a warning. Same values as
+/// `OAM_IGNORE_SCRIPTS`.
+fn strict_scripts_env() -> bool {
+    matches!(
+        std::env::var("OAM_STRICT_SCRIPTS").as_deref(),
         Ok("1") | Ok("true") | Ok("on") | Ok("yes")
     )
 }
@@ -2817,6 +2913,7 @@ mod tests {
                 &scripts_ran_dir,
                 &empty,
                 false,
+                false,
                 &mut errors
             )
             .is_none()
@@ -2835,6 +2932,7 @@ mod tests {
             None,
             &scripts_ran_dir,
             &trusted,
+            false,
             false,
             &mut errors2,
         )
@@ -2877,7 +2975,7 @@ mod tests {
             is_optional: false,
         }];
         let mut errors = Vec::new();
-        run_lifecycle_scripts(&pending, &nm, &mut errors);
+        run_lifecycle_scripts(&pending, &nm, false, &mut errors);
 
         assert!(errors.is_empty(), "script should succeed; got {errors:?}");
         assert!(
@@ -4020,6 +4118,7 @@ mod tests {
                 &scripts_ran_dir,
                 &trust,
                 false,
+                false,
                 &mut errors
             )
             .is_none()
@@ -4039,6 +4138,7 @@ mod tests {
                 &scripts_ran_dir,
                 &trust,
                 false,
+                false,
                 &mut errors,
             )
             .is_none()
@@ -4055,6 +4155,7 @@ mod tests {
             Some("https://registry.example.invalid/other/-/other-1.0.0.tgz"),
             &scripts_ran_dir,
             &trust,
+            false,
             false,
             &mut errors,
         )
@@ -4257,7 +4358,7 @@ mod tests {
             is_optional: false,
         }];
         let mut errors = Vec::new();
-        run_lifecycle_scripts(&pending, &nm, &mut errors);
+        run_lifecycle_scripts(&pending, &nm, false, &mut errors);
 
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert_eq!(errors[0].code, "OAM-PKG0009");
@@ -4294,7 +4395,7 @@ mod tests {
             is_optional: true,
         }];
         let mut errors = Vec::new();
-        run_lifecycle_scripts(&pending, &nm, &mut errors);
+        run_lifecycle_scripts(&pending, &nm, false, &mut errors);
 
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert_eq!(errors[0].code, "OAM-PKG0009");
@@ -4356,7 +4457,7 @@ mod tests {
             },
         ];
         let mut errors = Vec::new();
-        run_lifecycle_scripts(&pending, &nm, &mut errors);
+        run_lifecycle_scripts(&pending, &nm, false, &mut errors);
 
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert_eq!(errors[0].code, "OAM-PKG0009");
@@ -4396,6 +4497,7 @@ mod tests {
                 is_optional: false,
             }],
             &nm,
+            false,
             &mut errors,
         );
         assert_eq!(errors.len(), 1, "{errors:?}");

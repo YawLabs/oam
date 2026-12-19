@@ -1612,6 +1612,15 @@ still run, and the failed one is tried again on the next install.
 trust list, like `npm --ignore-scripts`; the trusted packages are then reported with
 `OAM-PKG0007` too.
 
+`oam install --allow-scripts=<pkg[,pkg...]>` (repeatable, comma-separated) allows the named
+packages' scripts for that one invocation, unioned with the trust list, writing no file:
+`oam install --allow-scripts=esbuild` runs esbuild's postinstall without adding it to
+`.oam/trust.json`. `OAM_TRUST_FILE=<absolute path>` reads the trust list from that one file
+instead of the global and project-local ones (same schema; a relative or empty value is
+ignored; `oam trust` keeps the default files). `--strict-scripts` / `OAM_STRICT_SCRIPTS=1`
+turns every `OAM-PKG0007` -- untrusted, identity mismatch, `OAM_IGNORE_SCRIPTS`, malformed
+trust file -- into a non-zero exit with the message saying strict mode is on.
+
 A trust entry names a package, not a directory. For a package installed under an alias
 (`"x": "npm:other@1"`) the entry that applies is the real name the lockfile records
 (`other`), and scripts run only when that name, the `name` in the extracted

@@ -167,6 +167,21 @@ enum Command {
         /// time. Cached under node_modules/.oam/precompile/ for faster first run.
         #[arg(long, default_value = "false")]
         precompile: bool,
+        /// Allow lifecycle scripts for these packages FOR THIS INSTALL ONLY,
+        /// as a comma-separated list of package names (`esbuild`, `@scope/pkg`).
+        /// Unioned with the trust list; no trust file is written. Repeatable.
+        ///
+        /// The alternative to `oam trust add <pkg>` when a caller (a tool
+        /// installing a sidecar, say) may run a package's scripts without
+        /// changing who is trusted on disk afterwards.
+        #[arg(long, value_name = "PKG[,PKG...]", value_delimiter = ',', action = clap::ArgAction::Append)]
+        allow_scripts: Vec<String>,
+        /// Fail the install when any package's lifecycle scripts are skipped
+        /// (an untrusted package, an identity mismatch, OAM_IGNORE_SCRIPTS, or
+        /// an unparseable trust file -- every OAM-PKG0007), instead of warning
+        /// and exiting 0. Same as OAM_STRICT_SCRIPTS=1.
+        #[arg(long)]
+        strict_scripts: bool,
         /// Use this registry instead of the default, when resolving.
         #[arg(long)]
         registry: Option<String>,
@@ -229,6 +244,14 @@ enum Command {
         /// Report what would change, without changing anything.
         #[arg(long)]
         dry_run: bool,
+        /// Allow lifecycle scripts for these packages for THIS invocation only
+        /// (comma-separated; repeatable). Same as for `oam install`.
+        #[arg(long, value_name = "PKG[,PKG...]", value_delimiter = ',', action = clap::ArgAction::Append)]
+        allow_scripts: Vec<String>,
+        /// Fail when a package's lifecycle scripts are skipped (OAM-PKG0007).
+        /// Same as for `oam install`, or OAM_STRICT_SCRIPTS=1.
+        #[arg(long)]
+        strict_scripts: bool,
     },
     /// Update packages to the newest version their ranges already allow
     /// (npm update).
@@ -252,6 +275,14 @@ enum Command {
         /// Report what would change, without changing anything.
         #[arg(long)]
         dry_run: bool,
+        /// Allow lifecycle scripts for these packages for THIS invocation only
+        /// (comma-separated; repeatable). Same as for `oam install`.
+        #[arg(long, value_name = "PKG[,PKG...]", value_delimiter = ',', action = clap::ArgAction::Append)]
+        allow_scripts: Vec<String>,
+        /// Fail when a package's lifecycle scripts are skipped (OAM-PKG0007).
+        /// Same as for `oam install`, or OAM_STRICT_SCRIPTS=1.
+        #[arg(long)]
+        strict_scripts: bool,
     },
     /// Manage the trust list for lifecycle scripts.
     ///
@@ -261,6 +292,13 @@ enum Command {
     /// way to quiet the OAM-PKG0007 warning. Trust a package only if you would
     /// run its install script by hand. OAM_IGNORE_SCRIPTS=1 skips every script
     /// regardless of the trust list.
+    ///
+    /// Effects that do not write the trust list:
+    /// `oam install --allow-scripts=<pkg[,pkg...]>` allows those packages for
+    /// that one invocation; `OAM_TRUST_FILE=<absolute path>` reads the trust
+    /// list from that JSON file instead of the global and project-local ones;
+    /// `oam install --strict-scripts` (or OAM_STRICT_SCRIPTS=1) fails the
+    /// install when any package's scripts are skipped.
     Trust {
         #[command(subcommand)]
         action: TrustAction,
@@ -1735,8 +1773,17 @@ fn dispatch(cli: Cli) -> ExitCode {
         Command::Install {
             frozen_lockfile,
             precompile,
+            allow_scripts,
+            strict_scripts,
             registry,
-        } => install_command(*frozen_lockfile, *precompile, registry.as_deref(), cli.json),
+        } => install_command(
+            *frozen_lockfile,
+            *precompile,
+            allow_scripts,
+            *strict_scripts,
+            registry.as_deref(),
+            cli.json,
+        ),
         Command::Remove {
             packages,
             no_install,
@@ -1751,6 +1798,8 @@ fn dispatch(cli: Cli) -> ExitCode {
             registry,
             no_install,
             dry_run,
+            allow_scripts,
+            strict_scripts,
         } => add_command(
             packages,
             AddSaveOptions {
@@ -1761,6 +1810,10 @@ fn dispatch(cli: Cli) -> ExitCode {
                 registry: registry.as_deref(),
                 no_install: *no_install,
                 dry_run: *dry_run,
+                lifecycle: oam_loader::install::InstallOptions {
+                    allow_scripts: allow_scripts.clone(),
+                    strict_scripts: *strict_scripts,
+                },
             },
             cli.json,
         ),
@@ -1769,11 +1822,17 @@ fn dispatch(cli: Cli) -> ExitCode {
             registry,
             no_install,
             dry_run,
+            allow_scripts,
+            strict_scripts,
         } => update_command(
             packages,
             registry.as_deref(),
             *no_install,
             *dry_run,
+            &oam_loader::install::InstallOptions {
+                allow_scripts: allow_scripts.clone(),
+                strict_scripts: *strict_scripts,
+            },
             cli.json,
         ),
         Command::Trust { action } => {
@@ -2601,6 +2660,23 @@ fn report_loader_warnings(json: bool) {
     }
 }
 
+/// [`report_loader_warnings`], also reporting whether any drained warning was
+/// queued as an ERROR -- which the loader does only for a malformed trust
+/// file under `--strict-scripts` / `OAM_STRICT_SCRIPTS=1`. The caller folds
+/// that into its exit code.
+///
+/// A hard exit (`process.exit()` inside a lifecycle script's child does not
+/// affect the parent, and install runs no in-process JS) cannot skip this
+/// drain: install reaches it before the outcome is classified.
+fn report_loader_warnings_with_errors(json: bool) -> bool {
+    let mut saw_error = false;
+    for d in oam_loader::take_warnings() {
+        saw_error |= d.severity == Severity::Error;
+        render(&d, json);
+    }
+    saw_error
+}
+
 /// Ensure queued loader warnings survive a HARD exit. `process.exit()` tears
 /// the process down from inside the op -- the normal end-of-command drain
 /// never runs -- so every command that constructs a JsRuntime registers the
@@ -3051,6 +3127,8 @@ fn report_skipped_resolve(tree: &oam_pkg::resolve::Tree, json: bool) {
 fn install_command(
     frozen_lockfile: bool,
     precompile: bool,
+    allow_scripts: &[String],
+    strict_scripts_flag: bool,
     registry: Option<&str>,
     json: bool,
 ) -> ExitCode {
@@ -3075,11 +3153,21 @@ fn install_command(
         return code;
     }
 
-    let result = oam_loader::install::install(&project_dir, frozen_lockfile, precompile);
+    let options = oam_loader::install::InstallOptions {
+        allow_scripts: allow_scripts.to_vec(),
+        strict_scripts: strict_scripts_flag,
+    };
+    let result = oam_loader::install::install_with_options(
+        &project_dir,
+        frozen_lockfile,
+        precompile,
+        &options,
+    );
     // Deferred loader warnings queued during the install (a package tsconfig
-    // the --precompile pass consulted) drain before the summary, like
-    // run/check drain theirs.
-    report_loader_warnings(json);
+    // the --precompile pass consulted, a malformed trust file) drain before
+    // the summary, like run/check drain theirs. A malformed trust file under
+    // --strict-scripts is queued as an Error and fails the install below.
+    let loader_error = report_loader_warnings_with_errors(json);
     match result {
         Ok(outcome) => {
             let (installed, elapsed, errors) = match outcome {
@@ -3122,8 +3210,9 @@ fn install_command(
             // Only Severity::Error diagnostics fail the install -- a
             // bin-shim PKG0005 (Severity::Warning) is informational and
             // matches npm behavior of warning + exit 0. install.rs emits
-            // PKG0005 with Severity::Warning explicitly.
-            let has_fatal = errors.iter().any(|d| d.severity == Severity::Error);
+            // PKG0005 with Severity::Warning explicitly, and PKG0007 with
+            // Severity::Error only under --strict-scripts / OAM_STRICT_SCRIPTS=1.
+            let has_fatal = loader_error || errors.iter().any(|d| d.severity == Severity::Error);
             if has_fatal {
                 ExitCode::FAILURE
             } else {
@@ -3224,7 +3313,7 @@ fn remove_command(packages: &[String], no_install: bool, dry_run: bool, json: bo
     // survivors alone. It is the same engine every other command uses, which
     // is what keeps the tree and the lockfile from drifting.
     let result = oam_loader::install::install(&project_dir, true, false);
-    report_loader_warnings(json);
+    let loader_error = report_loader_warnings_with_errors(json);
     match result {
         Ok(outcome) => {
             let (installed, errors) = match outcome {
@@ -3266,7 +3355,7 @@ fn remove_command(packages: &[String], no_install: bool, dry_run: bool, json: bo
                 );
             }
 
-            if errors.iter().any(|d| d.severity == Severity::Error) {
+            if loader_error || errors.iter().any(|d| d.severity == Severity::Error) {
                 ExitCode::FAILURE
             } else {
                 ExitCode::SUCCESS
@@ -3712,8 +3801,9 @@ fn add_command(packages: &[String], options: AddSaveOptions<'_>, json: bool) -> 
     // Reify through the installer, which is the same engine every other
     // package command uses. Frozen: the lockfile was just written, so nothing
     // should be re-resolved.
-    let result = oam_loader::install::install(&project_dir, true, false);
-    report_loader_warnings(json);
+    let result =
+        oam_loader::install::install_with_options(&project_dir, true, false, &options.lifecycle);
+    let loader_error = report_loader_warnings_with_errors(json);
     match result {
         Ok(outcome) => {
             let (installed, errors) = match outcome {
@@ -3730,7 +3820,7 @@ fn add_command(packages: &[String], options: AddSaveOptions<'_>, json: bool) -> 
             if !json {
                 eprintln!("oam add: installed {installed} package(s)");
             }
-            if errors.iter().any(|d| d.severity == Severity::Error) {
+            if loader_error || errors.iter().any(|d| d.severity == Severity::Error) {
                 ExitCode::FAILURE
             } else {
                 ExitCode::SUCCESS
@@ -3763,6 +3853,7 @@ fn update_command(
     registry_url: Option<&str>,
     no_install: bool,
     dry_run: bool,
+    lifecycle: &oam_loader::install::InstallOptions,
     json: bool,
 ) -> ExitCode {
     let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
@@ -4025,8 +4116,8 @@ fn update_command(
 
     // Reify through the installer every other package command uses, frozen:
     // the lockfile was just written, so nothing should re-resolve.
-    let result = oam_loader::install::install(&project_dir, true, false);
-    report_loader_warnings(json);
+    let result = oam_loader::install::install_with_options(&project_dir, true, false, lifecycle);
+    let loader_error = report_loader_warnings_with_errors(json);
     match result {
         Ok(outcome) => {
             let (installed, errors) = match outcome {
@@ -4043,7 +4134,7 @@ fn update_command(
             if !json {
                 eprintln!("oam update: reinstalled {installed} package(s)");
             }
-            if errors.iter().any(|d| d.severity == Severity::Error) {
+            if loader_error || errors.iter().any(|d| d.severity == Severity::Error) {
                 ExitCode::FAILURE
             } else {
                 ExitCode::SUCCESS
@@ -4138,6 +4229,8 @@ struct AddSaveOptions<'a> {
     registry: Option<&'a str>,
     no_install: bool,
     dry_run: bool,
+    /// `--allow-scripts` / `--strict-scripts` for the reify that follows.
+    lifecycle: oam_loader::install::InstallOptions,
 }
 
 impl AddSaveOptions<'_> {
