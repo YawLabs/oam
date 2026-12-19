@@ -11479,6 +11479,10 @@ fn op_spawn_extra(
     let detached = opt_detached(scope, opts);
     let windows_hide = opt_windows_hide(scope, opts);
     let windows_verbatim = opt_windows_verbatim(scope, opts);
+    // POSIX passes argv as an array either way, so only the Windows arm below
+    // reads it; keep the binding's call (and so the JS getter) on both.
+    #[cfg(not(windows))]
+    let _ = windows_verbatim;
 
     // Read argv0 from the options object (node's spawn/child_process API).
     let argv0 = opt_argv0(scope, opts);
