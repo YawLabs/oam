@@ -238,6 +238,11 @@ pub struct RawChild {
     pub pid: u32,
     fds: HashMap<u32, FdEnd>,
     kill_signal: Option<String>,
+    /// Spawned with `detached: true`. Kept so the Unix-only own-group kill in
+    /// `op_process_kill` reads one field name on both backends; Windows has no
+    /// process groups to signal by a negated pid, so this is never consulted
+    /// there.
+    pub detached: bool,
 }
 
 impl RawChild {
@@ -246,6 +251,14 @@ impl RawChild {
     /// system may give the pid to another process.
     pub fn owns_pid(&self) -> bool {
         self.process.is_some()
+    }
+
+    /// On Unix, true when this child leads a process group of its own
+    /// (`detached`, `setsid`) that `process.kill(-pid)` may signal while it is
+    /// alive. Always false on Windows: there are no process groups to name
+    /// this way.
+    pub fn owns_process_group(&self) -> bool {
+        false
     }
 }
 
@@ -896,6 +909,7 @@ fn spawn_extra_with(
             pid: pi.dwProcessId,
             fds: parent_fds,
             kill_signal: None,
+            detached,
         })
     }
 }
@@ -1634,6 +1648,7 @@ mod tests {
             pid: 0,
             fds,
             kill_signal: None,
+            detached: false,
         };
         let reg: RawChildRegistry = Arc::new(Mutex::new(HashMap::new()));
         reg.lock()

@@ -11176,7 +11176,10 @@ fn op_spawn_async(
             let handle = ids.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             {
                 let mut guard = children.lock().unwrap_or_else(|e| e.into_inner());
-                guard.insert(handle, oam_core::child::ChildProcess::new(child, pid));
+                guard.insert(
+                    handle,
+                    oam_core::child::ChildProcess::new(child, pid).with_detached(detached),
+                );
             }
             let json = serde_json::json!({ "handle": handle, "pid": pid });
             if let Some(s) = v8::String::new(scope, &json.to_string()) {
@@ -14465,10 +14468,13 @@ fn op_process_umask(
 ///
 /// Signal 0 is answered for any pid, as kill(2) answers it: ESRCH for a pid
 /// that names no process, EPERM for one this user may not signal. A real
-/// signal is delivered only to this process or to a child this runtime
-/// spawned (either registry); for any other pid the answer is ESRCH when the
-/// pid names nothing and EPERM when it does. That narrowing is deliberate and
-/// recorded in docs/node-divergences.md.
+/// signal is delivered only to this process, to a child this runtime spawned
+/// (either registry), or -- POSIX only -- to the process group of a child
+/// spawned with `detached: true` (which started a new session, `setsid`, so
+/// its pid is its process group id and the caller names the group by the
+/// negated pid). For any other pid the answer is ESRCH when the pid names
+/// nothing and EPERM when it does. That narrowing is deliberate and recorded
+/// in docs/node-divergences.md.
 fn op_process_kill(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,
@@ -14480,27 +14486,30 @@ fn op_process_kill(
     // A number that is no signal here is refused as such before anything
     // about the pid is asked, as kill(2) and uv_kill order it.
     let mut failed: Option<&'static str> = signal_refusal(signal);
-    let is_self = pid > 0 && pid as u32 == std::process::id();
-    if failed.is_none() && signal != 0 && !is_self {
-        let children = core_runtime!(scope).children();
-        let raw_children = core_runtime!(scope).raw_children();
-        let own_child = pid > 0
-            && children
+    if failed.is_none() && signal != 0 {
+        let own = {
+            let children = core_runtime!(scope).children();
+            let raw_children = core_runtime!(scope).raw_children();
+            let plain: Vec<(u32, bool, bool)> = children
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .values()
-                // An entry kept past its child's exit (for its unread output)
-                // no longer owns the pid: the system may have reused it.
-                .any(|child| child.pid == pid as u32 && !child.exited);
-        // A child of the raw-create path (extra-fd stdio, argv0) lives in its
-        // own registry and is as much this runtime's child.
-        let own_raw_child = pid > 0
-            && raw_children
+                // An entry kept past its child's exit (for its unread
+                // output) no longer owns the pid: the system may have
+                // reused it.
+                .map(|child| (child.pid, !child.exited, child.detached))
+                .collect();
+            // A child of the raw-create path (extra-fd stdio, argv0) lives in
+            // its own registry and is as much this runtime's child.
+            let raw: Vec<(u32, bool, bool)> = raw_children
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .values()
-                .any(|child| child.pid == pid as u32 && child.owns_pid());
-        if !own_child && !own_raw_child {
+                .map(|child| (child.pid, child.owns_pid(), child.owns_process_group()))
+                .collect();
+            oam_core::child::owns_kill_target(pid, std::process::id(), &plain, &raw)
+        };
+        if !own {
             // Not ours to signal. Which refusal it is comes from the probe:
             // a pid that names no process is ESRCH, as it is under node.
             failed = Some(match kill_process(pid, 0) {

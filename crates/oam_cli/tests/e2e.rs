@@ -23573,6 +23573,73 @@ process.exit(0);
             "nothing was enabled, so nothing is restored: the marks survive",
         );
     }
+
+    /// A detached child has no controlling terminal (`setsid`): opening
+    /// `/dev/tty` fails with ENXIO, as under node, instead of the child
+    /// landing in a background process group of oam's terminal and stopping
+    /// on the first read with SIGTTIN. Runs on a pty oam itself is made the
+    /// session leader of (setsid + TIOCSCTTY in a pre_exec), so a child that
+    /// failed to detach really does pick up a controlling terminal. The plain
+    /// child is the positive control: same pty, no `detached`, `/dev/tty`
+    /// opens.
+    #[test]
+    fn a_detached_child_has_no_controlling_terminal() {
+        use std::os::unix::process::CommandExt;
+        let pty = open_pty();
+        let script = write_temp(
+            "pty_no_ctty.mjs",
+            r#"
+import { spawn } from 'node:child_process';
+const probe = (detached) => new Promise((resolve) => {
+  const child = spawn(process.execPath, ['-e', "const fs = require('node:fs'); try { fs.openSync('/dev/tty', 'r'); process.stdout.write('tty=OPEN') } catch (e) { process.stdout.write('tty=' + e.code) }"], { detached, stdio: ['ignore', 'pipe', 'ignore'] });
+  let buf = '';
+  child.stdout.on('data', (d) => { buf += d; });
+  child.on('close', () => resolve(buf.trim()));
+});
+process.stdout.write('[detached ' + (await probe(true)) + ']');
+process.stdout.write('[plain ' + (await probe(false)) + ']');
+"#,
+        );
+        let cache = write_temp("oam-cache-pty/.keep", "")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let stdio = || Stdio::from(pty.slave.try_clone().expect("dup slave"));
+        let mut cmd = oam_command(&["run", script.to_str().unwrap(), "--no-check"]);
+        cmd.env("OAM_CACHE_DIR", &cache)
+            .stdin(stdio())
+            .stdout(stdio())
+            .stderr(stdio());
+        // Give oam the pty as its controlling terminal: new session, then make
+        // the slave fd the session's ctty. Without this the oam under test
+        // has no ctty to hand to a child and both probes would answer ENXIO.
+        //
+        // SAFETY: the closure runs in the forked child before exec and calls
+        // only async-signal-safe libc (setsid, ioctl TIOCSCTTY with an int
+        // fd) -- no allocation, no locks.
+        unsafe {
+            cmd.pre_exec(|| {
+                if libc::setsid() == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let s = session_from(&pty, cmd.spawn().expect("spawn oam on the pty"));
+        s.wait_for("[plain ");
+        let out = s.finish();
+        assert!(
+            out.contains("[detached tty=ENXIO]"),
+            "detached child must have no controlling terminal (node parity): {out:?}"
+        );
+        assert!(
+            out.contains("[plain tty=OPEN]"),
+            "positive control: a non-detached child keeps the terminal: {out:?}"
+        );
+    }
 }
 
 #[test]
@@ -35511,29 +35578,39 @@ server.listen(0, '127.0.0.1', () => {
     }
 }
 
-// A detached child leads its own process group on POSIX (`process_group(0)`),
-// as node's does with `setsid`: the child's pgid differs from the parent's.
-// Unix-only: the branch is `#[cfg(unix)]` in `oam_core::child`.
-#[cfg(unix)] // the detached process group (`process_group(0)`) is a unix branch
+// A detached child starts a new session on POSIX (`setsid`), as node's does:
+// its own process group AND its own session (no controlling terminal). The
+// child's pgid differs from the parent's and its sid differs too; a child
+// spawned WITHOUT detached shares both. Unix-only: the branch is
+// `#[cfg(unix)]` in `oam_core::child`.
+#[cfg(unix)]
 #[test]
-fn detached_child_leads_its_own_process_group() {
-    // The child prints its own process group id (`ps -o pgid=`) and the
-    // parent's; on node with `detached: true` the child's differs from the
-    // parent's (setsid/process_group(0)). `ps` is assumed present on a unix
-    // host (the script fails loudly if it is not: execFileSync throws).
+fn detached_child_leads_its_own_process_group_and_session() {
+    // `ps -o pgid=,sid=` for the parent and the child. `ps` is assumed present
+    // on a unix host (the script fails loudly if it is not: execFileSync
+    // throws). The plain control is the second spawn: same pgid and sid as
+    // the parent, so the assertions cannot pass for a runtime that gives
+    // every child its own session.
     let file = write_temp(
         "detached_pgid.mjs",
         r#"
 import { spawn } from 'node:child_process';
 import { execFileSync } from 'node:child_process';
-const pgidOf = (pid) => execFileSync('ps', ['-o', 'pgid=', '-p', String(pid)], { encoding: 'utf8' }).trim();
-const child = spawn(process.execPath, ['-e', 'console.log(process.pid); setTimeout(()=>{}, 4000)'], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
-child.stdout.once('data', (d) => {
-  const childPid = Number(String(d).trim());
-  const parentPgid = pgidOf(process.pid);
-  const childPgid = pgidOf(childPid);
-  console.log('parent_pgid=' + parentPgid + ' child_pgid=' + childPgid + ' differs=' + (parentPgid !== childPgid));
-  child.kill();
+const idsOf = (pid) => execFileSync('ps', ['-o', 'pgid=,sid=', '-p', String(pid)], { encoding: 'utf8' }).trim().split(/\s+/);
+const [parentPgid, parentSid] = idsOf(process.pid);
+const detached = spawn(process.execPath, ['-e', 'console.log(process.pid); setTimeout(()=>{}, 4000)'], { detached: true, stdio: ['ignore', 'pipe', 'ignore'] });
+detached.stdout.once('data', (d) => {
+  const [childPgid, childSid] = idsOf(Number(String(d).trim()));
+  console.log('detached_pgid_differs=' + (parentPgid !== childPgid));
+  console.log('detached_sid_differs=' + (parentSid !== childSid));
+  detached.kill();
+  const plain = spawn(process.execPath, ['-e', 'console.log(process.pid); setTimeout(()=>{}, 4000)'], { stdio: ['ignore', 'pipe', 'ignore'] });
+  plain.stdout.once('data', (d2) => {
+    const [plainPgid, plainSid] = idsOf(Number(String(d2).trim()));
+    console.log('plain_pgid_same=' + (parentPgid === plainPgid));
+    console.log('plain_sid_same=' + (parentSid === plainSid));
+    plain.kill();
+  });
 });
 "#,
     );
@@ -35546,9 +35623,85 @@ child.stdout.once('data', (d) => {
         "exit {}\nstderr: {stderr}",
         out.status
     );
+    for expected in [
+        "detached_pgid_differs=true",
+        "detached_sid_differs=true",
+        "plain_pgid_same=true",
+        "plain_sid_same=true",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "missing {expected} (node parity: detached = setsid, plain = same group/session): {stdout}\nstderr: {stderr}"
+        );
+    }
+}
+
+// `process.kill(-pid, sig)` signals the process group of a child this runtime
+// spawned `detached: true` while it is alive (it leads its own session, so
+// its pid is its group id). A negative pid naming no process is ESRCH as
+// under node; a group that exists but was not created by a detached child of
+// this runtime stays EPERM under the narrowed process.kill. Unix-only: there
+// are no POSIX process groups on Windows.
+#[cfg(unix)]
+#[test]
+fn process_kill_negative_pid_signals_a_detached_childs_group() {
+    let file = write_temp(
+        "process_kill_group.mjs",
+        r#"
+import { spawn } from 'node:child_process';
+const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], { detached: true, stdio: 'ignore' });
+const exitPromise = new Promise((resolve) => child.once('exit', (code, signal) => resolve({ code, signal })));
+await new Promise((r) => child.once('spawn', r));
+console.log('kill_group=' + process.kill(-child.pid, 'SIGTERM'));
+const exited = await exitPromise;
+console.log('group_child_exited=' + (exited.code === null && exited.signal === 'SIGTERM'));
+// A group nothing leads: ESRCH, as under node.
+let vanished;
+try { process.kill(-2147483646, 'SIGTERM'); } catch (e) { vanished = e; }
+console.log('vanished_group_esrch=' + (!!vanished && vanished.code === 'ESRCH'));
+// A group that EXISTS but was not created by a detached child of this
+// runtime: a plain child calling setsid makes its own session/group (spawned
+// without detached, so the child is ours by pid and its group is not ours).
+// `setsid(1)` is util-linux (Linux); on hosts without it this part is
+// skipped.
+const helper = spawn('setsid', ['sh', '-c', 'echo $$; exec sleep 10'], { stdio: ['ignore', 'pipe', 'ignore'] });
+const helperPid = await new Promise((resolve) => {
+  let buf = '';
+  helper.on('error', () => resolve(0));
+  helper.stdout.on('data', (d) => { buf += d; if (buf.includes('\n')) resolve(Number(buf.trim())); });
+});
+if (helperPid === 0) {
+  console.log('live_foreign_group_eperm=skip');
+} else {
+  let live;
+  try { process.kill(-helperPid, 'SIGTERM'); } catch (e) { live = e; }
+  console.log('live_foreign_group_eperm=' + (!!live && live.code === 'EPERM'));
+  helper.kill('SIGKILL');
+}
+"#,
+    );
+    let out = oam(&["run", file.to_str().unwrap(), "--no-check"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stdout.contains("differs=true"),
-        "detached child must lead its own process group (node parity): {stdout}\nstderr: {stderr}"
+        out.status.success(),
+        "exit {}\nstdout: {stdout}\nstderr: {stderr}",
+        out.status
+    );
+    for expected in [
+        "kill_group=true",
+        "group_child_exited=true",
+        "vanished_group_esrch=true",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "missing {expected}: {stdout}\nstderr: {stderr}"
+        );
+    }
+    assert!(
+        stdout.contains("live_foreign_group_eperm=true")
+            || stdout.contains("live_foreign_group_eperm=skip"),
+        "live_foreign_group_eperm must be true or skip: {stdout}\nstderr: {stderr}"
     );
 }
 

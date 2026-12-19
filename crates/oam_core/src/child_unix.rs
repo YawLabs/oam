@@ -91,6 +91,11 @@ pub struct RawChild {
     /// must never signal it. This -- not the presence of `child`, which
     /// `raw_wait` take()s at its first poll -- is the liveness signal.
     reaped: bool,
+    /// Spawned with `detached: true`: the child started a new session
+    /// (`setsid`), so its pid is also its process group id and
+    /// `process.kill(-pid)` may signal the whole group while `owns_pid`
+    /// holds. See `child::ChildProcess::detached`.
+    pub detached: bool,
 }
 
 impl RawChild {
@@ -98,6 +103,12 @@ impl RawChild {
     /// after which the kernel may give the pid to another process.
     pub fn owns_pid(&self) -> bool {
         !self.reaped
+    }
+
+    /// True when this child leads a process group of its own (`detached`), so
+    /// signalling the negative pid reaches the group while it is alive.
+    pub fn owns_process_group(&self) -> bool {
+        !self.reaped && self.detached
     }
 }
 
@@ -256,8 +267,9 @@ pub(crate) fn signal_name(num: i32) -> String {
 /// `child::spawn_child`; with none the child inherits this process's.
 ///
 /// `detached` is node's option, honored here as in `child::spawn_child`: the
-/// child leads its own process group, so a terminal's Ctrl+C (SIGINT) sent to
-/// the parent's group does not reach it.
+/// child starts a new session (`setsid` in the `pre_exec` hook below), so it
+/// leads its own process group and has no controlling terminal -- terminal
+/// signals sent to the parent's group do not reach it.
 /// `_windows_hide` is node's `windowsHide`, which node ignores on POSIX too.
 #[allow(clippy::too_many_arguments)]
 pub fn spawn_extra(
@@ -375,9 +387,6 @@ pub fn spawn_extra(
     if let Some(argv0) = argv0 {
         cmd.arg0(argv0);
     }
-    if detached {
-        cmd.process_group(0);
-    }
     // 0/1/2 inherit by default; pre_exec overrides them when the spec says so.
     cmd.stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
@@ -392,8 +401,9 @@ pub fn spawn_extra(
         }
     }
 
-    // Apply the fd plan in the child just before exec. Only dup2 (async-signal-
-    // safe); the plan Vec is pre-allocated, so the hook allocates nothing.
+    // Apply the fd plan in the child just before exec, and detach when asked.
+    // Only async-signal-safe calls: dup2 per plan entry and, when detached,
+    // setsid -- the plan Vec is pre-allocated, so the hook allocates nothing.
     //
     // Raw integers, deliberately: the hook runs post-fork where nothing may
     // allocate or drop, so it must not capture anything with a destructor. The
@@ -405,10 +415,12 @@ pub fn spawn_extra(
         .collect();
     // SAFETY: `pre_exec` runs the closure in the forked child before exec, where
     // only async-signal-safe operations are permitted. The closure does exactly
-    // one thing per plan entry -- `dup2(src, dst)` -- allocating nothing (the
-    // `plan` Vec is pre-built), touching no lock or heap; on error it returns a
-    // raw-errno `io::Error` that std reads and _exit()s without unwinding. dup2
-    // is on the POSIX async-signal-safe list, so the hook is sound.
+    // one thing per plan entry -- `dup2(src, dst)` -- and, only when `detached`
+    // is true, one `setsid(2)` (POSIX async-signal-safe); it allocates nothing
+    // (the `plan` Vec is pre-built) and touches no lock or heap. On error it
+    // returns a raw-errno `io::Error` that std reads and _exit()s without
+    // unwinding. dup2 and setsid are on the POSIX async-signal-safe list, so
+    // the hook is sound.
     unsafe {
         cmd.pre_exec(move || {
             for &(src, dst) in &plan {
@@ -419,6 +431,13 @@ pub fn spawn_extra(
                     // illegal in this async-signal-safe context.
                     return Err(std::io::Error::last_os_error());
                 }
+            }
+            if detached {
+                // A new session for node's `detached: true` (`setsid`), the
+                // same call `child::detach_into_new_session` makes on the
+                // other spawn paths: own process group, no controlling
+                // terminal. rustix's wrapper, no allocation.
+                rustix::process::setsid().map_err(std::io::Error::from)?;
             }
             Ok(())
         });
@@ -453,6 +472,7 @@ pub fn spawn_extra(
         pid,
         fds: parent_fds,
         reaped: false,
+        detached,
     })
 }
 
