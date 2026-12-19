@@ -5,10 +5,10 @@
       "unsafe_count": 45
     },
     "oam_cli": {
-      "unsafe_count": 22
+      "unsafe_count": 23
     },
     "oam_core": {
-      "unsafe_count": 88
+      "unsafe_count": 90
     },
     "oam_diagnostics": {
       "unsafe_count": 0
