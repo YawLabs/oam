@@ -53199,7 +53199,9 @@ fn node_flags_source_maps_timeout_argv_and_binding_deprecation() {
         );
     }
     // Without the flag, no warning; NODE_PENDING_DEPRECATION=1 also enables it.
-    let out = oam(&[bpath]);
+    // Strip the ambient NODE_PENDING_DEPRECATION too (suite_env removes
+    // NODE_OPTIONS only), so an exported variable cannot flip this control.
+    let out = bounded_output(oam_command(&[bpath]).env_remove("NODE_PENDING_DEPRECATION"));
     assert!(
         !String::from_utf8_lossy(&out.stderr).contains("DEP0111"),
         "{}",
@@ -53222,9 +53224,12 @@ fn node_flags_source_maps_timeout_argv_and_binding_deprecation() {
     let allowed = write_temp(
         "allowed_flags_sm.cjs",
         "const f = process.allowedNodeEnvironmentFlags;\n\
-         console.log(f.has('--enable-source-maps'), f.has('--no-enable-source-maps'));\n",
+         console.log(f.has('--enable-source-maps'), f.has('--no-enable-source-maps'), f.has('--pending-deprecation'), f.has('--no-pending-deprecation'));\n",
     );
-    assert_eq!(run(&[allowed.to_str().unwrap()], None), "true true");
+    assert_eq!(
+        run(&[allowed.to_str().unwrap()], None),
+        "true true true true"
+    );
 }
 
 /// node 26's buffer surface and codecs, every line measured on v26.13.1:

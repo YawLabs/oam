@@ -22449,6 +22449,7 @@
           "--heapsnapshot-near-heap-limit", "--heapsnapshot-signal", "--icu-data-dir",
           "--import", "--input-type", "--insecure-http-parser", "--loader", "--localstorage-file", "--max-http-header-size",
           "--no-deprecation", "--no-enable-source-maps", "--no-experimental-webstorage", "--no-warnings", "--openssl-config",
+          "--pending-deprecation", "--no-pending-deprecation",
           "--perf-basic-prof", "--perf-basic-prof-only-functions", "--perf-prof",
           "--preserve-symlinks", "--preserve-symlinks-main", "--prof-process", "--redirect-warnings",
           "--report-dir", "--report-filename", "--report-on-fatalerror", "--report-on-signal",
