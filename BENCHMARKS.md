@@ -24,14 +24,14 @@ Where another runtime wins, the table says so -- see [docs/why-oam.md](docs/why-
 
 `--case <name>` (repeatable) measures only those cases and merges them into the committed files instead of rewriting them: the `Commit` line below keeps describing the last full run, every re-measured row is stamped with its own commit and listed under the table, and the TypeScript section carries its own stamp. It is how one case gets re-measured after a change without re-stamping numbers that did not move.
 
-Commit `5988a192` | release | host windows-aarch64 | Snapdragon(R) X Elite - X1E80100 - Qualcomm(R) Oryon(TM) CPU, 32 GB
+Commit `860413f3` | release | host windows-aarch64 | Snapdragon(R) X Elite - X1E80100 - Qualcomm(R) Oryon(TM) CPU, 32 GB
 
 ## Runtimes
 
-- **oam** oam 0.26.0
+- **oam** oam 0.27.0
 - **node** v26.13.1
 - **bun** 1.4.5
-- **oam_sdk** oam 0.26.0
+- **oam_sdk** oam 0.27.0
 
 ## Results
 
@@ -39,29 +39,29 @@ Milliseconds, except where a row's label names another unit. Lower is better.
 
 | Case | oam | node | bun | oam_sdk | vs node |
 |---|--:|--:|--:|--:|--:|
-| cold-start | 24.61 | 58.53 | 34.36 | -- | 0.42x |
-| url-parse | 6.42 | 4.42 | 2.32 | -- | 1.45x |
-| http-throughput | 98.45 | 60.91 | 21.05 | -- | 1.62x |
-| http-keepalive-latency | 0.41 | 0.08 | 0.05 | -- | 5.39x |
-| fs-read | 28.45 | 25.94 | 24.48 | -- | 1.10x |
-| json-parse | 53.77 | 41.89 | 39.88 | -- | 1.28x |
-| crypto-hash | 35.52 | 152.33 | 25.12 | -- | 0.23x |
-| mcp-cold-start | 42.88 | 216.10 | 131.85 | 191.96 | 0.20x |
-| mcp-idle-rss (MB) | 35.64 | 62.98 | 48.93 | 56.15 | 0.57x |
-| mcp-first-call-latency | 0.25 | 1.18 | 1.57 | 1.55 | 0.22x |
+| cold-start | 41.31 | 152.88 | 77.32 | -- | 0.27x |
+| url-parse | 7.05 | 5.66 | 3.29 | -- | 1.25x |
+| http-throughput | 118.49 | 119.29 | 33.50 | -- | 0.99x |
+| http-keepalive-latency | 0.48 | 0.21 | 0.06 | -- | 2.32x |
+| fs-read | 56.73 | 49.36 | 50.94 | -- | 1.15x |
+| json-parse | 95.54 | 74.59 | 58.27 | -- | 1.28x |
+| crypto-hash | 42.75 | 236.20 | 40.55 | -- | 0.18x |
+| mcp-cold-start | 71.66 | 427.55 | 191.66 | 239.88 | 0.17x |
+| mcp-idle-rss (MB) | 35.64 | 62.86 | 50.63 | 56.47 | 0.57x |
+| mcp-first-call-latency | 0.40 | 2.50 | 3.10 | 3.42 | 0.16x |
 
 ## TypeScript load path
 
-Commit `5988a192` | release | host windows-aarch64 | oam 0.26.0 | v26.13.1
+Commit `860413f3` | release | host windows-aarch64 | oam 0.27.0 | v26.13.1
 
 `ts-cold-start`: wall-clock from process spawn to the first stdout line of `main.ts`, the entry of a generated graph of 20 `.ts` modules (interfaces, generics, a const-object `as const` in place of an enum, `import type`, a few inner functions each) that import each other in a chain plus a fan-out from the entry. oam runs it as `oam run main.ts --no-check` in three cache states, one row each; node runs it once, as installed, for reference. Median over 20 runs per row, the rows sampled round-robin, one run of each row per round. Milliseconds, lower is better. Each label was checked rather than assumed: a no-cache run that leaves a `.v8c` blob, a cold run that leaves none, a warm run that adds or rewrites one, or a row whose first line disagrees with another row's fails the row instead of publishing. The stamp above is this section's own -- `--case ts-cold-start --compare` re-measures it alone, without touching the table above (without `--compare` the run is refused rather than drop the node row).
 
 | Row | Median | Min | Max | p95 |
 |---|--:|--:|--:|--:|
-| oam no-cache | 42.07 | 34.26 | 55.74 | 47.02 |
-| oam cold | 34.68 | 32.86 | 40.75 | 37.57 |
-| oam warm | 26.61 | 25.69 | 227.21 | 29.05 |
-| node | 114.15 | 111.46 | 148.82 | 127.94 |
+| oam no-cache | 97.90 | 50.49 | 3483.26 | 2536.47 |
+| oam cold | 65.16 | 48.69 | 1837.57 | 306.01 |
+| oam warm | 66.77 | 39.22 | 473.01 | 465.05 |
+| node | 296.55 | 177.34 | 1853.07 | 971.75 |
 
 - **oam no-cache** -- `OAM_CODE_CACHE=0`, fresh `OAM_CACHE_DIR` every run: the `.ts` -> JS transpile (oxc) plus a full V8 compile; no bytecode is produced, written or read. The floor without the cache.
 - **oam cold** -- caches on, fresh `OAM_CACHE_DIR` every run: a project's first run, which also serializes and writes the bytecode. Its gap above no-cache is the price of producing the cache.
