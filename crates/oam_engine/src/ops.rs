@@ -265,8 +265,9 @@ pub(crate) fn spawn_threadpool_op(
 
 /// [`spawn_threadpool_op`] for an op that can change the filesystem layout --
 /// `fs.rename`, `symlink`, `link`, `unlink`, `rm`, `mkdir`, `mkdtemp`,
-/// `writeFile`, and `fs.open`/`openSync` with a writing flag (a create or
-/// truncate): the resolver's realpath and package-scope memos are dropped
+/// `writeFile`, and `fs.open` with a writing flag (a create or truncate) --
+/// not plain fd writes, since a writing open already announced the create or
+/// truncate: the resolver's realpath and package-scope memos are dropped
 /// once the op's work is done, whether it succeeded, failed or panicked
 /// partway (a partial `rm` is still a change). Announced from the op's task
 /// once its work returns, not when it is spawned (the work may not have run

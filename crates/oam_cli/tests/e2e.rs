@@ -36348,6 +36348,11 @@ fn worker_process_eval_comes_from_its_own_exec_argv() {
         (r#"["-p","4"]"#, true, Some("4")),
         (r#"["--eval=3"]"#, true, Some("3")),
         (r#"["-e",""]"#, false, None),
+        // A dash-led token after an eval switch is another flag, not the
+        // source (node v26.13.1: -p -e code -> "code", -p --no-warnings -> no
+        // _eval).
+        (r#"["-p","-e","code"]"#, true, Some("code")),
+        (r#"["-p","--no-warnings"]"#, false, None),
     ] {
         let src = format!(
             "const {{ Worker }} = require('worker_threads'); const w = new Worker(\"{worker_s}\", {{ execArgv: {exec_argv} }}); w.on('message', (m) => {{ console.log(m); w.terminate(); }}); w.on('error', (e) => {{ console.log('WERR ' + e.code); }});"

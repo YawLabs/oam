@@ -612,13 +612,25 @@ impl WorkerStart {
 /// `addReadOnlyProcessAlias` defines it only for a truthy option value
 /// (measured on v26.13.1: `-e 1` -> "1", `--eval=3` -> "3", `-p 4` -> "4",
 /// `-e ""` and `--print=5` -> not defined).
+///
+/// A source token never starts with `-`: node's option parser refuses a
+/// dash-led value as a missing argument and reads the token as another flag
+/// instead (measured on v26.13.1's Worker: `execArgv: ['-p','-e','code']`
+/// -> `_eval` "code", `['-p','--no-warnings']` -> not defined; `['-e',
+/// '--no-warnings']` is refused with `ERR_WORKER_INVALID_EXEC_ARGV`, which
+/// oam does not reject yet -- see docs/node-divergences.md).
 pub(crate) fn eval_source_in(exec_argv: &[String]) -> Option<String> {
     let mut source: Option<&str> = None;
-    let mut it = exec_argv.iter();
+    let mut it = exec_argv.iter().peekable();
     while let Some(tok) = it.next() {
         let tok = tok.as_str();
         if matches!(tok, "-e" | "--eval" | "-p" | "--print" | "-pe" | "-ep") {
-            source = it.next().map(String::as_str);
+            if let Some(next) = it.peek()
+                && !next.starts_with('-')
+            {
+                source = Some(next.as_str());
+                it.next();
+            }
         } else if let Some(v) = tok.strip_prefix("--eval=") {
             source = Some(v);
         }
@@ -930,5 +942,22 @@ mod env_tests {
         assert_eq!(eval_source_in(&v(&["--print", "5"])).as_deref(), Some("5"));
         assert_eq!(eval_source_in(&v(&["--no-warnings"])), None);
         assert_eq!(eval_source_in(&[]), None);
+        // A dash-led next token is another flag, not the source: node's
+        // worker reads `['-p','-e','code']` as source "code" and
+        // `['-p','--no-warnings']` as no eval at all (measured v26.13.1).
+        assert_eq!(
+            eval_source_in(&v(&["-p", "-e", "code"])).as_deref(),
+            Some("code")
+        );
+        assert_eq!(eval_source_in(&v(&["-p", "--no-warnings"])), None);
+        assert_eq!(
+            eval_source_in(&v(&["-p", "-p", "code"])).as_deref(),
+            Some("code")
+        );
+        assert_eq!(
+            eval_source_in(&v(&["--print", "--print", "code"])).as_deref(),
+            Some("code")
+        );
+        assert_eq!(eval_source_in(&v(&["-e", "--no-warnings"])), None);
     }
 }

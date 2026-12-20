@@ -56,10 +56,12 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
   `OAM_CODE_CACHE_MAX_BYTES` (e.g. a large bundle under a small cap) was deleted on
   every run and recompiled forever; the newest-written blob now always survives, and a
   cap-evicted blob's `.seedrej` tombstone is removed with it.
-- **A file created or truncated through `fs.open`/`fs.openSync` (or an fd write) drops
-  the resolver's realpath and package-scope memos.** Those ops did not announce the
-  layout change, so a `package.json` written via `fs.promises.open`/`writeFile` or
-  `fs.writeFileSync(..., { flush: true })` could leave a stale scope memo. A layout
+- **A file created or truncated through `fs.open`/`fs.openSync` drops the resolver's
+  realpath and package-scope memos.** Those opens did not announce the layout change, so
+  a `package.json` written via `fs.promises.open`/`writeFile` or
+  `fs.writeFileSync(..., { flush: true })` could leave a stale scope memo. Ordinary fd
+  writes do not announce (the open that created or truncated the file already did), so
+  a process logging through fd writes does not invalidate memos on every chunk. A layout
   op that panics partway now announces through a drop guard; `resolver::package_scope`
   checks its fill guard under the cache lock; `#xxx` subpath imports use the caller's
   `Resolver` rather than the thread-local default; and `process.kill(process.pid, …)`

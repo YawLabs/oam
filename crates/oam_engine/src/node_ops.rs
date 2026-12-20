@@ -9936,9 +9936,11 @@ fn op_fs_write_chunk(
     let files = core_runtime!(scope).files();
     // Resolved at the call, as op_fs_read_chunk does.
     let file = oam_core::registered_file(&files, handle);
-    // An fd write can rewrite a package.json in place, so the layout memos are
-    // dropped once it lands, as for writeFile.
-    crate::ops::spawn_fs_layout_op(
+    // No layout announce here: a descriptor was created or truncated by an
+    // `fs.open` with a writing flag, and that open already bumped the epoch.
+    // Bumping on every write would drop the resolver's memos on each log or
+    // stream chunk.
+    crate::ops::spawn_threadpool_op(
         scope,
         &mut rv,
         oam_core::ops::fs_write_chunk_of(file, bytes, position),
@@ -10141,8 +10143,6 @@ fn op_fs_write_sync(
         return;
     };
     let result = oam_core::write_all_at(&file, &bytes, pos_seek);
-    // An fd write can rewrite a package.json in place (see op_fs_write_chunk).
-    oam_loader::default_fs_layout_changed();
     match result {
         Err(e) => throw_fd_error(scope, "write", &e),
         Ok(()) => {
