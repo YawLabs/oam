@@ -1420,6 +1420,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(&pkg);
     }
 
+    /// A `#xxx` subpath import's package-scope lookup goes through the
+    /// CALLER'S `Resolver` memo, not the thread-local default: a manifest
+    /// created after the caller memoized the scope is unseen until that
+    /// resolver's own `fs_layout_changed`.
+    #[test]
+    fn resolve_subpath_import_uses_the_callers_resolver_package_scope() {
+        let proj = std::env::temp_dir().join(format!(
+            "oam-subpath-caller-resolver-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&proj);
+        let sub = proj.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(
+            proj.join("package.json"),
+            r##"{"name":"caller-pkg","imports":{"#alias":"./a.cjs"}}"##,
+        )
+        .unwrap();
+        std::fs::write(proj.join("a.cjs"), "module.exports = 1;\n").unwrap();
+        let referrer = sub.join("x.cjs");
+        std::fs::write(&referrer, "").unwrap();
+
+        // An explicit resolver, which does not follow the global layout epoch.
+        let resolver = Resolver::new();
+        // Prime the memo: sub has no package.json yet, so the walk finds the
+        // project manifest.
+        assert_eq!(
+            resolver.package_scope(&referrer),
+            Some(proj.join("package.json"))
+        );
+
+        // Add a nested manifest without announcing a layout change.
+        std::fs::write(
+            sub.join("package.json"),
+            r##"{"name":"sub","type":"commonjs","imports":{"#alias":"./b.cjs"}}"##,
+        )
+        .unwrap();
+        std::fs::write(sub.join("b.cjs"), "module.exports = 2;\n").unwrap();
+
+        // The caller's memoized scope is used: proj/a.cjs, not sub/b.cjs
+        // (which a regression to default_resolver() would walk fresh and find).
+        let resolved = resolver.resolve_import("#alias", &referrer).unwrap();
+        assert!(
+            resolved.ends_with("a.cjs"),
+            "expected the memoized project scope (a.cjs), got {resolved:?}"
+        );
+
+        // The explicit resolver's own invalidation reaches the memo.
+        resolver.fs_layout_changed();
+        let resolved = resolver.resolve_import("#alias", &referrer).unwrap();
+        assert!(
+            resolved.ends_with("b.cjs"),
+            "expected the nested sub manifest (b.cjs) after fs_layout_changed, got {resolved:?}"
+        );
+        let _ = std::fs::remove_dir_all(&proj);
+    }
+
     #[test]
     fn resolve_subpath_import_rejects_when_no_imports_field() {
         // A #-specifier in a package whose package.json has no imports field

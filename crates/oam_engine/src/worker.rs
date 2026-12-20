@@ -959,5 +959,19 @@ mod env_tests {
             Some("code")
         );
         assert_eq!(eval_source_in(&v(&["-e", "--no-warnings"])), None);
+        // The bundled spellings. `-pe` writes then prints, as node's does
+        // (measured v26.13.1: worker execArgv ['-pe','5'] -> _eval "5");
+        // `-ep` is accepted here where node refuses it in a Worker's
+        // execArgv with ERR_WORKER_INVALID_EXEC_ARGV
+        // (docs/node-divergences.md, entry 70).
+        assert_eq!(eval_source_in(&v(&["-pe", "5"])).as_deref(), Some("5"));
+        assert_eq!(eval_source_in(&v(&["-ep", "5"])).as_deref(), Some("5"));
+        // A one-token `--eval=` names an empty source (defined but falsy ->
+        // no _eval; node refuses it in a Worker's execArgv with
+        // ERR_WORKER_INVALID_EXEC_ARGV); a one-token `--print=6` does not set
+        // the option node reads _eval from (measured v26.13.1: worker
+        // execArgv ['--print=6'] -> no _eval).
+        assert_eq!(eval_source_in(&v(&["--eval="])), None);
+        assert_eq!(eval_source_in(&v(&["--print=6"])), None);
     }
 }

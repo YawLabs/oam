@@ -107,6 +107,7 @@ number are cited by their heading.
 | 67 | `--no-async-context-frame` is refused: `AsyncLocalStorage` has one implementation | Deliberate divergences |
 | 68 | `--process-timeout`: the timeout and its exit code, not node's report of what was running | Narrowed and partial surfaces |
 | 69 | One cell of the deferred-tick-batch boundary: a timer armed in a check-phase callback | Narrowed and partial surfaces |
+| 70 | Eval option spellings: `--print=src`, `-ep` and an empty `--eval=` | Narrowed and partial surfaces |
 
 ---
 
@@ -5478,6 +5479,29 @@ it was measured on. Verified after the change: 192 runs of the case per runtime 
 concurrent copies, **0 non-zero exits**, one distinct stdout, byte-identical between node
 and oam; and the 5 asserted cells at 16 concurrent copies, 320 runs/cell, **0/5** printing an
 order outside the committed accepted set, under both runtimes.
+
+### 70. Eval option spellings: `--print=src`, `-ep` and an empty `--eval=`
+
+oam accepts node's eval spellings `-e code`, `--eval code`, `--eval=code`, `-p code`,
+`--print code`, `--print=code`, `-pe code` and `-p -e code`, and a Worker's `execArgv`
+gets the same `process._eval` and `process.execArgv` treatment as node's. Three spellings
+differ from node v26.13.1 (measured on windows-aarch64):
+
+- **`--print=src` runs and prints the source.** node lists the token in
+  `process.execArgv` and prints only `undefined` -- its print option takes no `=` value, so
+  the source is never evaluated; oam runs `src` and prints its completion value
+  (`oam --print=4+4` prints `8`, node prints `undefined`).
+- **`-ep src` is accepted as the bundled print+eval.** node's option parser refuses the
+  flag (`bad option: -ep`, exit 9) on the command line and in a Worker's `execArgv`
+  (`ERR_WORKER_INVALID_EXEC_ARGV`); oam accepts it in both.
+- **An empty `--eval=` exits 0 and runs nothing.** node exits 9 with
+  `--eval= requires an argument`; oam treats it as an empty eval source and exits 0.
+
+`-pe`, `-p -e`, `--eval=src` and an empty `-e ""` behave as in node. In a Worker the
+`execArgv` rows follow the same rules: `['-pe','5']` sets `_eval` to `"5"` in both
+runtimes, `['--print=6']` sets no `_eval` in either, and `['-ep','5']` and `['--eval=']`
+are refused by node with `ERR_WORKER_INVALID_EXEC_ARGV` where oam starts the worker with
+`_eval` set to `"5"` for `-ep` and unset for an empty `--eval=`.
 
 ### 60. `process.abort()`: exit code 134, not an abort
 
