@@ -39,7 +39,7 @@
 //! - h2 multiplexes one connection per origin (its `SendRequest` is cloned per
 //!   stream) and is evicted on a connection-level error so a retry re-dials.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::poll_fn;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -1153,7 +1153,7 @@ impl PoolInner {
             });
             !deque.is_empty()
         });
-        let live_keys: Vec<PoolKey> = idle
+        let live_keys: HashSet<PoolKey> = idle
             .iter()
             .filter(|(_, deque)| !deque.is_empty())
             .map(|(key, _)| key.clone())

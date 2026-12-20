@@ -5814,6 +5814,38 @@ fn crypto_hashes_match_published_vectors() {
 }
 
 #[test]
+fn crypto_hash_update_reads_detached_and_out_of_bounds_views_as_empty() {
+    // node v26.13.1 (measured): Hash#update on a detached view -- Uint8Array,
+    // DataView or any TypedArray -- or a view over a resizable ArrayBuffer
+    // resized out of bounds hashes nothing (sha256("") = e3b0c442...). oam's
+    // toBytes threw a TypeError building the Uint8Array for the non-Uint8Array
+    // views; only a detached Uint8Array reached the native op's empty read.
+    let stdout = run_ok(
+        "crypto_detached_views.mjs",
+        "import { createHash } from 'node:crypto';\n\
+         const sha = (v) => createHash('sha256').update(v).digest('hex').slice(0, 8);\n\
+         const ab = new ArrayBuffer(8); new Uint8Array(ab).fill(1);\n\
+         const dv = new DataView(ab, 2, 4);\n\
+         const i16 = new Int16Array(ab, 2, 2);\n\
+         const u8 = new Uint8Array(ab);\n\
+         structuredClone(ab, { transfer: [ab] });\n\
+         console.log(ab.detached, sha(dv), sha(i16), sha(u8));\n\
+         const rab = new ArrayBuffer(8, { maxByteLength: 16 });\n\
+         const rv = new DataView(rab, 2, 4);\n\
+         rab.resize(0);\n\
+         console.log(sha(rv));\n\
+         // A live view still hashes its own slice.\n\
+         const live = new DataView(new Uint8Array([0, 97, 98, 99]).buffer, 1, 3);\n\
+         console.log(sha(live));",
+    );
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines[0], "true e3b0c442 e3b0c442 e3b0c442");
+    assert_eq!(lines[1], "e3b0c442");
+    // sha256("abc") starts ba7816bf.
+    assert_eq!(lines[2], "ba7816bf");
+}
+
+#[test]
 fn crypto_randomness_and_webcrypto() {
     let stdout = run_ok(
         "crypto_random.mjs",
@@ -22369,6 +22401,58 @@ quoted verbatim "[\"a\\\"b\",\"c d\"]"#
     }
 }
 
+#[test]
+fn child_process_reads_windows_verbatim_arguments_once_per_spawn() {
+    // node v26.13.1 reads options.windowsVerbatimArguments exactly once per
+    // spawn call (measured: spawn, spawnSync, fork, extra-fd spawn, exec,
+    // execFile, execFileSync each read the getter once). oam read it three
+    // times (validation twice, then `!!` again); a getter with side effects
+    // saw the difference.
+    let stdout = run_ok(
+        "cp_verbatim_getter_reads.mjs",
+        r#"import cp from 'node:child_process';
+const NODE = process.execPath;
+// Runs fn(opts) with an own getter that counts its reads, resolving when the
+// child (if any) closes or fn returns synchronously.
+const reads = (fn, extra) => new Promise((resolve) => {
+  let n = 0;
+  const o = { get windowsVerbatimArguments() { n++; return false; } };
+  if (extra) for (const [k, v] of Object.entries(extra)) o[k] = v;
+  try {
+    const r = fn(o);
+    if (r && typeof r.on === 'function') r.on('close', () => resolve(n));
+    else if (r && typeof r.then === 'function') r.then(() => resolve(n));
+    else resolve(n);
+  } catch (e) { resolve('threw ' + e.code); }
+});
+console.log('spawnSync', await reads((o) => cp.spawnSync(NODE, ['-e', '0'], o)));
+console.log('spawn', await reads((o) => cp.spawn(NODE, ['-e', '0'], o), { stdio: 'ignore' }));
+console.log('extra', await reads((o) => cp.spawn(NODE, ['-e', '0'], o), { stdio: ['ignore', 'ignore', 'ignore', 'ignore'] }));
+console.log('execFile', await reads((o) => cp.execFile(NODE, ['-e', '0'], o, () => {})));
+console.log('exec', await reads((o) => cp.exec('echo hi', o, () => {})));
+console.log('execFileSync', await reads((o) => cp.execFileSync(NODE, ['-e', '0'], o)));
+"#,
+    );
+    let lines: Vec<&str> = stdout.lines().collect();
+    for (i, want) in [
+        "spawnSync 1",
+        "spawn 1",
+        "extra 1",
+        "execFile 1",
+        "exec 1",
+        "execFileSync 1",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let got = lines.get(i).copied().unwrap_or("<missing>");
+        assert!(
+            got == *want,
+            "line {i}: want {want:?}, got {got:?} (all: {stdout})"
+        );
+    }
+}
+
 /// #165: dns.ADDRCONFIG / V4MAPPED / ALL are the platform's AI_* values,
 /// and Android's bionic has the BSD ones (AI_ADDRCONFIG 0x400, AI_V4MAPPED
 /// 0x800, AI_ALL 0x100 -- the libc crate's android/mod.rs), not glibc's 32 /
@@ -36162,6 +36246,132 @@ responder.close();
 // ======================================= child_process.fork
 
 #[test]
+fn fork_from_an_eval_parent_strips_the_eval_pair_and_process_eval_is_set() {
+    // node v26.13.1: `-e src` / `--eval src` / `-p src` / `-pe src` define
+    // process._eval to the raw source (non-writable, enumerable, configurable)
+    // and fork() drops the eval switch and its source from the inherited
+    // execArgv, so the child runs the forked script instead of the eval again.
+    let child = write_temp(
+        "fork_eval_child.cjs",
+        "console.log('child ' + JSON.stringify({ execArgv: process.execArgv, hasEval: \"_eval\" in process }));\n",
+    );
+    let child_s = child.to_str().unwrap().replace('\\', "/");
+    let parent = write_temp(
+        "fork_eval_parent.cjs",
+        &format!(
+            r#"
+const cp = require("child_process");
+console.log("parent " + JSON.stringify({{ eval: process._eval, hasEval: "_eval" in process, execArgv: process.execArgv }}));
+if (process.env.FORK_EVAL_GUARD === "1") {{ console.log("EVAL RE-RAN IN THE CHILD"); process.exit(7); }}
+const c = cp.fork("{child_s}", [], {{ stdio: "inherit", env: Object.assign({{}}, process.env, {{ FORK_EVAL_GUARD: "1" }}) }});
+c.on("exit", (code) => process.exit(code || 0));
+"#
+        ),
+    );
+    let parent_s = parent.to_str().unwrap().replace('\\', "/");
+    let src = format!("require(\"{parent_s}\")");
+
+    // Spaced `-e` spelling.
+    let out = oam_with_env(&["--no-warnings", "-e", &src], &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+    assert!(out.status.success(), "stderr: {stderr}\nstdout: {stdout}");
+    let parent_json: serde_json::Value = serde_json::from_str(
+        stdout
+            .lines()
+            .find(|l| l.starts_with("parent "))
+            .expect("parent line")["parent ".len()..]
+            .trim(),
+    )
+    .unwrap();
+    assert_eq!(parent_json["hasEval"], true, "{stdout}");
+    assert_eq!(parent_json["eval"], src.as_str(), "{stdout}");
+    assert_eq!(
+        parent_json["execArgv"],
+        serde_json::json!(["--no-warnings", "-e", src]),
+        "{stdout}"
+    );
+    let child_json: serde_json::Value = serde_json::from_str(
+        stdout
+            .lines()
+            .find(|l| l.starts_with("child "))
+            .expect("child line")["child ".len()..]
+            .trim(),
+    )
+    .unwrap();
+    assert_eq!(child_json["hasEval"], false, "{stdout}");
+    assert_eq!(
+        child_json["execArgv"],
+        serde_json::json!(["--no-warnings"]),
+        "{stdout}"
+    );
+
+    // One-token `--eval=src` spelling: node's own lastIndexOf(src) does not
+    // find it (node fork-bombs there); oam strips the token.
+    let out = oam_with_env(&["--no-warnings", &format!("--eval={src}")], &[]);
+    let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(
+        out.status.success(),
+        "stdout: {stdout}\nstderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!stdout.contains("EVAL RE-RAN IN THE CHILD"), "{stdout}");
+    let child_json: serde_json::Value = serde_json::from_str(
+        stdout
+            .lines()
+            .find(|l| l.starts_with("child "))
+            .expect("child line")["child ".len()..]
+            .trim(),
+    )
+    .unwrap();
+    assert_eq!(child_json["hasEval"], false, "{stdout}");
+    assert_eq!(
+        child_json["execArgv"],
+        serde_json::json!(["--no-warnings"]),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn worker_process_eval_comes_from_its_own_exec_argv() {
+    // node v26.13.1: a Worker's process._eval is the eval source its own
+    // execArgv names (worker_thread.js sets it when the option value is
+    // non-empty): `-e 1` -> "1", `-p 4` -> "4", `--eval=3` -> "3", `-e ""` ->
+    // not defined.
+    let worker = write_temp(
+        "worker_eval_child.cjs",
+        "const { parentPort } = require(\"worker_threads\"); parentPort.postMessage(JSON.stringify({ hasEval: \"_eval\" in process, eval: process._eval === undefined ? null : process._eval }));\n",
+    );
+    let worker_s = worker.to_str().unwrap().replace('\\', "/");
+    for (exec_argv, want_has, want_val) in [
+        (r#"["-e","1"]"#, true, Some("1")),
+        (r#"["-p","4"]"#, true, Some("4")),
+        (r#"["--eval=3"]"#, true, Some("3")),
+        (r#"["-e",""]"#, false, None),
+    ] {
+        let src = format!(
+            "const {{ Worker }} = require('worker_threads'); const w = new Worker(\"{worker_s}\", {{ execArgv: {exec_argv} }}); w.on('message', (m) => {{ console.log(m); w.terminate(); }}); w.on('error', (e) => {{ console.log('WERR ' + e.code); }});"
+        );
+        let out = oam(&["-e", &src]);
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(
+            out.status.success(),
+            "execArgv {exec_argv}: stderr: {stderr}\nstdout: {stdout}"
+        );
+        let line = stdout.lines().next().unwrap_or("");
+        let j: serde_json::Value = serde_json::from_str(line)
+            .unwrap_or_else(|_| panic!("execArgv {exec_argv}: stdout {stdout:?}"));
+        assert_eq!(j["hasEval"], want_has, "execArgv {exec_argv}: {stdout}");
+        assert_eq!(
+            j["eval"].as_str(),
+            want_val,
+            "execArgv {exec_argv}: {stdout}"
+        );
+    }
+}
+
+#[test]
 fn fork_ipc_round_trip() {
     // Child script: receives a message, sends it back with a suffix, then exits
     let child_path = write_temp(
@@ -42386,6 +42596,52 @@ fn install_strict_scripts_fails_on_malformed_trust_file() {
     );
     assert!(stderr.contains("OAM-PKG0007"), "{stderr}");
     assert!(stderr.contains("strict mode is on"), "{stderr}");
+}
+
+#[test]
+fn install_strict_scripts_fails_on_a_missing_trust_file_override() {
+    // An OAM_TRUST_FILE the caller named explicitly but that does not exist is
+    // a misconfigured trust source: OAM-PKG0007 (warning normally, error under
+    // strict mode), never silent. The optional global/local files stay silent.
+    let dir = lifecycle_fixture("strict-missing-override", &["fake-pkg"]);
+    let missing = dir.join("nope-trust.json");
+
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_oam"));
+    cmd.suite_env()
+        .env_remove("OAM_IGNORE_SCRIPTS")
+        .env_remove("OAM_STRICT_SCRIPTS")
+        .env("OAM_TRUST_FILE", &missing)
+        .args(["install"])
+        .current_dir(&dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"));
+    let out = cmd.output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "warning-only is exit 0; stderr: {stderr}"
+    );
+    assert!(stderr.contains("OAM-PKG0007"), "{stderr}");
+    assert!(stderr.contains("does not exist"), "{stderr}");
+    assert!(stderr.contains("OAM_TRUST_FILE"), "{stderr}");
+    assert!(!stderr.contains("strict mode is on"), "{stderr}");
+
+    let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_oam"));
+    cmd.suite_env()
+        .env_remove("OAM_IGNORE_SCRIPTS")
+        .env("OAM_STRICT_SCRIPTS", "1")
+        .env("OAM_TRUST_FILE", &missing)
+        .args(["install"])
+        .current_dir(&dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"));
+    let out = cmd.output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "strict mode fails on a missing trust override; stderr: {stderr}"
+    );
+    assert!(stderr.contains("OAM-PKG0007"), "{stderr}");
+    assert!(stderr.contains("strict mode is on"), "{stderr}");
+    assert!(!dir.join("node_modules/fake-pkg/ran.txt").exists());
 }
 
 #[test]
@@ -52095,9 +52351,11 @@ fn v8_pool_size_flag_round_trips_through_exec_argv() {
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
+    // The eval flag and its source are reflected too, as node lists them
+    // (`node --v8-pool-size=2 -e 'code'` -> ["--v8-pool-size=2","-e","code"]).
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
-        r#"["--v8-pool-size=2"]"#
+        r#"["--v8-pool-size=2","-e","console.log(JSON.stringify(process.execArgv))"]"#
     );
 
     let out = oam(&["--v8-pool-size", "3", "-e", script]);
@@ -52108,17 +52366,21 @@ fn v8_pool_size_flag_round_trips_through_exec_argv() {
     );
     assert_eq!(
         String::from_utf8_lossy(&out.stdout).trim(),
-        r#"["--v8-pool-size","3"]"#
+        r#"["--v8-pool-size","3","-e","console.log(JSON.stringify(process.execArgv))"]"#
     );
 
-    // NODE_OPTIONS sizes the pool too, but node never lists it in execArgv.
+    // NODE_OPTIONS sizes the pool too, but node never lists it in execArgv:
+    // only argv's own `-e` pair is reflected.
     let out = bounded_output(oam_command(&["-e", script]).env("NODE_OPTIONS", "--v8-pool-size=1"));
     assert!(
         out.status.success(),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "[]");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        r#"["-e","console.log(JSON.stringify(process.execArgv))"]"#
+    );
 
     let out = oam(&["--v8-pool-size=", "-e", script]);
     assert_eq!(out.status.code(), Some(9));
@@ -53551,6 +53813,38 @@ fn node_flags_source_maps_timeout_argv_and_binding_deprecation() {
     assert_eq!(
         run(&["--tls-max-v1.3", "--tls-min-v1.0", path], None),
         r#"["--tls-max-v1.3","--tls-min-v1.0"]"#
+    );
+
+    // Eval flags and their source are reflected too, as node lists them
+    // (measured on v26.13.1): a spaced `-e code` as two tokens, `--eval=code`
+    // as one.
+    let eval_run = |args: &[&str]| -> String {
+        let out = oam(args);
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    let src = "console.log(JSON.stringify(process.execArgv))";
+    assert_eq!(
+        eval_run(&["--no-warnings", "-e", src]),
+        format!(
+            r#"["--no-warnings","-e",{}]"#,
+            serde_json::to_string(src).unwrap()
+        )
+    );
+    assert_eq!(
+        eval_run(&["-e", src]),
+        format!(r#"["-e",{}]"#, serde_json::to_string(src).unwrap())
+    );
+    assert_eq!(
+        eval_run(&[&format!("--eval={src}")]),
+        format!(
+            r#"[{}]"#,
+            serde_json::to_string(&format!("--eval={src}")).unwrap()
+        )
     );
 }
 

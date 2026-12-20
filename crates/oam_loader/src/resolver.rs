@@ -144,6 +144,10 @@ impl Resolver {
     /// Drop the layout memos and move the local generation on, so a fill
     /// that read the tree before this cannot insert after it.
     fn clear_layout_memos(&self) {
+        // Bump FIRST: a fill that snapshotted the old generation must see the
+        // moved generation when it checks under the cache lock, so it cannot
+        // re-insert after the clear.
+        self.layout_gen.fetch_add(1, Ordering::SeqCst);
         self.realpaths
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -152,7 +156,6 @@ impl Resolver {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clear();
-        self.layout_gen.fetch_add(1, Ordering::SeqCst);
     }
 
     /// A default resolver drops its layout memos if a layout change has been
@@ -182,8 +185,9 @@ impl Resolver {
     }
 
     /// Whether nothing that invalidates the layout memos has happened since
-    /// `mark` was taken: a memo fill checks this under the cache lock before
-    /// inserting.
+    /// `mark` was taken: checked after taking the memo's cache lock (every
+    /// caller checks under its lock), so a concurrent clear cannot interleave
+    /// between the check and the insert.
     fn layout_still_at(&self, mark: (u64, u64)) -> bool {
         let (generation, global) = mark;
         self.layout_gen.load(Ordering::SeqCst) == generation && self.layout_mark().1 == global
@@ -265,15 +269,17 @@ impl Resolver {
         }
         // Same rule as `canonicalize`: a walk that straddled a layout change
         // tells nothing about the layout that exists now.
-        if let Some(found) = &found
-            && self.layout_still_at(mark)
-        {
+        if let Some(found) = &found {
+            // Lock first, then check the generation: a clear that ran after
+            // the walk must not be undone by this insert.
             let mut cache = self
                 .package_scopes
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            for visited_dir in visited {
-                cache.insert(visited_dir, found.clone());
+            if self.layout_still_at(mark) {
+                for visited_dir in visited {
+                    cache.insert(visited_dir, found.clone());
+                }
             }
         }
         found
@@ -488,7 +494,8 @@ impl Resolver {
             // same guarantee. (`resolve_require_inner` hoists the identical
             // guard above its paths block.)
             if crate::is_builtin_specifier(specifier) {
-                return crate::npm::resolve_bare(
+                return crate::npm::resolve_bare_in(
+                    self,
                     specifier,
                     referrer,
                     crate::npm::ResolveMode::Import,
@@ -506,15 +513,20 @@ impl Resolver {
                     }
                 }
             }
-            return crate::npm::resolve_bare(specifier, referrer, crate::npm::ResolveMode::Import)
-                .map_err(|mut failure| {
-                    if consulted_paths && failure.code == "OAM-MOD0002" {
-                        failure.message.push_str(
-                            " (tsconfig paths were consulted; no pattern produced a file)",
-                        );
-                    }
+            return crate::npm::resolve_bare_in(
+                self,
+                specifier,
+                referrer,
+                crate::npm::ResolveMode::Import,
+            )
+            .map_err(|mut failure| {
+                if consulted_paths && failure.code == "OAM-MOD0002" {
                     failure
-                });
+                        .message
+                        .push_str(" (tsconfig paths were consulted; no pattern produced a file)");
+                }
+                failure
+            });
         }
 
         let raw = if is_relative {

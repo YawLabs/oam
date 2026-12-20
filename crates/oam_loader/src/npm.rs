@@ -272,8 +272,8 @@ pub(crate) fn is_node_builtin(specifier: &str) -> bool {
 /// at a node_modules directory, as node's LOOKUP_PACKAGE_SCOPE does. Subpath
 /// imports (#xxx) are anchored to this package, per Node's subpath-imports
 /// spec.
-fn find_owning_package(file: &Path) -> Option<(PathBuf, Value)> {
-    let manifest_path = package_scope(file)?;
+fn find_owning_package(resolver: &Resolver, file: &Path) -> Option<(PathBuf, Value)> {
+    let manifest_path = resolver.package_scope(file)?;
     let dir = manifest_path.parent()?.to_path_buf();
     let manifest = cached_manifest(&manifest_path).unwrap_or(Value::Null);
     Some((dir, manifest))
@@ -284,11 +284,12 @@ fn find_owning_package(file: &Path) -> Option<(PathBuf, Value)> {
 /// (`./...` within the package) or bare (resolved through node_modules from
 /// the package root, exactly like a regular bare import would be).
 fn resolve_subpath_import(
+    resolver: &Resolver,
     specifier: &str,
     referrer: &Path,
     mode: ResolveMode,
 ) -> Result<PathBuf, Diagnostic> {
-    let Some((pkg_dir, manifest)) = find_owning_package(referrer) else {
+    let Some((pkg_dir, manifest)) = find_owning_package(resolver, referrer) else {
         return Err(diag(
             "OAM-MOD0002",
             format!(
@@ -361,7 +362,12 @@ fn resolve_subpath_import(
     // Bare target: re-enter resolve_bare from the owning package's root. A
     // pseudo file under pkg_dir gives the node_modules walk the right anchor
     // (resolve_bare's loop starts at referrer.parent()).
-    resolve_bare(&target, &pkg_dir.join("__oam_subpath_anchor"), mode)
+    resolve_bare_in(
+        resolver,
+        &target,
+        &pkg_dir.join("__oam_subpath_anchor"),
+        mode,
+    )
 }
 
 /// npm packages oam provides NATIVELY, shadowing any installed copy. They
@@ -380,7 +386,27 @@ fn shadowed_builtin(specifier: &str) -> Option<&'static str> {
 }
 
 /// Resolve a bare specifier from `referrer` against node_modules.
+///
+/// Unit tests only: the resolver itself goes through [`resolve_bare_in`], so
+/// this default-resolver wrapper would otherwise be an unused public item.
+#[cfg(test)]
 pub(crate) fn resolve_bare(
+    specifier: &str,
+    referrer: &Path,
+    mode: ResolveMode,
+) -> Result<PathBuf, Diagnostic> {
+    resolve_bare_in(
+        &crate::resolver::default_resolver(),
+        specifier,
+        referrer,
+        mode,
+    )
+}
+
+/// [`resolve_bare`] against an explicit `Resolver`, so a `#xxx` subpath
+/// import's package-scope lookup goes through that resolver's memo.
+pub(crate) fn resolve_bare_in(
+    resolver: &Resolver,
     specifier: &str,
     referrer: &Path,
     mode: ResolveMode,
@@ -391,7 +417,7 @@ pub(crate) fn resolve_bare(
     // package-private modules; the resolver MUST honor it before trying
     // node_modules (#xxx would never match a bare package name there).
     if specifier.starts_with('#') {
-        return resolve_subpath_import(specifier, referrer, mode);
+        return resolve_subpath_import(resolver, specifier, referrer, mode);
     }
 
     // Natively-shadowed packages (undici, ...) resolve to their oam: virtual
@@ -621,7 +647,7 @@ fn resolve_require_inner(
     // into a project file while `import 'fs'` still returns the builtin --
     // two identities for 'fs' in one run.
     if crate::is_builtin_specifier(specifier) {
-        return resolve_bare(specifier, referrer, ResolveMode::Require);
+        return resolve_bare_in(resolver, specifier, referrer, ResolveMode::Require);
     }
     // Bare specifier: tsconfig paths get first crack (mirrors
     // `Resolver::resolve_import_inner`), then the Node CJS node_modules walk.
@@ -634,7 +660,7 @@ fn resolve_require_inner(
             }
         }
     }
-    resolve_bare(specifier, referrer, ResolveMode::Require).map_err(|mut failure| {
+    resolve_bare_in(resolver, specifier, referrer, ResolveMode::Require).map_err(|mut failure| {
         if consulted_paths && failure.code == "OAM-MOD0002" {
             failure
                 .message

@@ -24,6 +24,49 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
 
 ## [Unreleased]
 
+### Fixed
+
+- **`process.execArgv` includes the eval flag and its source token, as node lists
+  them.** The argv-order scan skipped `-e`/`--eval`/`-p`/`--print` and their code
+  tokens, so `oam --no-warnings -e code` reflected only `["--no-warnings"]` where
+  node gives `["--no-warnings","-e","code"]` (and a bare `-e code` fell back to the
+  field-bucket order). All consumed argv tokens are now listed in argv order and as
+  spelled. `process._eval` carries the eval source (non-writable, enumerable,
+  configurable, defined only when non-empty, as node's `addReadOnlyProcessAlias` does),
+  and `child_process.fork()` strips the inherited eval switch and its source from the
+  child's `execArgv` (node's fork-bomb guard; oam also strips the one-token
+  `--eval=src` / `--print=src` spelling, where node v26.13.1 itself re-runs the eval in
+  every child). A Worker's `process._eval` comes from its own `execArgv` as well.
+- **`Hash#update` on a detached or out-of-bounds view hashes nothing, as node does.**
+  `DataView` and non-`Uint8Array` TypedArray views over a detached ArrayBuffer, or over
+  a resizable ArrayBuffer resized out of bounds, threw a `TypeError` on the way into
+  the native op; they now go through `toBytes` as an empty view (sha256 of nothing),
+  matching node v26.13.1.
+- **`child_process` reads `options.windowsVerbatimArguments` once per call.** The
+  option was read up to three times (validation twice, then the `!!` conversion), so a
+  getter with side effects fired more than node's single read. Now one read per spawn,
+  spawnSync, fork, extra-fd spawn, exec, execFile and execFileSync.
+- **An `OAM_TRUST_FILE` that does not exist is reported, not silent.** A path named
+  explicitly by `OAM_TRUST_FILE` that is missing (or a dangling symlink) now queues
+  `OAM-PKG0007` -- a warning normally, an error under `--strict-scripts` /
+  `OAM_STRICT_SCRIPTS=1` -- like an unreadable or malformed one; the optional global
+  and project-local trust files still stay silent when absent.
+- **A bytecode cache blob larger than the cap is kept when it is the newest one.** The
+  sweep's size-cap pass evicted oldest-first with no floor, so a single blob over
+  `OAM_CODE_CACHE_MAX_BYTES` (e.g. a large bundle under a small cap) was deleted on
+  every run and recompiled forever; the newest-written blob now always survives, and a
+  cap-evicted blob's `.seedrej` tombstone is removed with it.
+- **A file created or truncated through `fs.open`/`fs.openSync` (or an fd write) drops
+  the resolver's realpath and package-scope memos.** Those ops did not announce the
+  layout change, so a `package.json` written via `fs.promises.open`/`writeFile` or
+  `fs.writeFileSync(..., { flush: true })` could leave a stale scope memo. A layout
+  op that panics partway now announces through a drop guard; `resolver::package_scope`
+  checks its fill guard under the cache lock; `#xxx` subpath imports use the caller's
+  `Resolver` rather than the thread-local default; and `process.kill(process.pid, …)`
+  skips the child-ownership scan again.
+- **The HTTP pool's idle reaper checks live origins in O(1)** (`HashSet` instead of a
+  `Vec` scan per proven origin).
+
 ## [0.27.0] - 2026-12-19
 
 ### Added

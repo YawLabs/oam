@@ -1187,8 +1187,17 @@ What still differs (measured against node v22.22.2 on win32-arm64):
   argument` (exit 2). `--no-warnings=1` is refused the same way.
 
   (`process.execArgv` now lists argv's flags in the order given and as spelled, like node:
-  the argv scan records its tokens for execArgv. A `NodeFlags` built without parsing argv --
-  NODE_OPTIONS, a worker's own execArgv -- still falls back to the fixed bucket order.)
+  the argv scan records its tokens for execArgv, the eval flag and its source token
+  included -- `--no-warnings -e code` is `["--no-warnings","-e","code"]`, `--eval=code` one
+  token. A `NodeFlags` built without parsing argv -- NODE_OPTIONS, a worker's own execArgv
+  -- still falls back to the fixed bucket order.)
+- **`fork()` from an `-e` parent does not re-run the eval in the child.** `process._eval`
+  holds the eval source (non-writable, enumerable, configurable, absent when the source
+  is empty), and `fork()` with the inherited `execArgv` drops the eval switch and its
+  source from the child's arguments, as node does. Node's own guard (`lastIndexOf(src)`)
+  misses the one-token `--eval=src` / `--print=src` spellings and re-runs the eval in
+  every forked child; oam strips that token too, a deliberate difference from node
+  v26.13.1.
 - **Of the warning flags in a `Worker`'s own `execArgv`, oam applies `--no-warnings`,
   `--trace-warnings` and `--trace-deprecation`.** `--no-deprecation` and `--disable-warning=X`
   given there are listed in the worker's `execArgv` but not applied: the worker still prints
