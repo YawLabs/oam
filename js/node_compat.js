@@ -25159,8 +25159,23 @@
       if (typeof data === "string") return BufferCtor.from(data, encoding ?? "utf8");
       if (data instanceof KeyObject) return data._material;
       if (data instanceof Uint8Array) return data;
+      // A detached or out-of-bounds view (a resizable ArrayBuffer resized below
+      // the view) hashes as empty, as node's native update does (measured on
+      // v26.13.1: sha256 of a detached DataView/Int16Array/Uint8Array is
+      // e3b0c442...). new Uint8Array(buf, off, len) would throw instead, and on
+      // a DataView both getters throw once the buffer is detached or the view is
+      // out of bounds, so read them inside the try.
       if (ArrayBuffer.isView(data)) {
-        return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        if (data.buffer.detached) return new Uint8Array(0);
+        let length, offset;
+        try {
+          length = data.byteLength;
+          offset = data.byteOffset;
+        } catch {
+          return new Uint8Array(0);
+        }
+        if (length === 0) return new Uint8Array(0);
+        return new Uint8Array(data.buffer, offset, length);
       }
       // Any ArrayBuffer: a SharedArrayBuffer, or one from another realm.
       if (isAnyArrayBuffer(data)) return new Uint8Array(data);
@@ -47043,13 +47058,13 @@
     // `!!options.windowsVerbatimArguments` (execFile's whitelist) and so never
     // throw it -- a truthy non-boolean reaches spawn as true.
     function validateWindowsVerbatimArguments(opts) {
-      if (opts.windowsVerbatimArguments != null && typeof opts.windowsVerbatimArguments !== "boolean") {
-        throw codes.ERR_INVALID_ARG_TYPE(
-          "options.windowsVerbatimArguments",
-          "boolean",
-          opts.windowsVerbatimArguments,
-        );
+      // Read the property ONCE, as node does: the caller's getter fires one
+      // time per spawn, not once per use below.
+      const value = opts.windowsVerbatimArguments;
+      if (value != null && typeof value !== "boolean") {
+        throw codes.ERR_INVALID_ARG_TYPE("options.windowsVerbatimArguments", "boolean", value);
       }
+      return value === true;
     }
 
     /** Whether `cmd` names this runtime's own binary, for the self-spawn
@@ -47383,7 +47398,7 @@
       const norm = normalizeArgs(command, args, options);
       const opts = norm.options;
       validateWindowsHide(opts);
-      validateWindowsVerbatimArguments(opts);
+      const windowsVerbatimArguments = validateWindowsVerbatimArguments(opts);
       const nativeOpts = {
         cwd: opts.cwd || undefined,
         // Exactly the child's environment, which replaces oam's own as node's
@@ -47401,7 +47416,7 @@
         // Windows: the command line as written, joined by spaces and unquoted
         // (libuv's UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS), node's
         // normalizeSpawnArguments output. Ignored on POSIX, as under node.
-        windowsVerbatimArguments: !!opts.windowsVerbatimArguments,
+        windowsVerbatimArguments,
         timeout: opts.timeout || 0,
         // What ends a child that outlives `timeout` or overflows `maxBuffer`:
         // a validated signal NAME, or undefined for the default (SIGTERM).
@@ -47816,7 +47831,7 @@
     // --remote-debugging-pipe needs fds 3/4 for CDP). Synchronous like Node's
     // spawn(); exposes cp.stdio[n] as Readable/Writable streams. The native
     // backend is Windows (CreateProcessW) or Unix (Command+pre_exec dup2).
-    function spawnExtra(norm, stdioArr, wantsIpc, ipcIndex) {
+    function spawnExtra(norm, stdioArr, wantsIpc, ipcIndex, windowsVerbatimArguments) {
       const opts = norm.options;
       const cp = new ChildProcess();
       cp._extra = true;
@@ -47834,8 +47849,9 @@
         shell: shellSpawnPlan(norm).shell,
         detached: !!opts.detached,
         windowsHide: !!opts.windowsHide,
-        // See spawnSync: verbatim command line on Windows.
-        windowsVerbatimArguments: !!opts.windowsVerbatimArguments,
+        // See spawnSync: verbatim command line on Windows. Validated once by
+        // spawn() and passed in, so the caller's getter fires only once.
+        windowsVerbatimArguments,
         argv0: opts.argv0 || undefined,
       };
 
@@ -48489,7 +48505,7 @@
       const norm = normalizeArgs(command, args, options);
       const opts = norm.options;
       validateWindowsHide(opts);
-      validateWindowsVerbatimArguments(opts);
+      const windowsVerbatimArguments = validateWindowsVerbatimArguments(opts);
       const limits = spawnLimits(opts);
       // stdio: [..., 'ipc'] asks for a message channel, the same one fork()
       // sets up. Splice the slot out FIRST so a 4-entry array does not get
@@ -48550,7 +48566,7 @@
         let arr = stdioSpec;
         if (typeof arr === "string") arr = [arr, arr, arr];
         if (!Array.isArray(arr)) arr = ["pipe", "pipe", "pipe"];
-        return applySpawnLimits(spawnExtra(norm, arr, wantsIpc, ipcIndex), limits);
+        return applySpawnLimits(spawnExtra(norm, arr, wantsIpc, ipcIndex, windowsVerbatimArguments), limits);
       }
       // Extra-fd stdio (Chromium CDP pipe): an array with >3 entries routes to
       // the raw extra-fd spawn (CreateProcessW+lpReserved2 on Windows, Command+
@@ -48566,7 +48582,7 @@
         // placement that would renumber these extra fds, so anything reaching
         // this line has 'ipc' last (or none at all) and `stdioSpec` is already
         // the correctly-numbered array.
-        return applySpawnLimits(spawnExtra(norm, stdioSpec, wantsIpc, ipcIndex), limits);
+        return applySpawnLimits(spawnExtra(norm, stdioSpec, wantsIpc, ipcIndex, windowsVerbatimArguments), limits);
       }
       const cp = new ChildProcess();
       const modes = stdioModes(stdioSpec);
@@ -48614,7 +48630,7 @@
         windowsHide: !!opts.windowsHide,
         // Windows: the command line as written, joined by spaces and unquoted
         // (libuv's UV_PROCESS_WINDOWS_VERBATIM_ARGUMENTS); ignored on POSIX.
-        windowsVerbatimArguments: !!opts.windowsVerbatimArguments,
+        windowsVerbatimArguments,
         argv0: opts.argv0 || undefined,
       };
 
@@ -48984,7 +49000,9 @@
       // Same whitelist treatment: `!!`, never the type check (measured on node
       // v26.15.1 -- execFile(..., { windowsVerbatimArguments: 'yes' }) runs
       // verbatim, and { ...: 1 } prints ["x","y","z"] rather than throwing).
-      spawnOpts.windowsVerbatimArguments = !!opts.windowsVerbatimArguments;
+      // From the plain copy: Object.assign above already read the caller's
+      // getter once, as node does.
+      spawnOpts.windowsVerbatimArguments = !!spawnOpts.windowsVerbatimArguments;
       const display = norm.args.length
         ? `${norm.command} ${norm.args.join(" ")}`
         : norm.command;
@@ -49055,12 +49073,32 @@
       args = (args || []).map(String);
       const opts = Object.assign({}, options);
       validateWindowsHide(opts);
-      validateWindowsVerbatimArguments(opts);
+      const windowsVerbatimArguments = validateWindowsVerbatimArguments(opts);
       // node's fork is a spawn(), so `timeout`, `signal` and `killSignal`
       // apply to it the same way.
       const limits = spawnLimits(opts);
       const execPath = opts.execPath || globalThis.process.execPath;
-      const execArgv = opts.execArgv || globalThis.process.execArgv || [];
+      let execArgv = opts.execArgv || globalThis.process.execArgv || [];
+      // node's fork guard against re-running the eval in every child (a fork
+      // bomb): when execArgv is the inherited process.execArgv itself and
+      // process._eval is set, drop the eval switch and its source. A one-token
+      // `--eval=src` / `--print=src` cannot be found by node's lastIndexOf(src)
+      // (measured: node v26.13.1 fork-bombs on it), so oam removes that token
+      // as well.
+      if (execArgv === globalThis.process.execArgv && globalThis.process._eval != null) {
+        const source = String(globalThis.process._eval);
+        const index = execArgv.lastIndexOf(source);
+        if (index > 0) {
+          execArgv = execArgv.slice();
+          execArgv.splice(index - 1, 2);
+        } else {
+          const one = execArgv.findIndex((a) => a === `--eval=${source}` || a === `--print=${source}`);
+          if (one !== -1) {
+            execArgv = execArgv.slice();
+            execArgv.splice(one, 1);
+          }
+        }
+      }
       const silent = !!opts.silent;
       // oam's CLI needs `run <module> --no-check --` where node takes the
       // module first; that shape is only for this runtime's own binary
@@ -49164,7 +49202,7 @@
           // windowsHide and windowsVerbatimArguments included.
           detached: !!opts.detached,
           windowsHide: !!opts.windowsHide,
-          windowsVerbatimArguments: !!opts.windowsVerbatimArguments,
+          windowsVerbatimArguments,
         };
 
         // Synchronous spawn (node parity: fork() also yields a live pid

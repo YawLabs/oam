@@ -9878,11 +9878,12 @@ fn op_fs_open(
         return;
     };
     let files = core_runtime!(scope).files();
-    crate::ops::spawn_threadpool_op(
-        scope,
-        &mut rv,
-        oam_core::ops::fs_open(files, path, flags, mode),
-    );
+    let op = oam_core::ops::fs_open(files, path, flags, mode);
+    if flags.writes() {
+        crate::ops::spawn_fs_layout_op(scope, &mut rv, op);
+    } else {
+        crate::ops::spawn_threadpool_op(scope, &mut rv, op);
+    }
 }
 
 fn op_fs_read_chunk(
@@ -9935,6 +9936,10 @@ fn op_fs_write_chunk(
     let files = core_runtime!(scope).files();
     // Resolved at the call, as op_fs_read_chunk does.
     let file = oam_core::registered_file(&files, handle);
+    // No layout announce here: a descriptor was created or truncated by an
+    // `fs.open` with a writing flag, and that open already bumped the epoch.
+    // Bumping on every write would drop the resolver's memos on each log or
+    // stream chunk.
     crate::ops::spawn_threadpool_op(
         scope,
         &mut rv,
@@ -9999,7 +10004,11 @@ fn op_fs_open_sync(
     let Some(path) = open_path_of(scope, path, flags) else {
         return;
     };
-    match flags.open_with_mode(&path, mode) {
+    let opened = flags.open_with_mode(&path, mode);
+    if flags.writes() {
+        oam_loader::default_fs_layout_changed();
+    }
+    match opened {
         Ok(file) => {
             // The descriptor table's lowest free number (3 for a program's
             // first file), not an id from the shared counter.
@@ -10133,7 +10142,8 @@ fn op_fs_write_sync(
     let Some(file) = registered_fd(scope, &files, fd, "write") else {
         return;
     };
-    match oam_core::write_all_at(&file, &bytes, pos_seek) {
+    let result = oam_core::write_all_at(&file, &bytes, pos_seek);
+    match result {
         Err(e) => throw_fd_error(scope, "write", &e),
         Ok(()) => {
             let val = v8::Number::new(scope, bytes.len() as f64);
@@ -14486,7 +14496,10 @@ fn op_process_kill(
     // A number that is no signal here is refused as such before anything
     // about the pid is asked, as kill(2) and uv_kill order it.
     let mut failed: Option<&'static str> = signal_refusal(signal);
-    if failed.is_none() && signal != 0 {
+    // Signalling this process needs no ownership scan (owns_kill_target takes
+    // self anyway): skip collecting two Vecs of every child for it.
+    let is_self = pid > 0 && pid as u32 == std::process::id();
+    if failed.is_none() && signal != 0 && !is_self {
         let own = {
             let children = core_runtime!(scope).children();
             let raw_children = core_runtime!(scope).raw_children();

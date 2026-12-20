@@ -265,12 +265,15 @@ pub(crate) fn spawn_threadpool_op(
 
 /// [`spawn_threadpool_op`] for an op that can change the filesystem layout --
 /// `fs.rename`, `symlink`, `link`, `unlink`, `rm`, `mkdir`, `mkdtemp`,
-/// `writeFile`: the resolver's realpath and package-scope memos are dropped
-/// once the op's work is done, whether it succeeded or not (a partial `rm` is
-/// still a change). Announced from the op's task once its work returns, not
-/// when it is spawned (the work may not have run yet); the announce is
-/// process-wide (`oam_loader::default_fs_layout_changed`), so the isolate
-/// thread dropping its memos does not depend on which thread this ran on.
+/// `writeFile`, and `fs.open` with a writing flag (a create or truncate) --
+/// not plain fd writes, since a writing open already announced the create or
+/// truncate: the resolver's realpath and package-scope memos are dropped
+/// once the op's work is done, whether it succeeded, failed or panicked
+/// partway (a partial `rm` is still a change). Announced from the op's task
+/// once its work returns, not when it is spawned (the work may not have run
+/// yet); the announce is process-wide
+/// (`oam_loader::default_fs_layout_changed`), so the isolate thread dropping
+/// its memos does not depend on which thread this ran on.
 pub(crate) fn spawn_fs_layout_op(
     scope: &mut v8::PinScope<'_, '_>,
     rv: &mut v8::ReturnValue<'_, v8::Value>,
@@ -278,9 +281,16 @@ pub(crate) fn spawn_fs_layout_op(
 ) {
     spawn_with(scope, rv, |core| {
         core.spawn_threadpool_op(async move {
-            let outcome = op.await;
-            oam_loader::default_fs_layout_changed();
-            outcome
+            /// Announced on drop as well as at the end, so a panic inside the
+            /// op's poll still drops stale memos left by a partial mutation.
+            struct AnnounceOnDrop;
+            impl Drop for AnnounceOnDrop {
+                fn drop(&mut self) {
+                    oam_loader::default_fs_layout_changed();
+                }
+            }
+            let _announce = AnnounceOnDrop;
+            op.await
         })
     });
 }

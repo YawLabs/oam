@@ -1441,18 +1441,11 @@ fn main() -> ExitCode {
                 break;
             }
             // argv-order spelling for process.execArgv: node reflects argv's
-            // flags in the order given, as spelled. Everything this loop
-            // consumes is reflected except the eval source tokens (-e/--eval
-            // and -p/--print), which oam has never listed.
-            let consumed = &raw[token_start..i];
-            let eval_token = matches!(
-                consumed[0].as_str(),
-                "-e" | "--eval" | "-p" | "--print" | "-pe" | "-ep"
-            ) || consumed[0].starts_with("--eval=")
-                || consumed[0].starts_with("--print=");
-            if !eval_token {
-                flags.argv_order.extend(consumed.iter().cloned());
-            }
+            // flags in the order given, as spelled -- the eval flags and their
+            // source included (`--no-warnings -e code` is
+            // ["--no-warnings","-e","code"], `--eval=code` one token;
+            // measured on v26.13.1).
+            flags.argv_order.extend(raw[token_start..i].iter().cloned());
         }
         // --process-timeout's option checks (node v26.13.1,
         // src/node_options.cc), exit 9 before anything runs: the report flag
@@ -6760,13 +6753,28 @@ fn run_eval(
     // globals exist without displacing the source's directive prologue.
     const EVAL_PRELUDE: &str = "(function () {\n  var reg = globalThis.__oamNode;\n  if (!reg || !reg.factories || typeof reg.get !== 'function') return;\n  var names = Object.keys(reg.factories);\n  for (var i = 0; i < names.length; i++) (function (n) {\n    if (n.indexOf('/') !== -1 || n.charAt(0) === '_' || n === 'module' || n in globalThis) return;\n    Object.defineProperty(globalThis, n, {\n      configurable: true, enumerable: false,\n      get: function () {\n        var v = reg.get(n);\n        Object.defineProperty(globalThis, n, { configurable: true, enumerable: false, writable: true, value: v });\n        return v;\n      },\n      set: function (v) {\n        Object.defineProperty(globalThis, n, { configurable: true, enumerable: false, writable: true, value: v });\n      },\n    });\n  })(names[i]);\n})();\n";
     let _ = rt.execute_script("<eval-prelude>", EVAL_PRELUDE);
-    // execArgv carries the node flags (suite children re-spawn with
-    // [...process.execArgv, ...]); the eval source itself is not included.
+    // execArgv carries argv's node flags in argv order, the eval flag and its
+    // source token included, as node reflects them (`node --no-warnings -e
+    // code` -> ["--no-warnings","-e","code"]).
     flags.install(&mut rt);
     if flags.apply_env_files(&mut rt).is_err() {
         return ExitCode::from(9);
     }
     flags.install_exec_argv(&mut rt);
+    // node's process._eval (addReadOnlyProcessAlias in pre_execution): the eval
+    // source, non-writable but configurable, defined only when non-empty (a
+    // worker reading its own execArgv sets the same value). child_process.fork()
+    // reads it to strip the inherited eval pair from the child's execArgv, so a
+    // fork from an eval parent runs the child script instead of the eval again.
+    if !source.is_empty() {
+        let value = serde_json::to_string(source).unwrap_or_else(|_| "\"\"".into());
+        let _ = rt.execute_script(
+            "<eval>",
+            &format!(
+                "Object.defineProperty(globalThis.process, '_eval', {{ value: {value}, writable: false, enumerable: true, configurable: true }});"
+            ),
+        );
+    }
 
     // --input-type=module makes the eval source an ES module.
     let result = if ext == "mjs" {

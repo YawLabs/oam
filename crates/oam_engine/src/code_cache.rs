@@ -922,10 +922,12 @@ fn sweep_due(root: &Path, now: SystemTime) -> bool {
 struct SweepReport {
     tmp_files: usize,
     blobs: usize,
+    /// `.seedrej` tombstones removed: by the 30-day age rule, and alongside a
+    /// blob evicted by the total-size cap pass.
     seed_tombstones: usize,
     /// Blobs removed by the total-size cap (also counted in `blobs`): the
     /// oldest-written `.v8c` files when the surviving total exceeded
-    /// [`BLOB_TOTAL_MAX_BYTES`].
+    /// [`BLOB_TOTAL_MAX_BYTES`], never the newest-written one.
     capped_blobs: usize,
 }
 
@@ -944,7 +946,9 @@ struct SweepReport {
 /// Two passes over the `.v8c` blobs: the age rule above, then -- only when
 /// the blobs that survive it still total more than the cap
 /// ([`BLOB_TOTAL_MAX_BYTES`], or `OAM_CODE_CACHE_MAX_BYTES`) -- the
-/// oldest-written are removed until the total fits. Blobs are never rewritten
+/// oldest-written are removed until the total fits, keeping the
+/// newest-written survivor even if it alone exceeds the cap (and dropping a
+/// cap-evicted blob's `.seedrej` tombstone with it). Blobs are never rewritten
 /// on a hit, so mtime is the write time, not a last-use time; the cap is a
 /// bound on disk use, not an LRU.
 fn sweep(root: &Path, now: SystemTime) -> SweepReport {
@@ -1018,10 +1022,15 @@ fn sweep_capped(root: &Path, now: SystemTime, cap: u64) -> SweepReport {
     }
     let mut kept = Vec::new();
     walk(root, now, &mut report, &mut kept);
-    // Size-cap pass: oldest-written first until the total fits.
+    // Size-cap pass: oldest-written first until the total fits, but the
+    // newest-written blob always survives -- deleting the blob just written
+    // (the single-blob-larger-than-cap case) would force a recompile on every
+    // run. A cap-evicted blob's `.seedrej` tombstone goes with it, so evicted
+    // keys do not linger until the 30-day age pass.
     let mut total: u64 = kept.iter().map(|(_, len, _)| *len).sum();
     if total > cap {
         kept.sort_by_key(|(_, _, written)| *written);
+        let _newest = kept.pop();
         for (path, len, _) in kept {
             if total <= cap {
                 break;
@@ -1030,6 +1039,9 @@ fn sweep_capped(root: &Path, now: SystemTime, cap: u64) -> SweepReport {
                 total = total.saturating_sub(len);
                 report.blobs += 1;
                 report.capped_blobs += 1;
+                if std::fs::remove_file(path.with_extension("seedrej")).is_ok() {
+                    report.seed_tombstones += 1;
+                }
             }
         }
     }
@@ -1466,6 +1478,106 @@ mod tests {
         assert!(shard.join("c.v8c").exists());
         // Under the cap nothing more is removed on the next sweep.
         assert_eq!(sweep_capped(&root, now, 250), SweepReport::default());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// The newest-written blob always survives the cap pass, even when it
+    /// alone is larger than the cap: deleting the blob just written would
+    /// make every run recompile forever.
+    #[test]
+    fn sweep_cap_keeps_a_single_blob_larger_than_the_cap() {
+        let root = scratch("sweep-cap-solo");
+        let shard = root.join("ab");
+        std::fs::create_dir_all(&shard).unwrap();
+        let now = SystemTime::now();
+        let p = shard.join("big.v8c");
+        std::fs::write(&p, vec![b'x'; 400]).unwrap();
+        let f = std::fs::File::options().write(true).open(&p).unwrap();
+        f.set_modified(now - Duration::from_secs(60)).unwrap();
+
+        let report = sweep_capped(&root, now, 250);
+        assert_eq!(
+            report,
+            SweepReport {
+                tmp_files: 0,
+                blobs: 0,
+                seed_tombstones: 0,
+                capped_blobs: 0
+            }
+        );
+        assert!(p.exists(), "the only (newest) blob is kept over the cap");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Under the cap the old blob is evicted oldest-first while a newer blob
+    /// that alone exceeds the cap stays.
+    #[test]
+    fn sweep_cap_evicts_old_but_keeps_newest_over_cap() {
+        let root = scratch("sweep-cap-newest");
+        let shard = root.join("ab");
+        std::fs::create_dir_all(&shard).unwrap();
+        let now = SystemTime::now();
+        let write = |name: &str, len: usize, age: Duration| {
+            let p = shard.join(name);
+            std::fs::write(&p, vec![b'x'; len]).unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(now - age).unwrap();
+        };
+        write("old.v8c", 100, Duration::from_secs(3 * 3600));
+        write("new.v8c", 400, Duration::from_secs(3600));
+
+        let report = sweep_capped(&root, now, 250);
+        assert_eq!(
+            report,
+            SweepReport {
+                tmp_files: 0,
+                blobs: 1,
+                seed_tombstones: 0,
+                capped_blobs: 1
+            }
+        );
+        assert!(!shard.join("old.v8c").exists(), "oldest written goes first");
+        assert!(
+            shard.join("new.v8c").exists(),
+            "the newest blob survives even above the cap"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// A blob evicted by the cap pass takes its `.seedrej` tombstone with it,
+    /// so the evicted key does not leave a tombstone until the age pass.
+    #[test]
+    fn sweep_cap_eviction_removes_the_seedrej_tombstone() {
+        let root = scratch("sweep-cap-tombstone");
+        let shard = root.join("ab");
+        std::fs::create_dir_all(&shard).unwrap();
+        let now = SystemTime::now();
+        let write = |name: &str, age: Duration| {
+            let p = shard.join(name);
+            std::fs::write(&p, vec![b'x'; 100]).unwrap();
+            let f = std::fs::File::options().write(true).open(&p).unwrap();
+            f.set_modified(now - age).unwrap();
+        };
+        write("x.v8c", Duration::from_secs(2 * 3600));
+        write("x.seedrej", Duration::from_secs(3600));
+        write("y.v8c", Duration::from_secs(3600));
+
+        let report = sweep_capped(&root, now, 150);
+        assert_eq!(
+            report,
+            SweepReport {
+                tmp_files: 0,
+                blobs: 1,
+                seed_tombstones: 1,
+                capped_blobs: 1
+            }
+        );
+        assert!(!shard.join("x.v8c").exists());
+        assert!(
+            !shard.join("x.seedrej").exists(),
+            "the evicted blob's tombstone goes with it"
+        );
+        assert!(shard.join("y.v8c").exists());
         let _ = std::fs::remove_dir_all(&root);
     }
 

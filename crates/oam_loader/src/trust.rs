@@ -40,8 +40,10 @@ impl TrustConfig {
     }
 
     /// [`load`], for the installer: `strict_scripts` only changes how a
-    /// malformed trust file is reported -- its queued `OAM-PKG0007` warning
-    /// becomes an error that says strict mode is on.
+    /// misconfigured trust source is reported -- a malformed or unreadable
+    /// trust file, or an `OAM_TRUST_FILE` override that does not exist, queues
+    /// an `OAM-PKG0007` warning that becomes an error saying strict mode is
+    /// on. The optional global and project-local files stay silent when absent.
     pub fn load_with(project_dir: &Path, strict_scripts: bool) -> Self {
         load_with(
             project_dir,
@@ -148,14 +150,38 @@ fn trust_file_override_from(var: impl Fn(&str) -> Option<std::ffi::OsString>) ->
 }
 
 /// The trust list the installer uses: the `OAM_TRUST_FILE` override when one
-/// was given, else global merged with project-local.
+/// was given, else global merged with project-local. An override that does
+/// not exist is reported (`OAM-PKG0007`); the optional files stay silent when
+/// absent.
 fn load_with(
     project_dir: &Path,
     strict_scripts: bool,
     override_path: Option<PathBuf>,
 ) -> TrustConfig {
     if let Some(path) = override_path {
-        return read_config(&path, strict_scripts).unwrap_or_default();
+        // An override the caller named explicitly (OAM_TRUST_FILE) and that
+        // is not there is a misconfigured trust source, not the ordinary
+        // absent optional file: same OAM-PKG0007 as an unreadable one -- a
+        // warning normally, an error under strict mode. `metadata` follows
+        // symlinks, so a dangling link counts as missing here; a path that
+        // exists but cannot be read (a directory, no permission) falls
+        // through to read_config's "could not be read" diagnostic. Only a
+        // NotFound counts as missing: a permission-denied parent must reach
+        // read_config rather than be misreported as absent.
+        match std::fs::metadata(&path) {
+            Ok(_) => return read_config(&path, strict_scripts).unwrap_or_default(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                queue_pkg0007(
+                    strict_scripts,
+                    format!(
+                        "trust config at {} named by OAM_TRUST_FILE does not exist; treating it as empty, so no lifecycle script is trusted through it",
+                        path.display()
+                    ),
+                );
+                return TrustConfig::default();
+            }
+            Err(_) => return read_config(&path, strict_scripts).unwrap_or_default(),
+        }
     }
     let mut merged = load_global_with(strict_scripts);
     let local = load_local_with(project_dir, strict_scripts);
@@ -374,10 +400,40 @@ mod tests {
             "the override replaces the project-local file, it does not merge with it"
         );
 
-        // A missing override file loads as empty (not as the default files).
+        // A missing override file loads as empty (not as the default files)
+        // and is reported: OAM-PKG0007, a warning normally and an error under
+        // strict mode.
         let missing = load_with(&project, false, Some(dir.join("nope.json")));
         assert!(!missing.is_trusted("local-pkg"));
         assert!(!missing.is_trusted("override-pkg"));
+        let warnings = crate::warnings::take_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, "OAM-PKG0007");
+        assert_eq!(warnings[0].severity, oam_diagnostics::Severity::Warning);
+        assert!(
+            warnings[0].message.contains("does not exist"),
+            "{}",
+            warnings[0].message
+        );
+        assert!(
+            warnings[0].message.contains("OAM_TRUST_FILE"),
+            "{}",
+            warnings[0].message
+        );
+        assert!(!warnings[0].message.contains("strict mode"));
+
+        let missing_strict = load_with(&project, true, Some(dir.join("nope.json")));
+        assert!(!missing_strict.is_trusted("local-pkg"));
+        assert!(!missing_strict.is_trusted("override-pkg"));
+        let errors = crate::warnings::take_warnings();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].code, "OAM-PKG0007");
+        assert_eq!(errors[0].severity, oam_diagnostics::Severity::Error);
+        assert!(
+            errors[0].message.contains("strict mode is on"),
+            "{}",
+            errors[0].message
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -488,6 +544,118 @@ mod tests {
         let _ = crate::warnings::take_warnings();
         assert!(read_config(&missing, true).is_none());
         assert!(crate::warnings::take_warnings().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An `OAM_TRUST_FILE` override that exists but cannot be read (a
+    /// directory) is reported by `load_with` as "could not be read", never as
+    /// missing; a dangling symlink counts as missing (`metadata` follows
+    /// links). Both are OAM-PKG0007, an error under strict mode.
+    #[test]
+    fn trust_file_override_unreadable_or_dangling_is_a_warning_or_an_error_under_strict() {
+        let _serial = crate::warnings::test_serial();
+        let dir = std::env::temp_dir().join(format!(
+            "oam-trust-override-unreadable-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let project = dir.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+
+        // A directory at the override path: metadata succeeds, and
+        // read_config's read_to_string fails with something other than
+        // NotFound on every platform.
+        let unreadable = dir.join("override-trust.json");
+        std::fs::create_dir_all(&unreadable).unwrap();
+        let _ = crate::warnings::take_warnings();
+        let loaded = load_with(&project, false, Some(unreadable.clone()));
+        assert!(!loaded.is_trusted("anything"));
+        let warnings = crate::warnings::take_warnings();
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].code, "OAM-PKG0007");
+        assert_eq!(warnings[0].severity, oam_diagnostics::Severity::Warning);
+        assert!(
+            warnings[0].message.contains("could not be read"),
+            "{}",
+            warnings[0].message
+        );
+        assert!(
+            !warnings[0].message.contains("does not exist"),
+            "{}",
+            warnings[0].message
+        );
+        assert!(!warnings[0].message.contains("strict mode"));
+
+        let _ = crate::warnings::take_warnings();
+        let loaded_strict = load_with(&project, true, Some(unreadable));
+        assert!(!loaded_strict.is_trusted("anything"));
+        let errors = crate::warnings::take_warnings();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0].code, "OAM-PKG0007");
+        assert_eq!(errors[0].severity, oam_diagnostics::Severity::Error);
+        assert!(
+            errors[0].message.contains("could not be read"),
+            "{}",
+            errors[0].message
+        );
+        assert!(
+            errors[0].message.contains("strict mode is on"),
+            "{}",
+            errors[0].message
+        );
+
+        // A dangling symlink: metadata follows the link and reports NotFound,
+        // so the override is reported as missing, not unreadable.
+        #[cfg(unix)]
+        {
+            let dangling = dir.join("dangling-trust.json");
+            std::os::unix::fs::symlink(dir.join("no-such-target.json"), &dangling).unwrap();
+            let _ = crate::warnings::take_warnings();
+            let loaded = load_with(&project, false, Some(dangling.clone()));
+            assert!(!loaded.is_trusted("anything"));
+            let warnings = crate::warnings::take_warnings();
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(warnings[0].code, "OAM-PKG0007");
+            assert_eq!(warnings[0].severity, oam_diagnostics::Severity::Warning);
+            assert!(
+                warnings[0].message.contains("does not exist"),
+                "{}",
+                warnings[0].message
+            );
+            assert!(
+                warnings[0].message.contains("OAM_TRUST_FILE"),
+                "{}",
+                warnings[0].message
+            );
+            assert!(
+                !warnings[0].message.contains("could not be read"),
+                "{}",
+                warnings[0].message
+            );
+            assert!(!warnings[0].message.contains("strict mode"));
+
+            let _ = crate::warnings::take_warnings();
+            let loaded_strict = load_with(&project, true, Some(dangling));
+            assert!(!loaded_strict.is_trusted("anything"));
+            let errors = crate::warnings::take_warnings();
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].code, "OAM-PKG0007");
+            assert_eq!(errors[0].severity, oam_diagnostics::Severity::Error);
+            assert!(
+                errors[0].message.contains("does not exist"),
+                "{}",
+                errors[0].message
+            );
+            assert!(
+                errors[0].message.contains("strict mode is on"),
+                "{}",
+                errors[0].message
+            );
+        }
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

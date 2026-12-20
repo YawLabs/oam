@@ -606,6 +606,38 @@ impl WorkerStart {
     }
 }
 
+/// The eval source a worker's `execArgv` names (`process._eval`): the source
+/// of the LAST `-e` / `--eval` / `-p` / `--print` / `-pe` token pair, or of a
+/// one-token `--eval=src`. Empty (or none) means no `_eval`, as node's
+/// `addReadOnlyProcessAlias` defines it only for a truthy option value
+/// (measured on v26.13.1: `-e 1` -> "1", `--eval=3` -> "3", `-p 4` -> "4",
+/// `-e ""` and `--print=5` -> not defined).
+///
+/// A source token never starts with `-`: node's option parser refuses a
+/// dash-led value as a missing argument and reads the token as another flag
+/// instead (measured on v26.13.1's Worker: `execArgv: ['-p','-e','code']`
+/// -> `_eval` "code", `['-p','--no-warnings']` -> not defined; `['-e',
+/// '--no-warnings']` is refused with `ERR_WORKER_INVALID_EXEC_ARGV`, which
+/// oam does not reject yet -- see docs/node-divergences.md).
+pub(crate) fn eval_source_in(exec_argv: &[String]) -> Option<String> {
+    let mut source: Option<&str> = None;
+    let mut it = exec_argv.iter().peekable();
+    while let Some(tok) = it.next() {
+        let tok = tok.as_str();
+        if matches!(tok, "-e" | "--eval" | "-p" | "--print" | "-pe" | "-ep") {
+            if let Some(next) = it.peek()
+                && !next.starts_with('-')
+            {
+                source = Some(next.as_str());
+                it.next();
+            }
+        } else if let Some(v) = tok.strip_prefix("--eval=") {
+            source = Some(v);
+        }
+    }
+    source.filter(|s| !s.is_empty()).map(str::to_string)
+}
+
 /// Run a worker's entry on an isolate that already exists and return the
 /// thread's exit code. Everything a worker does after its isolate is built
 /// happens here, so a `new Worker` thread, a cold `oam.fork()` and a fork
@@ -648,6 +680,20 @@ pub(crate) fn run_worker_on(
             "<worker-exec-argv>",
             &format!("globalThis.process.execArgv = {json};"),
         );
+        // node's process._eval for a worker: the last eval source its own
+        // execArgv names (worker_thread defines it from the option value when
+        // non-empty; measured v26.13.1 -- `-e 1` -> "1", `--eval=3` -> "3",
+        // `-p 4` -> "4", `-e ""` and `--print=5` -> not defined). fork() reads
+        // it to strip the eval pair from an inherited execArgv.
+        if let Some(source) = eval_source_in(&exec_argv) {
+            let json = serde_json::to_string(&source).unwrap_or_else(|_| "\"\"".into());
+            let _ = rt.execute_script(
+                "<worker-eval>",
+                &format!(
+                    "Object.defineProperty(globalThis.process, '_eval', {{ value: {json}, writable: false, enumerable: true, configurable: true }});"
+                ),
+            );
+        }
     }
     // The worker's process-level flags (--no-warnings etc.), decided by its
     // own `execArgv` and `env` as node decides them (#370); a fresh isolate
@@ -877,5 +923,55 @@ mod env_tests {
         assert_eq!(shared_env_read(id), Some((4, pairs(&[("B", "2")]))));
         assert_eq!(shared_env_version(u64::MAX), None);
         assert_eq!(shared_env_set(u64::MAX, "A", None), None);
+    }
+
+    #[test]
+    fn eval_source_in_reads_the_last_eval_pair_or_one_token_spelling() {
+        let v = |xs: &[&str]| xs.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // node v26.13.1: `-e 1` -> "1", `-p 4` -> "4", `--eval=3` -> "3",
+        // repeated pairs take the last, empty source and `--print=5` define
+        // no `_eval` (the option value is falsy).
+        assert_eq!(eval_source_in(&v(&["-e", "1"])).as_deref(), Some("1"));
+        assert_eq!(eval_source_in(&v(&["-p", "4"])).as_deref(), Some("4"));
+        assert_eq!(eval_source_in(&v(&["--eval=3"])).as_deref(), Some("3"));
+        assert_eq!(
+            eval_source_in(&v(&["--no-warnings", "-e", "1", "-e", "2"])).as_deref(),
+            Some("2")
+        );
+        assert_eq!(eval_source_in(&v(&["-e", ""])), None);
+        assert_eq!(eval_source_in(&v(&["--print", "5"])).as_deref(), Some("5"));
+        assert_eq!(eval_source_in(&v(&["--no-warnings"])), None);
+        assert_eq!(eval_source_in(&[]), None);
+        // A dash-led next token is another flag, not the source: node's
+        // worker reads `['-p','-e','code']` as source "code" and
+        // `['-p','--no-warnings']` as no eval at all (measured v26.13.1).
+        assert_eq!(
+            eval_source_in(&v(&["-p", "-e", "code"])).as_deref(),
+            Some("code")
+        );
+        assert_eq!(eval_source_in(&v(&["-p", "--no-warnings"])), None);
+        assert_eq!(
+            eval_source_in(&v(&["-p", "-p", "code"])).as_deref(),
+            Some("code")
+        );
+        assert_eq!(
+            eval_source_in(&v(&["--print", "--print", "code"])).as_deref(),
+            Some("code")
+        );
+        assert_eq!(eval_source_in(&v(&["-e", "--no-warnings"])), None);
+        // The bundled spellings. `-pe` writes then prints, as node's does
+        // (measured v26.13.1: worker execArgv ['-pe','5'] -> _eval "5");
+        // `-ep` is accepted here where node refuses it in a Worker's
+        // execArgv with ERR_WORKER_INVALID_EXEC_ARGV
+        // (docs/node-divergences.md, entry 70).
+        assert_eq!(eval_source_in(&v(&["-pe", "5"])).as_deref(), Some("5"));
+        assert_eq!(eval_source_in(&v(&["-ep", "5"])).as_deref(), Some("5"));
+        // A one-token `--eval=` names an empty source (defined but falsy ->
+        // no _eval; node refuses it in a Worker's execArgv with
+        // ERR_WORKER_INVALID_EXEC_ARGV); a one-token `--print=6` does not set
+        // the option node reads _eval from (measured v26.13.1: worker
+        // execArgv ['--print=6'] -> no _eval).
+        assert_eq!(eval_source_in(&v(&["--eval="])), None);
+        assert_eq!(eval_source_in(&v(&["--print=6"])), None);
     }
 }
