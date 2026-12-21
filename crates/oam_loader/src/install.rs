@@ -24,6 +24,14 @@
 //! package that declares `libc` does not match a host whose libc cannot be
 //! determined -- that last case is npm's, and deliberate.
 //!
+//! A PRE-EXISTING entry the lockfile marks `extraneous` (reachable from no edge
+//! of the project; npm writes that flag alone, without `optional` or `dev`) is
+//! skipped and pruned, as npm `ci` leaves it out and a later `npm install`
+//! prunes it. (A fresh `npm install` that CREATES such an entry does install
+//! it -- measured npm 11.21.3 -- so npm's two commands do not agree on it; oam's
+//! resolver no longer creates one via an optional peer, which is the only shape
+//! it used to write.)
+//!
 //! A downloaded tarball is kept in the content-addressed cache
 //! ([`crate::tarball_cache`], keyed by the integrity the lockfile records and
 //! re-hashed against that integrity string on every read), so a second
@@ -70,6 +78,13 @@ pub(crate) struct LockfileEntry {
     /// it does not support, and its failure does not fail the install.
     #[serde(default)]
     optional: bool,
+    /// Present in the lockfile but reachable from no edge of the project:
+    /// npm writes this flag alone (suppressing `optional` and the rest) and
+    /// neither installs nor keeps such an entry -- `npm install` prunes it
+    /// and `npm ci` leaves it out of `node_modules`. oam skips it too, so
+    /// `node_modules` matches what npm would produce from the same lockfile.
+    #[serde(default)]
+    extraneous: bool,
     /// `process.platform` values the package supports (`!x` excludes one).
     os: Option<serde_json::Value>,
     /// `process.arch` values the package supports (`!x` excludes one).
@@ -484,11 +499,16 @@ pub fn install_with_options(
     // releases the lock (RAII), so every early return below also unlocks.
     let install_lock = acquire_install_lock(&node_modules);
 
-    // Collect non-root packages (the "" key is the project root).
+    // Collect non-root packages (the "" key is the project root). A lockfile
+    // entry marked `extraneous` is reachable from no edge of the project, and
+    // npm writes that flag alone -- so an extraneous entry carries neither
+    // `optional` nor `dev` and must not be treated as required. npm neither
+    // installs it (`npm ci`) nor keeps it (`npm install` prunes it), so it is
+    // left out here as well.
     let mut to_install: Vec<(&str, &LockfileEntry)> = lockfile
         .packages
         .iter()
-        .filter(|(key, _)| !key.is_empty())
+        .filter(|(key, entry)| !key.is_empty() && !entry.extraneous)
         .map(|(k, v)| (k.as_str(), v))
         .collect();
     // Sort for deterministic install order.
@@ -941,6 +961,13 @@ fn sweep_extract_tempdir(path: &Path, name: &str) {
 /// One entry of a node_modules directory for [`prune_unlisted`]: keep and
 /// descend when the lockfile names `key`, remove when it is an unlisted
 /// package. A link is removed as a link -- its target is never touched.
+///
+/// A directory the lockfile does NOT name is kept as a container (its own
+/// package files removed, its nested packages pruned) when `known` still
+/// names an entry underneath it -- a nested key
+/// `node_modules/gone/node_modules/child` whose parent `node_modules/gone` is
+/// extraneous or absent. Removing the parent wholesale would delete a package
+/// this very run just installed and counted.
 fn prune_candidate(path: &Path, key: &str, known: &HashSet<&str>, sweep_tmp: bool) {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return;
@@ -955,7 +982,41 @@ fn prune_candidate(path: &Path, key: &str, known: &HashSet<&str>, sweep_tmp: boo
     }
     if is_link {
         let _ = std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path));
-    } else if meta.is_dir() && path.join("package.json").is_file() {
+        return;
+    }
+    if !meta.is_dir() {
+        return;
+    }
+    let nested_prefix = format!("{key}/node_modules/");
+    if known.iter().any(|k| k.starts_with(&nested_prefix)) {
+        // Something live lives beneath this unlisted parent: remove what is
+        // left of the unlisted package itself (its manifest and its files)
+        // but keep the directory as the container for its nested entries.
+        if path.join("package.json").is_file() {
+            let Ok(read) = std::fs::read_dir(path) else {
+                return;
+            };
+            for item in read.flatten() {
+                let name = item.file_name();
+                if name == "node_modules" {
+                    continue;
+                }
+                let child = item.path();
+                let Ok(meta) = std::fs::symlink_metadata(&child) else {
+                    continue;
+                };
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    let _ = std::fs::remove_file(&child);
+                } else {
+                    let _ = std::fs::remove_dir_all(&child);
+                }
+            }
+        }
+        let nested_key = format!("{key}/node_modules");
+        prune_unlisted(&path.join("node_modules"), &nested_key, known, sweep_tmp);
+        return;
+    }
+    if path.join("package.json").is_file() {
         let _ = std::fs::remove_dir_all(path);
     }
 }
@@ -1713,10 +1774,13 @@ pub fn prune_stale_bins(project_dir: &Path) -> Vec<String> {
     let Ok(lockfile) = read_lockfile(&lockfile_path) else {
         return Vec::new();
     };
+    // An `extraneous` entry is skipped by `install_with_options` and its
+    // directory pruned, so a `bin` it declares is not a wanted command --
+    // counting it would keep a dangling `.bin` shim alive past the package.
     let packages: Vec<(&str, &LockfileEntry)> = lockfile
         .packages
         .iter()
-        .filter(|(key, _)| !key.is_empty())
+        .filter(|(key, entry)| !key.is_empty() && !entry.extraneous)
         .map(|(key, entry)| (key.as_str(), entry))
         .collect();
     prune_stale_bin_shims(&project_dir.join("node_modules"), &packages)
@@ -3676,6 +3740,320 @@ mod tests {
         );
         assert!(!tmp.join("node_modules/other-platform").exists());
         assert!(!tmp.join("node_modules/other-cpu").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // An `extraneous` lockfile entry is reachable from no edge of the
+    // project, and npm writes that flag alone (no `optional`, no `dev`). npm
+    // neither installs it (`npm ci` leaves it out) nor keeps it (`npm install`
+    // prunes it). oam must skip it instead of treating it as a required
+    // package -- otherwise a platform-mismatched entry under an
+    // optional-peer subtree fails the whole install with OAM-PKG0004.
+    #[test]
+    fn install_skips_extraneous_lockfile_entries() {
+        let tmp = fresh_dir("extraneous");
+        let lockfile = r#"{
+            "name": "extraneous-proj",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "packages": {
+                "": {"name": "extraneous-proj", "version": "1.0.0"},
+                "node_modules/gone": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.example.invalid/gone/-/gone-1.0.0.tgz",
+                    "extraneous": true
+                },
+                "node_modules/gone-platform": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.example.invalid/gone-platform/-/gone-platform-1.0.0.tgz",
+                    "extraneous": true,
+                    "os": ["no-such-os"]
+                }
+            }
+        }"#;
+        std::fs::write(tmp.join("package-lock.json"), lockfile).unwrap();
+
+        // An extraneous leftover on disk is pruned, as `npm install` prunes it.
+        let stale = tmp.join("node_modules/gone");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(
+            stale.join("package.json"),
+            r#"{"name":"gone","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let (installed, errors) = match install(&tmp, true, false) {
+            Ok(InstallOutcome::Complete(summary)) => (summary.packages_installed, Vec::new()),
+            Ok(InstallOutcome::Partial {
+                installed, errors, ..
+            }) => (installed, errors),
+            Err(diagnostics) => panic!("expected a clean or partial outcome; got {diagnostics:?}"),
+        };
+        assert_eq!(installed, 0, "extraneous entries are not installed");
+        assert!(
+            errors.iter().all(|d| d.severity != Severity::Error),
+            "an extraneous platform mismatch must not be an error: {errors:?}"
+        );
+        assert!(
+            !tmp.join("node_modules/gone-platform").exists(),
+            "an extraneous platform package is never fetched"
+        );
+        assert!(
+            !tmp.join("node_modules/gone").exists(),
+            "a stale extraneous directory is pruned"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // `prune_stale_bins` (the `oam remove` sweep) must not count an extraneous
+    // entry's `bin` as a wanted command: `install_with_options` skipped the
+    // entry and pruned its directory, so a shim kept for it dangles.
+    #[cfg(unix)]
+    #[test]
+    fn prune_stale_bins_ignores_extraneous_lockfile_entries() {
+        let tmp = fresh_dir("stale-bins-extraneous");
+        let nm = tmp.join("node_modules");
+        let bin = nm.join(".bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // `ghost`'s directory is gone (its entry is extraneous and was pruned),
+        // so the shim is a dangling link.
+        std::os::unix::fs::symlink("../ghost/cli.js", bin.join("ghost")).unwrap();
+        let lockfile = r#"{
+            "name": "extraneous-bins",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "packages": {
+                "": {"name": "extraneous-bins", "version": "1.0.0"},
+                "node_modules/ghost": {
+                    "version": "1.0.0",
+                    "bin": { "ghost": "cli.js" },
+                    "extraneous": true
+                }
+            }
+        }"#;
+        std::fs::write(tmp.join("package-lock.json"), lockfile).unwrap();
+        let removed = prune_stale_bins(&tmp);
+        assert_eq!(
+            removed,
+            ["ghost"],
+            "an extraneous entry does not keep its bin shim alive"
+        );
+        assert!(std::fs::symlink_metadata(bin.join("ghost")).is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // An unlisted (extraneous) parent directory is kept as a container when
+    // the lockfile still names a nested package beneath it: its own package
+    // files go, the listed nested package stays, unlisted siblings are
+    // pruned. Removing the parent wholesale would delete a package the same
+    // run just installed and counted.
+    #[test]
+    fn prune_keeps_an_unlisted_parent_of_a_listed_nested_package() {
+        let tmp = fresh_dir("prune-nested-parent");
+        let nm = tmp.join("node_modules");
+        let package = |rel: &str| {
+            let dir = nm.join(rel);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("package.json"),
+                r#"{"name":"x","version":"1.0.0"}"#,
+            )
+            .unwrap();
+        };
+        // Files of the unlisted package itself, beside its nested packages.
+        std::fs::create_dir_all(nm.join("gone/lib")).unwrap();
+        std::fs::write(nm.join("gone/index.js"), "module.exports = 1;\n").unwrap();
+        package("gone");
+        package("gone/node_modules/child");
+        package("gone/node_modules/stale");
+        let known: HashSet<&str> = ["node_modules/gone/node_modules/child"]
+            .into_iter()
+            .collect();
+        prune_unlisted(&nm, "node_modules", &known, false);
+        assert!(
+            nm.join("gone/node_modules/child/package.json").is_file(),
+            "the listed nested package survives its unlisted parent"
+        );
+        assert!(
+            !nm.join("gone/node_modules/stale").exists(),
+            "an unlisted sibling under it is still pruned"
+        );
+        assert!(
+            !nm.join("gone/package.json").exists(),
+            "the unlisted parent's own manifest is removed (it stays a container only)"
+        );
+        assert!(
+            !nm.join("gone/index.js").exists() && !nm.join("gone/lib").exists(),
+            "and its own files are removed too"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // The same shape through the FULL installer: an extraneous parent with a
+    // listed nested package, both already present on disk (the warm path, so
+    // no tarball is fetched). The run must count the nested package, keep its
+    // files, leave the parent without its own manifest, and not error.
+    #[test]
+    fn install_keeps_a_listed_nested_package_under_an_extraneous_parent() {
+        let tmp = fresh_dir("extraneous-parent-nested");
+        let lockfile = r#"{
+            "name": "extraneous-parent",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "packages": {
+                "": {"name": "extraneous-parent", "version": "1.0.0"},
+                "node_modules/gone": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.example.invalid/gone/-/gone-1.0.0.tgz",
+                    "extraneous": true
+                },
+                "node_modules/gone/node_modules/child": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.example.invalid/child/-/child-1.0.0.tgz"
+                }
+            }
+        }"#;
+        std::fs::write(tmp.join("package-lock.json"), lockfile).unwrap();
+        let nm = tmp.join("node_modules");
+        let manifest = |rel: &str, json: &str| {
+            let dir = nm.join(rel);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("package.json"), json).unwrap();
+        };
+        manifest("gone", r#"{"name":"gone","version":"1.0.0"}"#);
+        std::fs::write(nm.join("gone/index.js"), "module.exports = 1;\n").unwrap();
+        manifest(
+            "gone/node_modules/child",
+            r#"{"name":"child","version":"1.0.0"}"#,
+        );
+        std::fs::write(
+            nm.join("gone/node_modules/child/index.js"),
+            "module.exports = 2;\n",
+        )
+        .unwrap();
+
+        let (installed, errors) = match install(&tmp, true, false) {
+            Ok(InstallOutcome::Complete(summary)) => (summary.packages_installed, Vec::new()),
+            Ok(InstallOutcome::Partial {
+                installed, errors, ..
+            }) => (installed, errors),
+            Err(diagnostics) => panic!("expected a clean or partial outcome; got {diagnostics:?}"),
+        };
+        assert_eq!(installed, 1, "only the listed nested package counts");
+        assert!(
+            errors.is_empty(),
+            "the extraneous parent is not an error: {errors:?}"
+        );
+        assert!(
+            nm.join("gone/node_modules/child/index.js").is_file(),
+            "the listed nested package survives its extraneous parent"
+        );
+        assert!(
+            !nm.join("gone/package.json").exists() && !nm.join("gone/index.js").exists(),
+            "the extraneous parent's own files are gone"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // A NESTED extraneous entry under an installed parent (the shape npm
+    // wrote in the measured lockfile: node_modules/b/node_modules/ms marked
+    // extraneous beside a required b): only the parent installs, and a stale
+    // nested copy on disk is pruned.
+    #[test]
+    fn install_prunes_a_nested_extraneous_entry_under_an_installed_parent() {
+        let tmp = fresh_dir("extraneous-nested");
+        let lockfile = r#"{
+            "name": "extraneous-nested",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "packages": {
+                "": {"name": "extraneous-nested", "version": "1.0.0"},
+                "node_modules/b": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.example.invalid/b/-/b-1.0.0.tgz"
+                },
+                "node_modules/b/node_modules/ms": {
+                    "version": "2.0.0",
+                    "resolved": "https://registry.example.invalid/ms/-/ms-2.0.0.tgz",
+                    "extraneous": true
+                }
+            }
+        }"#;
+        std::fs::write(tmp.join("package-lock.json"), lockfile).unwrap();
+        let nm = tmp.join("node_modules");
+        // Both already extracted at the lockfile's versions: the warm path.
+        for (rel, json) in [
+            ("b", r#"{"name":"b","version":"1.0.0"}"#),
+            ("b/node_modules/ms", r#"{"name":"ms","version":"2.0.0"}"#),
+        ] {
+            let dir = nm.join(rel);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("package.json"), json).unwrap();
+        }
+
+        let (installed, errors) = match install(&tmp, true, false) {
+            Ok(InstallOutcome::Complete(summary)) => (summary.packages_installed, Vec::new()),
+            Ok(InstallOutcome::Partial {
+                installed, errors, ..
+            }) => (installed, errors),
+            Err(diagnostics) => panic!("expected a clean or partial outcome; got {diagnostics:?}"),
+        };
+        assert_eq!(installed, 1, "only the non-extraneous parent counts");
+        assert!(
+            errors.is_empty(),
+            "a nested extraneous entry is not an error: {errors:?}"
+        );
+        assert!(nm.join("b/package.json").is_file(), "the parent stays");
+        assert!(
+            !nm.join("b/node_modules/ms").exists(),
+            "the nested extraneous copy is pruned"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // The Windows half of `prune_stale_bins`: a `.cmd` shim for a command
+    // only an extraneous lockfile entry declares is stale and removed; a
+    // non-extraneous entry's `.cmd` shim is kept. (The unix test cannot cover
+    // this branch: there the shim is a symlink and its discriminator is a
+    // broken target.)
+    #[cfg(windows)]
+    #[test]
+    fn prune_stale_bins_removes_an_extraneous_entries_cmd_shim_on_windows() {
+        let tmp = fresh_dir("stale-bins-extraneous-win");
+        let nm = tmp.join("node_modules");
+        let bin = nm.join(".bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("ghost.cmd"), "@ECHO off\r\n").unwrap();
+        std::fs::write(bin.join("keeper.cmd"), "@ECHO off\r\n").unwrap();
+        let lockfile = r#"{
+            "name": "extraneous-bins-win",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "packages": {
+                "": {"name": "extraneous-bins-win", "version": "1.0.0"},
+                "node_modules/ghost": {
+                    "version": "1.0.0",
+                    "bin": { "ghost": "cli.js" },
+                    "extraneous": true
+                },
+                "node_modules/keeper": {
+                    "version": "1.0.0",
+                    "bin": { "keeper": "cli.js" }
+                }
+            }
+        }"#;
+        std::fs::write(tmp.join("package-lock.json"), lockfile).unwrap();
+        let removed = prune_stale_bins(&tmp);
+        assert_eq!(
+            removed,
+            ["ghost"],
+            "only the extraneous entry's .cmd shim is stale"
+        );
+        assert!(!bin.join("ghost.cmd").exists());
+        assert!(
+            bin.join("keeper.cmd").exists(),
+            "a live entry's .cmd shim is kept"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

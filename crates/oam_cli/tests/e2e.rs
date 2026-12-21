@@ -54913,3 +54913,331 @@ fn cache_info_reports_the_tarball_cache() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The regression for the `oam update` misresolve against real registries: a
+/// dev tool (`vite`/`vitest`/`tsup` shape) declares an OPTIONAL peer on a
+/// package (`jsdom`/`sass`/`@swc/core` shape) whose own dependencies include a
+/// platform-specific optional package (`@napi-rs/canvas-android-arm64` shape)
+/// that does not match this host.
+///
+/// npm does not fetch an optional peer when the tree has no provider for it
+/// (`#problemEdges` skips a missing `peerOptional`; measured with npm 11 on
+/// the real lockfile), so neither `jsdom` nor its platform packages appear.
+/// oam's resolver used to place the optional peer anyway; `calc-dep-flags`
+/// then marked the whole subtree `extraneous` (which suppresses `optional`),
+/// the installer saw the platform package as required, and every run ended
+/// with a wall of `OAM-PKG0004 ... and is not optional`. This pins the fix:
+/// `oam update` succeeds, the optional peer is not fetched at all, and the
+/// platform package is never written into the lockfile.
+#[test]
+fn update_does_not_fetch_a_missing_optional_peer_or_its_platform_packages() {
+    use oam_test_registry::{PackageVersion, Registry as FakeRegistry, Universe};
+    let mut universe = Universe::new();
+    // The dev tool: optional peer `jsdom-like`.
+    universe
+        .publish(
+            "devtool",
+            PackageVersion::new("1.0.0")
+                .peer_dependency("domshim", "^1.0.0")
+                .optional_peer("domshim")
+                .file("index.js", "module.exports = 1;\n"),
+        )
+        .unwrap();
+    // The optional peer's target, carrying a host-mismatched platform package.
+    universe
+        .publish(
+            "domshim",
+            PackageVersion::new("1.0.0")
+                .optional_dependency("domshim-android-arm64", "1.0.0")
+                .file("index.js", "module.exports = 2;\n"),
+        )
+        .unwrap();
+    universe
+        .publish(
+            "domshim-android-arm64",
+            PackageVersion::new("1.0.0")
+                .os(["android"])
+                .cpu(["arm64"])
+                .file("index.js", "module.exports = 3;\n"),
+        )
+        .unwrap();
+    let fake = FakeRegistry::start(universe).expect("start the fake registry");
+
+    let manifest = write_temp(
+        "update-optional-peer/package.json",
+        r#"{"name":"update-optional-peer","version":"1.0.0",
+            "devDependencies":{"devtool":"^1.0.0"}}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    let lock_text = r#"{
+  "name": "update-optional-peer",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "update-optional-peer",
+      "version": "1.0.0",
+      "devDependencies": { "devtool": "^1.0.0" }
+    },
+    "node_modules/devtool": {
+      "version": "0.1.0",
+      "resolved": "https://registry.example.invalid/devtool/-/devtool-0.1.0.tgz"
+    }
+  }
+}"#;
+    std::fs::write(dir.join("package-lock.json"), lock_text).unwrap();
+
+    let registry_url = fake.url();
+    let mut cmd = oam_command(&["update", "--registry", &registry_url, "--no-install"]);
+    cmd.current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"));
+    let out = bounded_output(&mut cmd);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "the update must succeed without following the optional peer: {stderr}"
+    );
+
+    let lock = std::fs::read_to_string(dir.join("package-lock.json")).expect("a lockfile");
+    assert!(
+        lock.contains("node_modules/devtool"),
+        "the dev tool itself is resolved: {lock}"
+    );
+    assert!(
+        !lock.contains("node_modules/domshim"),
+        "a missing optional peer is not fetched: {lock}"
+    );
+    assert!(
+        !lock.contains("domshim-android-arm64"),
+        "its platform package is never written (it would be extraneous, not optional): {lock}"
+    );
+    assert!(
+        !stderr.contains("OAM-PKG0004"),
+        "no required-platform refusal: {stderr}"
+    );
+
+    // The fake registry was never asked about the optional peer at all.
+    let requests = fake.requests_matching(&oam_test_registry::Route::Packuments);
+    let names: Vec<String> = requests
+        .iter()
+        .filter_map(|r| match &r.kind {
+            oam_test_registry::RequestKind::Packument { name } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        names.iter().any(|n| n == "devtool"),
+        "devtool was fetched: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n == "domshim"),
+        "the missing optional peer was never fetched: {names:?}"
+    );
+}
+
+/// The other half of the optional-peer contract: when the project itself
+/// depends on the optional peer's target (the `vitest` + `jsdom` shape), the
+/// optional peer LINKS to that provider -- it is installed, it is not
+/// duplicated, and the lockfile oam writes carries no `extraneous: true`
+/// entry (an optional peer never places a node of its own, so the resolver
+/// and the installer's extraneous skip agree on every entry).
+#[test]
+fn update_links_a_present_optional_peer_provider_without_extraneous_entries() {
+    use oam_test_registry::{PackageVersion, Registry as FakeRegistry, Universe};
+    let mut universe = Universe::new();
+    universe
+        .publish(
+            "devtool",
+            PackageVersion::new("1.0.0")
+                .peer_dependency("domshim", "^1.0.0")
+                .optional_peer("domshim")
+                .file("index.js", "module.exports = 1;\n"),
+        )
+        .unwrap();
+    universe
+        .publish(
+            "domshim",
+            PackageVersion::new("1.0.0").file("index.js", "module.exports = 2;\n"),
+        )
+        .unwrap();
+    let fake = FakeRegistry::start(universe).expect("start the fake registry");
+
+    let manifest = write_temp(
+        "update-optional-peer-present/package.json",
+        r#"{"name":"update-optional-peer-present","version":"1.0.0",
+            "dependencies":{"devtool":"^1.0.0","domshim":"^1.0.0"}}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    let lock_text = r#"{
+  "name": "update-optional-peer-present",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "update-optional-peer-present",
+      "version": "1.0.0",
+      "dependencies": { "devtool": "^1.0.0", "domshim": "^1.0.0" }
+    },
+    "node_modules/devtool": {
+      "version": "0.1.0",
+      "resolved": "https://registry.example.invalid/devtool/-/devtool-0.1.0.tgz"
+    }
+  }
+}"#;
+    std::fs::write(dir.join("package-lock.json"), lock_text).unwrap();
+
+    let registry_url = fake.url();
+    let mut cmd = oam_command(&["update", "--registry", &registry_url]);
+    cmd.current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"));
+    let out = bounded_output(&mut cmd);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "the update must link the present optional peer provider: {stderr}"
+    );
+
+    let lock = std::fs::read_to_string(dir.join("package-lock.json")).expect("a lockfile");
+    assert!(
+        lock.contains("node_modules/devtool"),
+        "the dev tool is resolved: {lock}"
+    );
+    assert!(
+        lock.contains("node_modules/domshim"),
+        "the present provider is in the lockfile: {lock}"
+    );
+    assert!(
+        !lock.contains("\"extraneous\""),
+        "an optional peer never places a node, so nothing is extraneous: {lock}"
+    );
+    assert!(
+        dir.join("node_modules/devtool/index.js").is_file(),
+        "the reify installed the dev tool"
+    );
+    assert!(
+        dir.join("node_modules/domshim/index.js").is_file(),
+        "and the provider the optional peer links to"
+    );
+    assert!(
+        !dir.join("node_modules/devtool/node_modules/domshim")
+            .exists(),
+        "the optional peer is linked, not nested"
+    );
+}
+
+/// The ROOT project's own `peerDependenciesMeta` is honored, not just a
+/// dependency's: a root peer marked `{optional: true}` is a constraint, so
+/// `oam update` neither fetches it nor writes it, where before the manifest
+/// meta was ignored and `ms@2` was fetched and written `extraneous: true`
+/// (npm 11 leaves `node_modules` empty and requests no packument). Flipping
+/// the meta to required makes the lockfile stale, and `oam install` then
+/// fetches and places the peer.
+#[test]
+fn update_respects_a_root_optional_peer_and_install_picks_up_a_required_one() {
+    use oam_test_registry::{PackageVersion, Registry as FakeRegistry, Universe};
+    let mut universe = Universe::new();
+    universe
+        .publish(
+            "ms",
+            PackageVersion::new("2.0.0").file("index.js", "module.exports = 2;\n"),
+        )
+        .unwrap();
+    let fake = FakeRegistry::start(universe).expect("start the fake registry");
+    let registry_url = fake.url();
+
+    // An existing, current lockfile for the optional-peer manifest: `oam
+    // update` needs one to start from.
+    let manifest = write_temp(
+        "root-optional-peer/package.json",
+        r#"{"name":"root-optional-peer","version":"1.0.0",
+            "peerDependencies":{"ms":"^2.0.0"},
+            "peerDependenciesMeta":{"ms":{"optional":true}}}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    std::fs::write(
+        dir.join("package-lock.json"),
+        r#"{
+  "name": "root-optional-peer",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "root-optional-peer",
+      "version": "1.0.0",
+      "peerDependencies": { "ms": "^2.0.0" },
+      "peerDependenciesMeta": { "ms": { "optional": true } }
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let mut cmd = oam_command(&["update", "--registry", &registry_url]);
+    cmd.current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"));
+    let out = bounded_output(&mut cmd);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "the update must succeed without following the root optional peer: {stderr}"
+    );
+    let lock = std::fs::read_to_string(dir.join("package-lock.json")).expect("a lockfile");
+    assert!(
+        !lock.contains("node_modules/ms"),
+        "a root optional peer is never fetched or written: {lock}"
+    );
+    assert!(
+        !lock.contains("\"extraneous\""),
+        "and nothing is extraneous: {lock}"
+    );
+    assert!(
+        !dir.join("node_modules/ms").exists(),
+        "nothing was installed for the optional peer"
+    );
+    let requests = fake.requests_matching(&oam_test_registry::Route::Packuments);
+    let names: Vec<String> = requests
+        .iter()
+        .filter_map(|r| match &r.kind {
+            oam_test_registry::RequestKind::Packument { name } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !names.iter().any(|n| n == "ms"),
+        "the root optional peer's packument was never requested: {names:?}"
+    );
+
+    // Now the same peer becomes required. The lockfile root's meta no longer
+    // matches the manifest, so `oam install` must re-resolve and place it.
+    std::fs::write(
+        &manifest,
+        r#"{"name":"root-optional-peer","version":"1.0.0",
+            "peerDependencies":{"ms":"^2.0.0"}}"#,
+    )
+    .unwrap();
+    let mut cmd = oam_command(&["install", "--registry", &registry_url]);
+    cmd.current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"));
+    let out = bounded_output(&mut cmd);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "the install must pick up the now-required peer: {stderr}"
+    );
+    let lock = std::fs::read_to_string(dir.join("package-lock.json")).expect("a lockfile");
+    assert!(
+        lock.contains("node_modules/ms"),
+        "a required root peer is fetched and written: {lock}"
+    );
+    assert!(
+        dir.join("node_modules/ms/index.js").is_file(),
+        "and installed"
+    );
+    assert!(
+        !lock.contains("\"extraneous\""),
+        "the peer is reached over a peer edge, not extraneous: {lock}"
+    );
+}

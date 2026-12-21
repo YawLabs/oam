@@ -1668,12 +1668,14 @@ A trust entry names a package, not a directory. For a package installed under an
 whose identity does not line up is reported with `OAM-PKG0007` and its scripts are skipped
 whatever the trust list holds.
 
-**What `oam install` does and does not do next to `npm ci`.** It installs exactly what
-`package-lock.json` (lockfileVersion 3) names: a package whose installed version differs
-from the lockfile's is re-extracted, a package directory in `node_modules` that the
-lockfile does not name is removed, an optional package whose `os` / `cpu` excludes this
-platform is skipped (a required one is an `OAM-PKG0004` error, npm's `EBADPLATFORM`), and
-an optional package that fails to download is a warning. Not done yet: workspace and
+**What `oam install` does and does not do next to `npm ci`.** It installs what
+`package-lock.json` (lockfileVersion 3) names, except an entry marked `extraneous: true`
+(reachable from no edge of the project): that one is skipped and its directory pruned, as
+`npm ci` leaves it out and a later `npm install` prunes it. A package whose installed
+version differs from the lockfile's is re-extracted, a package directory in `node_modules`
+that the lockfile does not name is removed, an optional package whose `os` / `cpu` excludes
+this platform is skipped (a required one is an `OAM-PKG0004` error, npm's `EBADPLATFORM`),
+and an optional package that fails to download is a warning. Not done yet: workspace and
 `file:` directory links are not created (one `OAM-PKG0004` warning lists them), only
 `http(s)` tarball URLs are fetched (`git+` and `file:` tarballs are an `OAM-PKG0004`
 error), `libc` is not filtered on, only top-level packages get commands in
