@@ -26,6 +26,20 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
 
 ### Fixed
 
+- **An optional peer is never fetched on its own, and a lockfile entry marked
+  `extraneous: true` is skipped by `oam install`.** `oam update` on a project whose
+  tooling optional-peers on other packages (`vite` / `vitest` / `tsup` shapes:
+  `jsdom`, `sass`, `@swc/core`) fetched every optional peer and its platform packages,
+  wrote them `extraneous: true` with `optional: true` dropped, and then failed the
+  install with `OAM-PKG0004 ... and is not optional` for the host-mismatched ones.
+  Optional peers (transitive, and root peers named in the root's
+  `peerDependenciesMeta`) are now a constraint that only links to a provider already in
+  scope: a missing one is skipped without a registry request, a present but incompatible
+  provider is given up on (npm 11 exits `ERESOLVE` there), and an explicitly requested
+  name (`oam add <peer>`) is still fetched. `oam install` skips and prunes a
+  pre-existing `extraneous: true` entry as `npm ci` leaves it out and a later
+  `npm install` prunes it, and `peerDependenciesMeta` changes now make the lockfile
+  stale so a peer flipped between optional and required re-resolves.
 - **`process.execArgv` includes the eval flag and its source token, as node lists
   them.** The argv-order scan skipped `-e`/`--eval`/`-p`/`--print` and their code
   tokens, so `oam --no-warnings -e code` reflected only `["--no-warnings"]` where

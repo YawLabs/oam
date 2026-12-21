@@ -69,6 +69,21 @@ pub enum Stale {
         /// The dependency name.
         name: String,
     },
+    /// The lockfile's root and the manifest disagree on whether a peer is
+    /// optional (`peerDependenciesMeta.<name>.optional`).
+    ///
+    /// The specifiers can match while this differs, and it is not cosmetic: a
+    /// required peer is placed and fetched, an optional one is a constraint
+    /// that is never fetched on its own. Keeping the old lockfile would install
+    /// the wrong graph, so the lockfile is stale.
+    PeerMetaDiffers {
+        /// The peer name.
+        name: String,
+        /// `true` when the manifest marks the peer optional.
+        manifest_optional: bool,
+        /// `true` when the lockfile's root marks it optional.
+        lockfile_optional: bool,
+    },
 }
 
 impl Stale {
@@ -93,6 +108,23 @@ impl Stale {
             Stale::ExtraInLockfile { kind, name } => format!(
                 "{name} is in the lockfile's root {} but no longer in package.json",
                 kind.key()
+            ),
+            Stale::PeerMetaDiffers {
+                name,
+                manifest_optional,
+                lockfile_optional,
+            } => format!(
+                "{name} is {} in package.json's peerDependencies but {} in the lockfile's root",
+                if *manifest_optional {
+                    "optional"
+                } else {
+                    "required"
+                },
+                if *lockfile_optional {
+                    "optional"
+                } else {
+                    "required"
+                },
             ),
         }
     }
@@ -167,6 +199,39 @@ pub fn lockfile_is_current(manifest: &Manifest, lock: &LockDoc) -> Result<(), St
             }
         }
     }
+
+    // And the two roots must agree on which peers are optional. The same rule
+    // as for the specifiers above: the map is compared by meaning, not text
+    // (`{"optional": false}` and no entry are both "required"), and only for
+    // names the peer map actually lists -- a `peerDependenciesMeta` entry for a
+    // name that is not a peer has no edge to soften.
+    let manifest_meta = manifest
+        .field("peerDependenciesMeta")
+        .map(crate::json::Node::to_value);
+    let lock_meta = root
+        .field("peerDependenciesMeta")
+        .map(crate::json::Node::to_value);
+    let manifest_peers: std::collections::BTreeSet<String> = manifest
+        .deps(DepKind::Peer)
+        .map(|(name, _)| name.to_owned())
+        .collect();
+    let lock_peers: std::collections::BTreeSet<String> = root
+        .deps(DepKind::Peer)
+        .map(|(name, _)| name.to_owned())
+        .collect();
+    for name in manifest_peers.union(&lock_peers) {
+        let manifest_optional = manifest_peers.contains(name)
+            && crate::entry::optional_peer(manifest_meta.as_ref(), name);
+        let lockfile_optional =
+            lock_peers.contains(name) && crate::entry::optional_peer(lock_meta.as_ref(), name);
+        if manifest_optional != lockfile_optional {
+            return Err(Stale::PeerMetaDiffers {
+                name: name.clone(),
+                manifest_optional,
+                lockfile_optional,
+            });
+        }
+    }
     Ok(())
 }
 
@@ -213,6 +278,12 @@ pub fn root_request(
         if !map.is_empty() {
             value.insert(key.to_owned(), serde_json::Value::Object(map));
         }
+    }
+    // `peerDependenciesMeta` decides which of the root's peer edges are
+    // optional, so it has to travel with the peer map into `from_manifest`;
+    // without it a root optional peer would resolve as a required one.
+    if let Some(meta) = manifest.field("peerDependenciesMeta") {
+        value.insert("peerDependenciesMeta".to_owned(), meta.to_value());
     }
     // A `workspaces` field is what `from_manifest` refuses. Carry its presence
     // through so the refusal happens there rather than being silently lost.
@@ -498,6 +569,132 @@ mod tests {
         assert_eq!(
             lockfile_is_current(&manifest, &lock),
             Err(Stale::NoRootEntry)
+        );
+    }
+
+    /// The root request carries `peerDependenciesMeta` through to the resolver,
+    /// so a root optional peer resolves as optional (never fetched) and a root
+    /// required peer stays required.
+    #[test]
+    fn the_root_request_carries_optional_peers() {
+        let parsed = manifest(
+            r#"{"name":"x","version":"1.0.0",
+                "peerDependencies":{"opt":"^1.0.0","req":"^2.0.0"},
+                "peerDependenciesMeta":{"opt":{"optional":true}}}"#,
+        );
+        let root = root_request(&parsed).expect("a resolvable root");
+        assert_eq!(
+            root.optional_peers.iter().cloned().collect::<Vec<_>>(),
+            vec!["opt".to_owned()],
+            "the optional peer travels with the request"
+        );
+        // The map itself is not a dependency: it only marks which peer is
+        // optional.
+        assert_eq!(
+            root.peer_dependencies
+                .iter()
+                .map(|(n, _)| n.as_str())
+                .collect::<Vec<_>>(),
+            vec!["opt", "req"]
+        );
+    }
+
+    /// An optional peer whose provider the project depends on is current: the
+    /// lockfile records the same peer map and the same `peerDependenciesMeta`.
+    #[test]
+    fn a_matching_optional_peer_is_current() {
+        let manifest = manifest(
+            r#"{"name":"x","version":"1.0.0",
+                "dependencies":{"ms":"^2.0.0"},
+                "peerDependencies":{"ms":"^2.0.0"},
+                "peerDependenciesMeta":{"ms":{"optional":true}}}"#,
+        );
+        let lock = lock(
+            r#"{"lockfileVersion":3,"packages":{
+                "":{"name":"x","version":"1.0.0",
+                     "dependencies":{"ms":"^2.0.0"},
+                     "peerDependencies":{"ms":"^2.0.0"},
+                     "peerDependenciesMeta":{"ms":{"optional":true}}},
+                "node_modules/ms":{"version":"2.0.0"}}}"#,
+        );
+        assert_eq!(lockfile_is_current(&manifest, &lock), Ok(()));
+    }
+
+    /// Flipping a peer between optional and required is stale even though the
+    /// specifier text did not move: a required peer is fetched and placed, an
+    /// optional one is not, so the lockfile describes a different graph.
+    #[test]
+    fn a_peer_that_became_required_is_stale() {
+        let manifest = manifest(r#"{"name":"x","peerDependencies":{"ms":"^2.0.0"}}"#);
+        let lock = lock(
+            r#"{"lockfileVersion":3,"packages":{
+                "":{"name":"x",
+                     "peerDependencies":{"ms":"^2.0.0"},
+                     "peerDependenciesMeta":{"ms":{"optional":true}}}}}"#,
+        );
+        match lockfile_is_current(&manifest, &lock) {
+            Err(Stale::PeerMetaDiffers {
+                name,
+                manifest_optional,
+                lockfile_optional,
+            }) => {
+                assert_eq!(name, "ms");
+                assert!(!manifest_optional, "required in the manifest");
+                assert!(lockfile_optional, "optional in the lockfile root");
+            }
+            other => panic!("expected PeerMetaDiffers, got {other:?}"),
+        }
+    }
+
+    /// The other direction is stale too: a peer that became optional.
+    #[test]
+    fn a_peer_that_became_optional_is_stale() {
+        let manifest = manifest(
+            r#"{"name":"x","peerDependencies":{"ms":"^2.0.0"},
+                "peerDependenciesMeta":{"ms":{"optional":true}}}"#,
+        );
+        let lock = lock(
+            r#"{"lockfileVersion":3,"packages":{
+                "":{"name":"x","peerDependencies":{"ms":"^2.0.0"}}}}"#,
+        );
+        match lockfile_is_current(&manifest, &lock) {
+            Err(Stale::PeerMetaDiffers {
+                name,
+                manifest_optional,
+                lockfile_optional,
+            }) => {
+                assert_eq!(name, "ms");
+                assert!(manifest_optional);
+                assert!(!lockfile_optional);
+            }
+            other => panic!("expected PeerMetaDiffers, got {other:?}"),
+        }
+    }
+
+    /// `{"optional": false}` and an absent entry mean the same thing, and a
+    /// meta entry for a name the peer map does not list has no edge to soften:
+    /// neither makes the lockfile stale. A lockfile that carries extra meta
+    /// for a non-peer is left alone rather than reported as a difference.
+    #[test]
+    fn equivalent_peer_meta_is_not_stale() {
+        let explicit_false = manifest(
+            r#"{"name":"x","peerDependencies":{"ms":"^2.0.0"},
+                "peerDependenciesMeta":{"ms":{"optional":false}}}"#,
+        );
+        let plain_lock = lock(
+            r#"{"lockfileVersion":3,"packages":{
+                "":{"name":"x","peerDependencies":{"ms":"^2.0.0"}}}}"#,
+        );
+        assert_eq!(lockfile_is_current(&explicit_false, &plain_lock), Ok(()));
+
+        let non_peer_meta = manifest(
+            r#"{"name":"x","peerDependencies":{"ms":"^2.0.0"},
+                "peerDependenciesMeta":{"other":{"optional":true}}}"#,
+        );
+        assert_eq!(
+            lockfile_is_current(&non_peer_meta, &plain_lock),
+            Ok(()),
+            "a meta entry for a name that is not a peer is not a peer difference"
         );
     }
 }

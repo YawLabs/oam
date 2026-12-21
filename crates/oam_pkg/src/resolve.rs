@@ -552,6 +552,10 @@ pub struct RootManifest {
     pub optional_dependencies: Vec<(String, String)>,
     /// `peerDependencies`.
     pub peer_dependencies: Vec<(String, String)>,
+    /// `peerDependenciesMeta.<name>.optional == true`: the root's peer edges
+    /// for these names are [`EdgeKind::PeerOptional`] (npm's
+    /// `Edge#peerOptional`), never fetched on their own.
+    pub optional_peers: BTreeSet<String>,
 }
 
 impl RootManifest {
@@ -584,6 +588,18 @@ impl RootManifest {
                 })
                 .unwrap_or_default()
         };
+        // Which peer names are optional is the same reading the resolver's
+        // `load_edges` and the removal flag walk use (`entry::optional_peer`):
+        // only an object `peerDependenciesMeta.<name>` with boolean
+        // `optional: true` counts, and a name the peer map does not list has
+        // no peer edge to soften.
+        let peer_meta = map.get("peerDependenciesMeta");
+        let peer_dependencies = deps("peerDependencies");
+        let optional_peers = peer_dependencies
+            .iter()
+            .map(|(name, _)| name.clone())
+            .filter(|name| crate::entry::optional_peer(peer_meta, name))
+            .collect();
         Ok(RootManifest {
             name: map.get("name").and_then(Value::as_str).map(str::to_owned),
             version: map
@@ -593,7 +609,8 @@ impl RootManifest {
             dependencies: deps("dependencies"),
             dev_dependencies: deps("devDependencies"),
             optional_dependencies: deps("optionalDependencies"),
-            peer_dependencies: deps("peerDependencies"),
+            peer_dependencies,
+            optional_peers,
         })
     }
 }
@@ -705,7 +722,19 @@ impl Resolver<'_> {
         ];
         for (deps, kind) in groups {
             for (name, spec) in deps {
-                let edge = make_edge(0, name, spec, kind)?;
+                // A root peer the manifest marks `optional` in
+                // `peerDependenciesMeta` is a constraint, not a request
+                // (npm's `Edge#peerOptional`): never fetched on its own,
+                // linked to an in-scope provider that satisfies it, given up
+                // on otherwise. The named dependency groups still win over
+                // the peer group for the same name, so an optional peer also
+                // listed in `dependencies` stays a hard edge.
+                let kind_here = if kind == EdgeKind::Peer && root.optional_peers.contains(name) {
+                    EdgeKind::PeerOptional
+                } else {
+                    kind
+                };
+                let edge = make_edge(0, name, spec, kind_here)?;
                 edges.insert(name.clone(), edge);
             }
         }
@@ -1083,10 +1112,11 @@ impl Resolver<'_> {
         // the installer skips. Only linking to a provider already in scope
         // avoids both.
         //
-        // `explicit` is npm's `explicitRequest` (a root edge the user named);
-        // it is true for a root optional peer only once root
-        // `peerDependenciesMeta` is read, which `load_root_edges` does not do
-        // yet -- the term keeps the guard correct when it is.
+        // `explicit` is npm's `explicitRequest` (a root edge the user named).
+        // A root optional peer comes from `peerDependenciesMeta` read by
+        // `from_manifest` / `load_root_edges`, and is fetched only when the
+        // caller names it: `oam add` passes the names it was given, while
+        // `oam install` and `oam update` pass none.
         if edge.kind == EdgeKind::PeerOptional {
             if let Some(index) = self.tree.resolve_name(edge.from, &edge.name) {
                 if edge.satisfied_by(&self.tree.nodes[index]) {
@@ -1115,7 +1145,9 @@ impl Resolver<'_> {
         // (`UnsupportedSpec`) is still reported, because that is an
         // infrastructure or project problem, not an unsatisfiable constraint,
         // and hiding it would write a lockfile missing a peer the user
-        // believes is installed.
+        // believes is installed. Only an explicitly requested optional peer
+        // reaches here: a transitive or unnamed one was already resolved or
+        // given up on by the guard above.
         let dep = match self.node_for_edge(edge) {
             Ok(dep) => dep,
             Err(ResolveError::NoMatch { .. }) if edge.kind == EdgeKind::PeerOptional => {
@@ -1136,10 +1168,11 @@ impl Resolver<'_> {
         }
 
         let Some((target, placement)) = chosen else {
-            // An optional peer that cannot be placed is simply left out: it is
-            // a constraint the tree need not satisfy (npm's `peerOptional`).
-            // The edge stays unresolved, and `given_up` stops the fixpoint
-            // re-offering it.
+            // Defensive for an explicitly requested optional peer: every
+            // target it could go to conflicted, so it is left out rather than
+            // displacing what is there -- the same give-up the unplaceable
+            // arms above perform. The edge stays unresolved, and `given_up`
+            // stops the fixpoint re-offering it.
             if edge.kind == EdgeKind::PeerOptional {
                 self.give_up_on_optional_peer(edge);
                 return Ok((None, false));
@@ -1548,6 +1581,24 @@ mod tests {
                 .collect(),
             ..Default::default()
         }
+    }
+
+    /// A root whose `peerDependencies` are `(name, range, optional)`.
+    fn root_with_peers(peers: &[(&str, &str, bool)]) -> RootManifest {
+        let mut manifest = RootManifest {
+            name: Some("root".to_owned()),
+            version: Some("1.0.0".to_owned()),
+            ..Default::default()
+        };
+        for (name, range, optional) in peers {
+            manifest
+                .peer_dependencies
+                .push(((*name).to_owned(), (*range).to_owned()));
+            if *optional {
+                manifest.optional_peers.insert((*name).to_owned());
+            }
+        }
+        manifest
     }
 
     /// The keys of a resolved tree, sorted for a stable assertion.
@@ -2693,6 +2744,192 @@ mod tests {
             "and so is the required one's: {:?}",
             keys(&tree)
         );
+    }
+
+    // ── Root peerDependenciesMeta ───────────────────────────────────────
+
+    /// `from_manifest` reads `peerDependenciesMeta` the same way `load_edges`
+    /// does: only an object with boolean `optional: true` marks a peer
+    /// optional, a meta entry for a name that is not a peer is ignored, and a
+    /// `peerDependenciesMeta` that is not an object is ignored as a whole.
+    #[test]
+    fn the_root_reads_peer_dependencies_meta() {
+        let manifest = json!({
+            "name": "root",
+            "version": "1.0.0",
+            "peerDependencies": {
+                "required": "^1.0.0",
+                "opt": "^2.0.0",
+                "off": "^3.0.0",
+                "stringly": "^4.0.0"
+            },
+            "peerDependenciesMeta": {
+                "required": { "optional": false },
+                "opt": { "optional": true },
+                "off": { "optional": false },
+                "stringly": { "optional": "true" },
+                "not-a-peer": { "optional": true }
+            }
+        });
+        let root = RootManifest::from_manifest(&manifest).expect("a resolvable root");
+        assert_eq!(
+            root.optional_peers.iter().cloned().collect::<Vec<_>>(),
+            vec!["opt".to_owned()],
+            "only a peer whose meta entry says optional: true is optional"
+        );
+
+        let not_an_object = json!({
+            "name": "root",
+            "peerDependencies": { "ms": "^2.0.0" },
+            "peerDependenciesMeta": ["ms"]
+        });
+        let root = RootManifest::from_manifest(&not_an_object).expect("a resolvable root");
+        assert!(root.optional_peers.is_empty());
+
+        let meta_without_peer = json!({
+            "name": "root",
+            "peerDependenciesMeta": { "ms": { "optional": true } }
+        });
+        let root = RootManifest::from_manifest(&meta_without_peer).expect("a resolvable root");
+        assert!(
+            root.optional_peers.is_empty(),
+            "a meta entry for a name that is not a peer has no peer edge to soften"
+        );
+    }
+
+    /// A root optional peer is never fetched, like a transitive one -- and the
+    /// registry is never asked about it. Before root `peerDependenciesMeta` was
+    /// read this was a required `Peer` edge, so `oam update` fetched `ms@2` and
+    /// wrote it `extraneous: true` while installing nothing (npm 11 leaves
+    /// `node_modules` empty and asks for no packument).
+    #[test]
+    fn a_root_optional_peer_is_not_fetched() {
+        let mut src = RecordingSource::new(peer_source(&[("ms", &[("2.1.3", &[], &[])])]));
+        let tree = resolve(
+            &root_with_peers(&[("ms", "^2.0.0", true)]),
+            &mut src,
+            &EngineEnv::none(),
+            &[],
+            &[],
+        )
+        .expect("a missing optional peer is not an error");
+        assert_eq!(
+            keys(&tree),
+            [""],
+            "nothing is installed for an optional peer"
+        );
+        assert!(
+            !src.requests.iter().any(|name| name == "ms"),
+            "the packument for the optional peer was never requested: {:?}",
+            src.requests
+        );
+        let edge = &tree.nodes[0].edges_out["ms"];
+        assert_eq!(
+            edge.kind,
+            EdgeKind::PeerOptional,
+            "the root's peer edge is optional"
+        );
+        assert_eq!(edge.to, None, "and left unresolved");
+    }
+
+    /// A root optional peer links to a provider the project already asks for.
+    #[test]
+    fn a_root_optional_peer_links_to_a_root_dependency() {
+        let mut src = peer_source(&[("ms", &[("2.1.3", &[], &[])])]);
+        let mut root = root(&[("ms", "^2.0.0")]);
+        root.peer_dependencies = vec![("ms".to_owned(), "^2.0.0".to_owned())];
+        let tree = resolve(&root, &mut src, &EngineEnv::none(), &[], &[])
+            .expect("a present provider satisfies the optional peer");
+        assert_eq!(keys(&tree), ["", "node_modules/ms"]);
+        let ms = tree.at_key("node_modules/ms").expect("ms");
+        // The named dependency group loaded after the peer group wins, so the
+        // root edge is a hard `Prod` edge and a provider is installed for it.
+        let edge = &tree.nodes[0].edges_out["ms"];
+        assert_eq!(edge.kind, EdgeKind::Prod);
+        assert_eq!(edge.to, Some(ms));
+    }
+
+    /// The named dependency groups still win over an optional peer of the same
+    /// name: `dependencies` loads after `peerDependencies`, so the name is a
+    /// hard request that fetches a provider (measured: npm 11 installs `ms@2`
+    /// here).
+    #[test]
+    fn a_root_optional_peer_also_in_dependencies_stays_a_hard_edge() {
+        let mut src = RecordingSource::new(peer_source(&[("ms", &[("2.0.0", &[], &[])])]));
+        let mut root = root(&[("ms", "^2.0.0")]);
+        root.peer_dependencies = vec![("ms".to_owned(), "^2.0.0".to_owned())];
+        root.optional_peers.insert("ms".to_owned());
+        let tree = resolve(&root, &mut src, &EngineEnv::none(), &[], &[])
+            .expect("a hard request is resolved");
+        assert_eq!(
+            keys(&tree),
+            ["", "node_modules/ms"],
+            "the dependency group wins: ms is fetched and placed"
+        );
+        assert_eq!(
+            tree.nodes[0].edges_out["ms"].kind,
+            EdgeKind::Prod,
+            "the last group loaded decides the kind"
+        );
+    }
+
+    /// A required root peer is still placed: only `peerDependenciesMeta` marks
+    /// a peer optional, and without it the root edge is a hard requirement
+    /// (npm 11 fetches and installs `ms@2` here).
+    #[test]
+    fn a_root_required_peer_is_still_placed() {
+        let mut src = RecordingSource::new(peer_source(&[("ms", &[("2.0.0", &[], &[])])]));
+        let tree = resolve(
+            &root_with_peers(&[("ms", "^2.0.0", false)]),
+            &mut src,
+            &EngineEnv::none(),
+            &[],
+            &[],
+        )
+        .expect("a required peer resolves");
+        assert_eq!(keys(&tree), ["", "node_modules/ms"]);
+        let edge = &tree.nodes[0].edges_out["ms"];
+        assert_eq!(edge.kind, EdgeKind::Peer);
+        assert!(edge.to.is_some());
+    }
+
+    /// An explicitly requested root optional peer IS fetched -- `oam add ms`
+    /// passes the name as explicit, which is npm's `explicitRequest` (npm 11
+    /// installs `ms@2` and marks the entry `extraneous: true` on this graph;
+    /// oam's installer skips an extraneous entry on a later run).
+    #[test]
+    fn an_explicit_root_optional_peer_is_fetched() {
+        let mut src = RecordingSource::new(peer_source(&[("ms", &[("2.0.0", &[], &[])])]));
+        let tree = resolve(
+            &root_with_peers(&[("ms", "^2.0.0", true)]),
+            &mut src,
+            &EngineEnv::none(),
+            &[],
+            &["ms".to_owned()],
+        )
+        .expect("an explicitly requested optional peer is fetched");
+        assert_eq!(keys(&tree), ["", "node_modules/ms"]);
+        let ms = tree.at_key("node_modules/ms").expect("ms");
+        let edge = &tree.nodes[0].edges_out["ms"];
+        assert_eq!(edge.kind, EdgeKind::PeerOptional);
+        assert_eq!(edge.to, Some(ms));
+    }
+
+    /// A root optional peer whose range nothing satisfies is skipped, and a
+    /// registry error is still reported: only an unsatisfiable range is
+    /// tolerated, not an unreachable registry.
+    #[test]
+    fn a_root_optional_peer_with_no_matching_version_is_left_out() {
+        let mut src = peer_source(&[("ms", &[("1.0.0", &[], &[])])]);
+        let tree = resolve(
+            &root_with_peers(&[("ms", "^2.0.0", true)]),
+            &mut src,
+            &EngineEnv::none(),
+            &[],
+            &["ms".to_owned()],
+        )
+        .expect("an optional peer with no matching version is not fatal");
+        assert_eq!(keys(&tree), [""]);
     }
 
     /// The mirror: a REQUIRED peer with nowhere to go is a `NoMatch` naming the

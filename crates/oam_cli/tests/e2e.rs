@@ -55126,3 +55126,118 @@ fn update_links_a_present_optional_peer_provider_without_extraneous_entries() {
         "the optional peer is linked, not nested"
     );
 }
+
+/// The ROOT project's own `peerDependenciesMeta` is honored, not just a
+/// dependency's: a root peer marked `{optional: true}` is a constraint, so
+/// `oam update` neither fetches it nor writes it, where before the manifest
+/// meta was ignored and `ms@2` was fetched and written `extraneous: true`
+/// (npm 11 leaves `node_modules` empty and requests no packument). Flipping
+/// the meta to required makes the lockfile stale, and `oam install` then
+/// fetches and places the peer.
+#[test]
+fn update_respects_a_root_optional_peer_and_install_picks_up_a_required_one() {
+    use oam_test_registry::{PackageVersion, Registry as FakeRegistry, Universe};
+    let mut universe = Universe::new();
+    universe
+        .publish(
+            "ms",
+            PackageVersion::new("2.0.0").file("index.js", "module.exports = 2;\n"),
+        )
+        .unwrap();
+    let fake = FakeRegistry::start(universe).expect("start the fake registry");
+    let registry_url = fake.url();
+
+    // An existing, current lockfile for the optional-peer manifest: `oam
+    // update` needs one to start from.
+    let manifest = write_temp(
+        "root-optional-peer/package.json",
+        r#"{"name":"root-optional-peer","version":"1.0.0",
+            "peerDependencies":{"ms":"^2.0.0"},
+            "peerDependenciesMeta":{"ms":{"optional":true}}}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    std::fs::write(
+        dir.join("package-lock.json"),
+        r#"{
+  "name": "root-optional-peer",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "root-optional-peer",
+      "version": "1.0.0",
+      "peerDependencies": { "ms": "^2.0.0" },
+      "peerDependenciesMeta": { "ms": { "optional": true } }
+    }
+  }
+}"#,
+    )
+    .unwrap();
+
+    let mut cmd = oam_command(&["update", "--registry", &registry_url]);
+    cmd.current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"));
+    let out = bounded_output(&mut cmd);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "the update must succeed without following the root optional peer: {stderr}"
+    );
+    let lock = std::fs::read_to_string(dir.join("package-lock.json")).expect("a lockfile");
+    assert!(
+        !lock.contains("node_modules/ms"),
+        "a root optional peer is never fetched or written: {lock}"
+    );
+    assert!(
+        !lock.contains("\"extraneous\""),
+        "and nothing is extraneous: {lock}"
+    );
+    assert!(
+        !dir.join("node_modules/ms").exists(),
+        "nothing was installed for the optional peer"
+    );
+    let requests = fake.requests_matching(&oam_test_registry::Route::Packuments);
+    let names: Vec<String> = requests
+        .iter()
+        .filter_map(|r| match &r.kind {
+            oam_test_registry::RequestKind::Packument { name } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        !names.iter().any(|n| n == "ms"),
+        "the root optional peer's packument was never requested: {names:?}"
+    );
+
+    // Now the same peer becomes required. The lockfile root's meta no longer
+    // matches the manifest, so `oam install` must re-resolve and place it.
+    std::fs::write(
+        &manifest,
+        r#"{"name":"root-optional-peer","version":"1.0.0",
+            "peerDependencies":{"ms":"^2.0.0"}}"#,
+    )
+    .unwrap();
+    let mut cmd = oam_command(&["install", "--registry", &registry_url]);
+    cmd.current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"));
+    let out = bounded_output(&mut cmd);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "the install must pick up the now-required peer: {stderr}"
+    );
+    let lock = std::fs::read_to_string(dir.join("package-lock.json")).expect("a lockfile");
+    assert!(
+        lock.contains("node_modules/ms"),
+        "a required root peer is fetched and written: {lock}"
+    );
+    assert!(
+        dir.join("node_modules/ms/index.js").is_file(),
+        "and installed"
+    );
+    assert!(
+        !lock.contains("\"extraneous\""),
+        "the peer is reached over a peer edge, not extraneous: {lock}"
+    );
+}
