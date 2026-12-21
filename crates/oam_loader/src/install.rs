@@ -24,10 +24,13 @@
 //! package that declares `libc` does not match a host whose libc cannot be
 //! determined -- that last case is npm's, and deliberate.
 //!
-//! An entry the lockfile marks `extraneous` (reachable from no edge of the
-//! project; npm writes that flag alone, without `optional` or `dev`) is
-//! skipped and pruned, as npm neither installs it (`npm ci`) nor keeps it
-//! (`npm install` prunes it).
+//! A PRE-EXISTING entry the lockfile marks `extraneous` (reachable from no edge
+//! of the project; npm writes that flag alone, without `optional` or `dev`) is
+//! skipped and pruned, as npm `ci` leaves it out and a later `npm install`
+//! prunes it. (A fresh `npm install` that CREATES such an entry does install
+//! it -- measured npm 11.21.3 -- so npm's two commands do not agree on it; oam's
+//! resolver no longer creates one via an optional peer, which is the only shape
+//! it used to write.)
 //!
 //! A downloaded tarball is kept in the content-addressed cache
 //! ([`crate::tarball_cache`], keyed by the integrity the lockfile records and
@@ -958,6 +961,12 @@ fn sweep_extract_tempdir(path: &Path, name: &str) {
 /// One entry of a node_modules directory for [`prune_unlisted`]: keep and
 /// descend when the lockfile names `key`, remove when it is an unlisted
 /// package. A link is removed as a link -- its target is never touched.
+///
+/// A directory the lockfile does NOT name is kept (only its nested packages
+/// pruned) when `known` still names an entry underneath it -- a nested key
+/// `node_modules/gone/node_modules/child` whose parent `node_modules/gone` is
+/// extraneous or absent. Removing the parent wholesale would delete a package
+/// this very run just installed and counted.
 fn prune_candidate(path: &Path, key: &str, known: &HashSet<&str>, sweep_tmp: bool) {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return;
@@ -972,7 +981,20 @@ fn prune_candidate(path: &Path, key: &str, known: &HashSet<&str>, sweep_tmp: boo
     }
     if is_link {
         let _ = std::fs::remove_file(path).or_else(|_| std::fs::remove_dir(path));
-    } else if meta.is_dir() && path.join("package.json").is_file() {
+        return;
+    }
+    if !meta.is_dir() {
+        return;
+    }
+    let nested_prefix = format!("{key}/node_modules/");
+    if known.iter().any(|k| k.starts_with(&nested_prefix)) {
+        // Something live lives beneath this unlisted parent: keep the
+        // directory and prune inside it instead.
+        let nested_key = format!("{key}/node_modules");
+        prune_unlisted(&path.join("node_modules"), &nested_key, known, sweep_tmp);
+        return;
+    }
+    if path.join("package.json").is_file() {
         let _ = std::fs::remove_dir_all(path);
     }
 }
@@ -1730,10 +1752,13 @@ pub fn prune_stale_bins(project_dir: &Path) -> Vec<String> {
     let Ok(lockfile) = read_lockfile(&lockfile_path) else {
         return Vec::new();
     };
+    // An `extraneous` entry is skipped by `install_with_options` and its
+    // directory pruned, so a `bin` it declares is not a wanted command --
+    // counting it would keep a dangling `.bin` shim alive past the package.
     let packages: Vec<(&str, &LockfileEntry)> = lockfile
         .packages
         .iter()
-        .filter(|(key, _)| !key.is_empty())
+        .filter(|(key, entry)| !key.is_empty() && !entry.extraneous)
         .map(|(key, entry)| (key.as_str(), entry))
         .collect();
     prune_stale_bin_shims(&project_dir.join("node_modules"), &packages)
@@ -3754,6 +3779,78 @@ mod tests {
         assert!(
             !tmp.join("node_modules/gone").exists(),
             "a stale extraneous directory is pruned"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // `prune_stale_bins` (the `oam remove` sweep) must not count an extraneous
+    // entry's `bin` as a wanted command: `install_with_options` skipped the
+    // entry and pruned its directory, so a shim kept for it dangles.
+    #[cfg(unix)]
+    #[test]
+    fn prune_stale_bins_ignores_extraneous_lockfile_entries() {
+        let tmp = fresh_dir("stale-bins-extraneous");
+        let nm = tmp.join("node_modules");
+        let bin = nm.join(".bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        // `ghost`'s directory is gone (its entry is extraneous and was pruned),
+        // so the shim is a dangling link.
+        std::os::unix::fs::symlink("../ghost/cli.js", bin.join("ghost")).unwrap();
+        let lockfile = r#"{
+            "name": "extraneous-bins",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "packages": {
+                "": {"name": "extraneous-bins", "version": "1.0.0"},
+                "node_modules/ghost": {
+                    "version": "1.0.0",
+                    "bin": { "ghost": "cli.js" },
+                    "extraneous": true
+                }
+            }
+        }"#;
+        std::fs::write(tmp.join("package-lock.json"), lockfile).unwrap();
+        let removed = prune_stale_bins(&tmp);
+        assert_eq!(
+            removed,
+            ["ghost"],
+            "an extraneous entry does not keep its bin shim alive"
+        );
+        assert!(std::fs::symlink_metadata(bin.join("ghost")).is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // An unlisted (extraneous) parent directory is kept -- and only pruned
+    // inside -- when the lockfile still names a nested package beneath it.
+    // Removing the parent wholesale would delete a package the same run just
+    // installed and counted.
+    #[test]
+    fn prune_keeps_an_unlisted_parent_of_a_listed_nested_package() {
+        let tmp = fresh_dir("prune-nested-parent");
+        let nm = tmp.join("node_modules");
+        let package = |rel: &str| {
+            let dir = nm.join(rel);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("package.json"),
+                r#"{"name":"x","version":"1.0.0"}"#,
+            )
+            .unwrap();
+        };
+        package("gone");
+        package("gone/node_modules/child");
+        package("gone/node_modules/stale");
+        let known: HashSet<&str> = ["node_modules/gone/node_modules/child"]
+            .into_iter()
+            .collect();
+        prune_unlisted(&nm, "node_modules", &known, false);
+        assert!(
+            nm.join("gone/node_modules/child/package.json").is_file(),
+            "the listed nested package survives its unlisted parent"
+        );
+        assert!(
+            !nm.join("gone/node_modules/stale").exists(),
+            "an unlisted sibling under it is still pruned"
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }
