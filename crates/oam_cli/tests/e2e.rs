@@ -43790,29 +43790,85 @@ fn code_cache_opt_out_disables_produce() {
 // OAM_CODE_CACHE_MAX_BYTES reaches the sweep through the real binary: a run
 // over a cache root whose blobs total more than the cap deletes the
 // oldest-written until the rest fit (and the program still works). The sweep
-// runs on a detached thread, so the script sleeps long enough for it to
-// finish before the process exits.
+// runs on a detached thread, so the capped run's script polls the bytecode
+// directory and waits for the eviction to land before it exits; a fixed sleep
+// raced the sweep under load (v0.28.0's linux leg: cap 844, 2 -> 2).
+//
+// The capped run must not load the blob the sweep evicts: its module would be
+// recompiled and re-stored by that same run, leaving the blob count unchanged.
+// So run 1 loads `lib.cjs` (via `REQUIRE_LIB=1`) and run 2 runs the same
+// `main.cjs` source -- same cache key, the newest blob, which the sweep always
+// keeps -- with `REQUIRE_LIB` unset, so it never asks for the evicted blob.
 #[test]
 fn code_cache_max_bytes_caps_the_bytecode_directory() {
     let project_dir = scratch_dir("bytecode-cap");
     let cache = project_dir.join("oam-cache");
     let bytecode = cache.join("bytecode");
 
-    // Two modules so the first run writes more than one blob.
+    // Two modules so the first run writes more than one blob. `main.cjs` is
+    // static source for both runs; only the environment differs. `lib.cjs`'s
+    // blob is stored when its body returns, inside `require`, before
+    // `main.cjs`'s body returns and its blob is stored -- so `lib.cjs` is
+    // strictly the older-written blob the sweep evicts first.
     std::fs::write(project_dir.join("lib.cjs"), "module.exports = 21 * 2;\n").unwrap();
     let entry = project_dir.join("main.cjs");
     std::fs::write(
         &entry,
-        "const v = require('./lib.cjs');\nconsole.log('v=' + v);\nsetTimeout(() => {}, 1500);\n",
+        r#"let v = 42;
+if (process.env.REQUIRE_LIB) {
+  v = require('./lib.cjs');
+  // Keeps `lib.cjs`'s blob (stored when its body returned, inside require)
+  // strictly older than `main.cjs`'s (stored after this body returns), so the
+  // sweep's oldest-written eviction always picks `lib.cjs` even on a
+  // coarse-mtime filesystem.
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+}
+console.log('v=' + v);
+const below = Number(process.env.SWEEP_BELOW || 0);
+if (below > 0) {
+  const fs = require('node:fs');
+  const path = require('node:path');
+  const dir = path.join(process.env.OAM_CACHE_DIR, 'bytecode');
+  const count = () => {
+    let n = 0;
+    try {
+      for (const s of fs.readdirSync(dir)) {
+        let files;
+        // `.sweep` is a file in the root: ENOTDIR, skip it.
+        try { files = fs.readdirSync(path.join(dir, s)); } catch { continue; }
+        for (const f of files) if (f.endsWith('.v8c')) n++;
+      }
+    } catch {}
+    return n;
+  };
+  const deadline = Date.now() + 20000;
+  const wait = () => {
+    const n = count();
+    if (n < below) {
+      console.log('blobs=' + n);
+      return;
+    }
+    if (Date.now() > deadline) {
+      console.log('blobs=' + n + ' timeout');
+      return;
+    }
+    setTimeout(wait, 20);
+  };
+  wait();
+}
+"#,
     )
     .unwrap();
 
-    let run = |cap: Option<&str>| {
+    let run = |cap: Option<&str>, env: &[(&str, &str)]| {
         let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_oam"));
         cmd.suite_env()
             .args(["run", entry.to_str().unwrap()])
             .current_dir(&project_dir)
             .env("OAM_CACHE_DIR", &cache);
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
         if let Some(cap) = cap {
             cmd.env("OAM_CODE_CACHE_MAX_BYTES", cap);
         }
@@ -43820,7 +43876,7 @@ fn code_cache_max_bytes_caps_the_bytecode_directory() {
     };
 
     // Run 1: populate the cache (no sweep: the root did not exist at load).
-    let out1 = run(None);
+    let out1 = run(None, &[("REQUIRE_LIB", "1")]);
     assert!(
         out1.status.success(),
         "first run should succeed; stderr: {}",
@@ -43840,16 +43896,30 @@ fn code_cache_max_bytes_caps_the_bytecode_directory() {
         blobs.len()
     );
 
-    // Run 2: cap at half the total. The sweep is due (no stamp yet), so it
-    // deletes the oldest-written blobs until the survivors fit.
+    // Run 2: cap at half the total. The sweep must be due in this run, so
+    // drop any `.sweep` stamp run 1 left: its sweep thread can see the root
+    // once the first store has created it, and a fresh stamp would skip run
+    // 2's sweep. (The thread dies with run 1's process, so after `run`
+    // returns no writer remains.) The script waits for the blob count to drop
+    // below the starting count before it exits, so the detached sweep has
+    // landed.
+    let _ = std::fs::remove_file(bytecode.join(".sweep"));
     let cap = (total1 / 2).max(1);
-    let out2 = run(Some(&cap.to_string()));
+    let out2 = run(
+        Some(&cap.to_string()),
+        &[("SWEEP_BELOW", &blobs.len().to_string())],
+    );
     assert!(
         out2.status.success(),
         "capped run should succeed; stderr: {}",
         String::from_utf8_lossy(&out2.stderr)
     );
-    assert!(String::from_utf8_lossy(&out2.stdout).contains("v=42"));
+    let stdout2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(stdout2.contains("v=42"), "stdout: {stdout2}");
+    assert!(
+        stdout2.lines().any(|l| l.starts_with("blobs=")) && !stdout2.contains("timeout"),
+        "the capped run's wait did not see the sweep evict a blob before the deadline: {stdout2}"
+    );
 
     let mut after = Vec::new();
     collect_v8c(&bytecode, &mut after);
@@ -43860,7 +43930,7 @@ fn code_cache_max_bytes_caps_the_bytecode_directory() {
         .sum();
     assert!(
         after.len() < blobs.len(),
-        "cap {cap} should have removed blobs: {} -> {}",
+        "cap {cap} should have removed blobs: {} -> {} (stdout: {stdout2})",
         blobs.len(),
         after.len()
     );

@@ -28,6 +28,15 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
 
 ### Fixed
 
+- **The bytecode cache size-cap e2e test no longer races the sweep.**
+  `code_cache_max_bytes_caps_the_bytecode_directory` slept a fixed 1500 ms for the
+  detached sweep thread while the capped run itself loaded the blob the sweep evicts;
+  on a loaded host the run recompiled and re-stored that blob before the sweep landed
+  (v0.28.0's linux leg: `cap 844 should have removed blobs: 2 -> 2`, 828 passed / 1
+  failed), leaving the count unchanged. The capped run now runs a script that does not
+  require the evicted module, polls the bytecode directory until the eviction lands
+  before exiting, and the test drops any `.sweep` stamp the populate run left so the
+  sweep is due.
 - **An optional peer is never fetched on its own, and a lockfile entry marked
   `extraneous: true` is skipped by `oam install`.** `oam update` on a project whose
   tooling optional-peers on other packages (`vite` / `vitest` / `tsup` shapes:
