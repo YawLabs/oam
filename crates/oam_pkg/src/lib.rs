@@ -70,7 +70,10 @@
 //!
 //! Peers themselves ARE handled: [`resolve`] places a peer edge at or above
 //! its dependent, reads `peerDependenciesMeta` so an optional peer is a
-//! constraint it may leave unsatisfied, and records the `peer` flag through
+//! constraint it may leave unsatisfied -- and one it does not fetch a
+//! provider for: like npm, a missing optional peer is skipped, and only an
+//! existing (possibly incompatible) provider makes it resolve -- and records
+//! the `peer` flag through
 //! [`remove`]'s flag computation. What is not modelled is npm's *peer-set*
 //! co-placement -- placing a dependent together with all of its peers as one
 //! unit -- and its `override`/`--force` conflict resolution, so a pair of

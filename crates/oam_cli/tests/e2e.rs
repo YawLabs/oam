@@ -54913,3 +54913,125 @@ fn cache_info_reports_the_tarball_cache() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The regression for the `oam update` misresolve against real registries: a
+/// dev tool (`vite`/`vitest`/`tsup` shape) declares an OPTIONAL peer on a
+/// package (`jsdom`/`sass`/`@swc/core` shape) whose own dependencies include a
+/// platform-specific optional package (`@napi-rs/canvas-android-arm64` shape)
+/// that does not match this host.
+///
+/// npm does not fetch an optional peer when the tree has no provider for it
+/// (`#problemEdges` skips a missing `peerOptional`; measured with npm 11 on
+/// the real lockfile), so neither `jsdom` nor its platform packages appear.
+/// oam's resolver used to place the optional peer anyway; `calc-dep-flags`
+/// then marked the whole subtree `extraneous` (which suppresses `optional`),
+/// the installer saw the platform package as required, and every run ended
+/// with a wall of `OAM-PKG0004 ... and is not optional`. This pins the fix:
+/// `oam update` succeeds, the optional peer is not fetched at all, and the
+/// platform package is never written into the lockfile.
+#[test]
+fn update_does_not_fetch_a_missing_optional_peer_or_its_platform_packages() {
+    use oam_test_registry::{PackageVersion, Registry as FakeRegistry, Universe};
+    let mut universe = Universe::new();
+    // The dev tool: optional peer `jsdom-like`.
+    universe
+        .publish(
+            "devtool",
+            PackageVersion::new("1.0.0")
+                .peer_dependency("domshim", "^1.0.0")
+                .optional_peer("domshim")
+                .file("index.js", "module.exports = 1;\n"),
+        )
+        .unwrap();
+    // The optional peer's target, carrying a host-mismatched platform package.
+    universe
+        .publish(
+            "domshim",
+            PackageVersion::new("1.0.0")
+                .optional_dependency("domshim-android-arm64", "1.0.0")
+                .file("index.js", "module.exports = 2;\n"),
+        )
+        .unwrap();
+    universe
+        .publish(
+            "domshim-android-arm64",
+            PackageVersion::new("1.0.0")
+                .os(["android"])
+                .cpu(["arm64"])
+                .file("index.js", "module.exports = 3;\n"),
+        )
+        .unwrap();
+    let fake = FakeRegistry::start(universe).expect("start the fake registry");
+
+    let manifest = write_temp(
+        "update-optional-peer/package.json",
+        r#"{"name":"update-optional-peer","version":"1.0.0",
+            "devDependencies":{"devtool":"^1.0.0"}}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    let lock_text = r#"{
+  "name": "update-optional-peer",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "update-optional-peer",
+      "version": "1.0.0",
+      "devDependencies": { "devtool": "^1.0.0" }
+    },
+    "node_modules/devtool": {
+      "version": "0.1.0",
+      "resolved": "https://registry.example.invalid/devtool/-/devtool-0.1.0.tgz"
+    }
+  }
+}"#;
+    std::fs::write(dir.join("package-lock.json"), lock_text).unwrap();
+
+    let registry_url = fake.url();
+    let mut cmd = oam_command(&["update", "--registry", &registry_url, "--no-install"]);
+    cmd.current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"));
+    let out = bounded_output(&mut cmd);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "the update must succeed without following the optional peer: {stderr}"
+    );
+
+    let lock = std::fs::read_to_string(dir.join("package-lock.json")).expect("a lockfile");
+    assert!(
+        lock.contains("node_modules/devtool"),
+        "the dev tool itself is resolved: {lock}"
+    );
+    assert!(
+        !lock.contains("node_modules/domshim"),
+        "a missing optional peer is not fetched: {lock}"
+    );
+    assert!(
+        !lock.contains("domshim-android-arm64"),
+        "its platform package is never written (it would be extraneous, not optional): {lock}"
+    );
+    assert!(
+        !stderr.contains("OAM-PKG0004"),
+        "no required-platform refusal: {stderr}"
+    );
+
+    // The fake registry was never asked about the optional peer at all.
+    let requests = fake.requests_matching(&oam_test_registry::Route::Packuments);
+    let names: Vec<String> = requests
+        .iter()
+        .filter_map(|r| match &r.kind {
+            oam_test_registry::RequestKind::Packument { name } => Some(name.clone()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        names.iter().any(|n| n == "devtool"),
+        "devtool was fetched: {names:?}"
+    );
+    assert!(
+        !names.iter().any(|n| n == "domshim"),
+        "the missing optional peer was never fetched: {names:?}"
+    );
+}

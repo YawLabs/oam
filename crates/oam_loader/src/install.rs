@@ -24,6 +24,11 @@
 //! package that declares `libc` does not match a host whose libc cannot be
 //! determined -- that last case is npm's, and deliberate.
 //!
+//! An entry the lockfile marks `extraneous` (reachable from no edge of the
+//! project; npm writes that flag alone, without `optional` or `dev`) is
+//! skipped and pruned, as npm neither installs it (`npm ci`) nor keeps it
+//! (`npm install` prunes it).
+//!
 //! A downloaded tarball is kept in the content-addressed cache
 //! ([`crate::tarball_cache`], keyed by the integrity the lockfile records and
 //! re-hashed against that integrity string on every read), so a second
@@ -70,6 +75,13 @@ pub(crate) struct LockfileEntry {
     /// it does not support, and its failure does not fail the install.
     #[serde(default)]
     optional: bool,
+    /// Present in the lockfile but reachable from no edge of the project:
+    /// npm writes this flag alone (suppressing `optional` and the rest) and
+    /// neither installs nor keeps such an entry -- `npm install` prunes it
+    /// and `npm ci` leaves it out of `node_modules`. oam skips it too, so
+    /// `node_modules` matches what npm would produce from the same lockfile.
+    #[serde(default)]
+    extraneous: bool,
     /// `process.platform` values the package supports (`!x` excludes one).
     os: Option<serde_json::Value>,
     /// `process.arch` values the package supports (`!x` excludes one).
@@ -484,11 +496,16 @@ pub fn install_with_options(
     // releases the lock (RAII), so every early return below also unlocks.
     let install_lock = acquire_install_lock(&node_modules);
 
-    // Collect non-root packages (the "" key is the project root).
+    // Collect non-root packages (the "" key is the project root). A lockfile
+    // entry marked `extraneous` is reachable from no edge of the project, and
+    // npm writes that flag alone -- so an extraneous entry carries neither
+    // `optional` nor `dev` and must not be treated as required. npm neither
+    // installs it (`npm ci`) nor keeps it (`npm install` prunes it), so it is
+    // left out here as well.
     let mut to_install: Vec<(&str, &LockfileEntry)> = lockfile
         .packages
         .iter()
-        .filter(|(key, _)| !key.is_empty())
+        .filter(|(key, entry)| !key.is_empty() && !entry.extraneous)
         .map(|(k, v)| (k.as_str(), v))
         .collect();
     // Sort for deterministic install order.
@@ -3676,6 +3693,68 @@ mod tests {
         );
         assert!(!tmp.join("node_modules/other-platform").exists());
         assert!(!tmp.join("node_modules/other-cpu").exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    // An `extraneous` lockfile entry is reachable from no edge of the
+    // project, and npm writes that flag alone (no `optional`, no `dev`). npm
+    // neither installs it (`npm ci` leaves it out) nor keeps it (`npm install`
+    // prunes it). oam must skip it instead of treating it as a required
+    // package -- otherwise a platform-mismatched entry under an
+    // optional-peer subtree fails the whole install with OAM-PKG0004.
+    #[test]
+    fn install_skips_extraneous_lockfile_entries() {
+        let tmp = fresh_dir("extraneous");
+        let lockfile = r#"{
+            "name": "extraneous-proj",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "packages": {
+                "": {"name": "extraneous-proj", "version": "1.0.0"},
+                "node_modules/gone": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.example.invalid/gone/-/gone-1.0.0.tgz",
+                    "extraneous": true
+                },
+                "node_modules/gone-platform": {
+                    "version": "1.0.0",
+                    "resolved": "https://registry.example.invalid/gone-platform/-/gone-platform-1.0.0.tgz",
+                    "extraneous": true,
+                    "os": ["no-such-os"]
+                }
+            }
+        }"#;
+        std::fs::write(tmp.join("package-lock.json"), lockfile).unwrap();
+
+        // An extraneous leftover on disk is pruned, as `npm install` prunes it.
+        let stale = tmp.join("node_modules/gone");
+        std::fs::create_dir_all(&stale).unwrap();
+        std::fs::write(
+            stale.join("package.json"),
+            r#"{"name":"gone","version":"1.0.0"}"#,
+        )
+        .unwrap();
+
+        let (installed, errors) = match install(&tmp, true, false) {
+            Ok(InstallOutcome::Complete(summary)) => (summary.packages_installed, Vec::new()),
+            Ok(InstallOutcome::Partial {
+                installed, errors, ..
+            }) => (installed, errors),
+            Err(diagnostics) => panic!("expected a clean or partial outcome; got {diagnostics:?}"),
+        };
+        assert_eq!(installed, 0, "extraneous entries are not installed");
+        assert!(
+            errors.iter().all(|d| d.severity != Severity::Error),
+            "an extraneous platform mismatch must not be an error: {errors:?}"
+        );
+        assert!(
+            !tmp.join("node_modules/gone-platform").exists(),
+            "an extraneous platform package is never fetched"
+        );
+        assert!(
+            !tmp.join("node_modules/gone").exists(),
+            "a stale extraneous directory is pruned"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
