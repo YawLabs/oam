@@ -55035,3 +55035,94 @@ fn update_does_not_fetch_a_missing_optional_peer_or_its_platform_packages() {
         "the missing optional peer was never fetched: {names:?}"
     );
 }
+
+/// The other half of the optional-peer contract: when the project itself
+/// depends on the optional peer's target (the `vitest` + `jsdom` shape), the
+/// optional peer LINKS to that provider -- it is installed, it is not
+/// duplicated, and the lockfile oam writes carries no `extraneous: true`
+/// entry (an optional peer never places a node of its own, so the resolver
+/// and the installer's extraneous skip agree on every entry).
+#[test]
+fn update_links_a_present_optional_peer_provider_without_extraneous_entries() {
+    use oam_test_registry::{PackageVersion, Registry as FakeRegistry, Universe};
+    let mut universe = Universe::new();
+    universe
+        .publish(
+            "devtool",
+            PackageVersion::new("1.0.0")
+                .peer_dependency("domshim", "^1.0.0")
+                .optional_peer("domshim")
+                .file("index.js", "module.exports = 1;\n"),
+        )
+        .unwrap();
+    universe
+        .publish(
+            "domshim",
+            PackageVersion::new("1.0.0").file("index.js", "module.exports = 2;\n"),
+        )
+        .unwrap();
+    let fake = FakeRegistry::start(universe).expect("start the fake registry");
+
+    let manifest = write_temp(
+        "update-optional-peer-present/package.json",
+        r#"{"name":"update-optional-peer-present","version":"1.0.0",
+            "dependencies":{"devtool":"^1.0.0","domshim":"^1.0.0"}}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    let lock_text = r#"{
+  "name": "update-optional-peer-present",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "update-optional-peer-present",
+      "version": "1.0.0",
+      "dependencies": { "devtool": "^1.0.0", "domshim": "^1.0.0" }
+    },
+    "node_modules/devtool": {
+      "version": "0.1.0",
+      "resolved": "https://registry.example.invalid/devtool/-/devtool-0.1.0.tgz"
+    }
+  }
+}"#;
+    std::fs::write(dir.join("package-lock.json"), lock_text).unwrap();
+
+    let registry_url = fake.url();
+    let mut cmd = oam_command(&["update", "--registry", &registry_url]);
+    cmd.current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"));
+    let out = bounded_output(&mut cmd);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "the update must link the present optional peer provider: {stderr}"
+    );
+
+    let lock = std::fs::read_to_string(dir.join("package-lock.json")).expect("a lockfile");
+    assert!(
+        lock.contains("node_modules/devtool"),
+        "the dev tool is resolved: {lock}"
+    );
+    assert!(
+        lock.contains("node_modules/domshim"),
+        "the present provider is in the lockfile: {lock}"
+    );
+    assert!(
+        !lock.contains("\"extraneous\""),
+        "an optional peer never places a node, so nothing is extraneous: {lock}"
+    );
+    assert!(
+        dir.join("node_modules/devtool/index.js").is_file(),
+        "the reify installed the dev tool"
+    );
+    assert!(
+        dir.join("node_modules/domshim/index.js").is_file(),
+        "and the provider the optional peer links to"
+    );
+    assert!(
+        !dir.join("node_modules/devtool/node_modules/domshim")
+            .exists(),
+        "the optional peer is linked, not nested"
+    );
+}

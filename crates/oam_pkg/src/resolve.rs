@@ -2569,6 +2569,41 @@ mod tests {
         }
     }
 
+    /// An optional peer whose name no provider has yet is given up on; when a
+    /// DIFFERENT edge later places a satisfying provider, the fixpoint clears
+    /// `given_up` (`build`'s `tree_changed` branch) and the optional edge is
+    /// re-offered and LINKS to that provider. root -> a (optional peer ms@^2)
+    /// and root -> z -> ms@^2: the root's `z` edge is placed first, then `a`'s
+    /// optional edge and `z`'s `ms` edge tie on (depth 1, name "ms") and the
+    /// stable order offers `a`'s first, with no provider in scope yet.
+    #[test]
+    fn an_optional_peer_given_up_early_links_once_a_provider_lands() {
+        let mut src = peer_source(&[
+            ("a", &[("1.0.0", &[], &[("ms", "^2.0.0", true)])]),
+            ("z", &[("1.0.0", &[("ms", "^2.0.0")], &[])]),
+            ("ms", &[("2.0.0", &[], &[])]),
+        ]);
+        let tree = resolve(
+            &root(&[("a", "^1.0.0"), ("z", "^1.0.0")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[],
+            &[],
+        )
+        .expect("an optional peer given up on is retried once a provider lands");
+        assert_eq!(
+            keys(&tree),
+            ["", "node_modules/a", "node_modules/ms", "node_modules/z"]
+        );
+        let a = tree.at_key("node_modules/a").expect("a");
+        let ms = tree.at_key("node_modules/ms").expect("ms");
+        assert_eq!(
+            tree.nodes[a].edges_out["ms"].to,
+            Some(ms),
+            "the re-offered optional edge links to the provider that landed later"
+        );
+    }
+
     /// A peer is never nested INSIDE the node that peers on it -- the whole
     /// point of `deepest_nesting_target` walking up past a peer edge.
     #[test]
