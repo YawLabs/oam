@@ -2172,13 +2172,16 @@ fn timeout_block(row: &Value, fired: Option<&str>) -> String {
         "  TIMEOUT {} (sides: {}; exit: oam={} node={})\n",
         row["case"].as_str().unwrap_or("<unknown>"),
         row["sides"].as_str().unwrap_or("unknown"),
-        row["exit"]["oam"], row["exit"]["node"]
+        row["exit"]["oam"],
+        row["exit"]["node"]
     );
     if let Some(sides) = row["pipeHeld"].as_str() {
         block.push_str(&format!("    descendant held output pipe(s): {sides}\n"));
     }
     if let Some(side) = fired {
-        block.push_str(&format!("    watchdog: {side} printed its final watchdog line\n"));
+        block.push_str(&format!(
+            "    watchdog: {side} printed its final watchdog line\n"
+        ));
     }
     for side in ["oam", "node"] {
         for stream in ["stdoutTail", "stderrTail"] {
@@ -2989,11 +2992,8 @@ mod tests {
             let _scratch = ScratchDir(dir.clone());
             let path = dir.join(name);
             std::fs::write(&path, source).expect("write watchdog probe");
-            let out = run_with_timeout(
-                Command::new("node").arg(&path),
-                Duration::from_secs(10),
-            )
-            .expect("node runs the watchdog probe");
+            let out = run_with_timeout(Command::new("node").arg(&path), Duration::from_secs(10))
+                .expect("node runs the watchdog probe");
             assert!(fired_watchdog(&out.stdout), "{name}: {:?}", out.stdout);
             assert_eq!(out.code, 9, "{name}: the case watchdog fired");
             assert!(
