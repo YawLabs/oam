@@ -2901,6 +2901,114 @@ mod tests {
     }
 
     #[test]
+    fn a_self_exit_with_a_held_pipe_keeps_its_code_and_partial_output() {
+        let mut cmd = if cfg!(windows) {
+            let mut cmd = Command::new("cmd");
+            cmd.args([
+                "/C",
+                "start \"oam-pipe-cleanup\" /B cmd /C \"timeout /T 5 /NOBREAK >NUL 2>NUL & \
+                 ping -n 20 127.0.0.1 >NUL\" & echo partial & exit /B 7",
+            ]);
+            cmd
+        } else {
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                "sleep 20 & child=$!; \
+                 (sleep 5; kill \"$child\" 2>/dev/null) </dev/null >/dev/null 2>&1 & \
+                 echo partial; exit 7",
+            ]);
+            cmd
+        };
+        let out = run_with_timeout(&mut cmd, Duration::from_secs(10)).expect("the shell spawns");
+        assert!(out.timed_out);
+        assert!(out.pipe_held);
+        assert_eq!(out.code, 7);
+        assert_eq!(normalize(&out.stdout), "partial");
+        assert!(!fired_watchdog(&out.stdout));
+        assert!(differential_timed_out(&out, &captured("", 0)));
+    }
+
+    #[test]
+    fn a_descendant_holding_only_stderr_preserves_partial_stderr() {
+        let mut cmd = if cfg!(windows) {
+            let mut cmd = Command::new("cmd");
+            cmd.args([
+                "/C",
+                "start \"oam-stderr-cleanup\" /B cmd /C \"timeout /T 5 /NOBREAK >NUL 2>NUL & \
+                 ping -n 20 127.0.0.1 >NUL 2>NUL\" & echo server failed 1>&2 & exit /B 7",
+            ]);
+            cmd
+        } else {
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                "sleep 20 >/dev/null & child=$!; \
+                 (sleep 5; kill \"$child\" 2>/dev/null) </dev/null >/dev/null 2>&1 & \
+                 echo server failed >&2; exit 7",
+            ]);
+            cmd
+        };
+        let out = run_with_timeout(&mut cmd, Duration::from_secs(10)).expect("the shell spawns");
+        assert!(out.timed_out);
+        assert!(out.pipe_held);
+        assert_eq!(out.code, 7);
+        assert!(out.stdout.is_empty(), "stdout was redirected to null");
+        assert_eq!(normalize(&out.stderr), "server failed");
+    }
+
+    #[test]
+    fn goaway_cases_kill_their_server_when_the_watchdog_fires() {
+        for name in [
+            "352-http2-connect-goaway.mjs",
+            "353-http2-connect-goaway-held-open.mjs",
+        ] {
+            let case = repo_root()
+                .expect("repo root")
+                .join("conformance/cases")
+                .join(name);
+            // Instrument the real startServer child, then stall the first
+            // request so the watchdog runs with that child still registered.
+            let source = std::fs::read_to_string(&case).expect("read case");
+            let source = source
+                .replace("}, 50000).unref();", "}, 500).unref();")
+                .replace(
+                    "server.stdout.setEncoding(\"utf8\");",
+                    concat!(
+                        "server.stdout.setEncoding(\"utf8\");\n",
+                        "    server.once(\"exit\", () => console.log(\"probe server exited\"));"
+                    ),
+                )
+                .replace(
+                    "const session = http2.connect(",
+                    "await new Promise(() => {});\n  const session = http2.connect(",
+                );
+            let dir = std::env::temp_dir()
+                .join(format!("oam-watchdog-case-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("watchdog probe directory");
+            let path = dir.join(name);
+            std::fs::write(&path, source).expect("write watchdog probe");
+            let out = run_with_timeout(
+                Command::new("node").arg(&path),
+                Duration::from_secs(10),
+            )
+            .expect("node runs the watchdog probe");
+            let _ = std::fs::remove_dir_all(&dir);
+            assert!(fired_watchdog(&out.stdout), "{name}: {:?}", out.stdout);
+            assert_eq!(out.code, 9, "{name}: the case watchdog fired");
+            assert!(
+                out.stdout.contains("probe server exited"),
+                "{name}: the watchdog killed the tracked server: {:?}",
+                out.stdout
+            );
+            assert!(
+                !out.timed_out && !out.pipe_held,
+                "{name}: the watchdog killed the inherited-stderr server"
+            );
+        }
+    }
+
+    #[test]
     fn a_finished_run_keeps_its_whole_output_and_exit_code() {
         let mut cmd = if cfg!(windows) {
             let mut cmd = Command::new("cmd");
@@ -3460,6 +3568,21 @@ mod tests {
              \x20   oam stderrTail: server failed\n\
              \x20   node stdoutTail: finished\n"
         );
+    }
+
+    #[test]
+    fn a_silent_timeout_has_no_empty_output_or_trailing_blank_line() {
+        let mut oam = captured("", -2);
+        oam.timed_out = true;
+        let node = captured("", 0);
+        let row = timeout_row("silent.mjs", &oam, &node);
+        let block = timeout_block(&row, watchdog_sides(&oam, &node));
+        assert_eq!(
+            block,
+            "  TIMEOUT silent.mjs (sides: oam; exit: oam=-2 node=0)\n"
+        );
+        assert!(!block.contains("Tail"));
+        assert!(!block.ends_with("\n\n"));
     }
 
     #[test]
