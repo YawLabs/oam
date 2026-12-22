@@ -24,6 +24,8 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
 
 ## [Unreleased]
 
+## [0.29.0] - 2026-12-22
+
 ### Fixed
 
 - **The conformance harness distinguishes a descendant-held output pipe from a harness
@@ -7550,7 +7552,8 @@ releases.
 - The `fork` prewarm pool warms lazily, on first `fork()`.
 - `io_uring` read chunks grow from 64 KiB to 4 MiB, fixing large-file reads.
 
-[Unreleased]: https://github.com/YawLabs/oam/compare/v0.28.0...HEAD
+[Unreleased]: https://github.com/YawLabs/oam/compare/v0.29.0...HEAD
+[0.29.0]: https://github.com/YawLabs/oam/compare/v0.28.0...v0.29.0
 [0.28.0]: https://github.com/YawLabs/oam/compare/v0.27.0...v0.28.0
 [0.27.0]: https://github.com/YawLabs/oam/compare/v0.26.0...v0.27.0
 [0.26.0]: https://github.com/YawLabs/oam/compare/v0.25.0...v0.26.0
