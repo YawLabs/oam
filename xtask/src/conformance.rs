@@ -56,10 +56,12 @@ const CASE_CEILING: Duration = Duration::from_secs(150);
 /// One differential pair's outcome, as its worker filed it into the pair's
 /// slot. Module-level so the pool's helpers can name it.
 enum Outcome {
-    Timeout,
+    /// The scorecard row, including which side timed out and its output.
+    Timeout(Value),
     /// Both sides cut short by the case's own watchdog -- the only shape
-    /// `verdict` returns Watchdog for; a one-sided cut is a Fail.
-    Watchdog,
+    /// `verdict` returns Watchdog for; a one-sided cut is a Fail. The row
+    /// also records any descendant-held pipes that delayed its collection.
+    Watchdog(Value),
     Pass,
     /// The scorecard row, already shaped.
     Fail(Value),
@@ -349,17 +351,20 @@ pub fn run(release: bool) -> Result<()> {
                     .current_dir(&repo),
                 CASE_CEILING,
             )?;
-            let outcome = if oam_out.timed_out || node_out.timed_out {
-                println!("  TIMEOUT {name}");
-                Outcome::Timeout
+            let fired = watchdog_sides(&oam_out, &node_out);
+            let outcome = if differential_timed_out(&oam_out, &node_out) {
+                let row = timeout_row(&name, &oam_out, &node_out);
+                print!("{}", timeout_block(&row, fired));
+                Outcome::Timeout(row)
             } else {
-                let fired = watchdog_sides(&oam_out, &node_out);
                 let verdict = verdict(&oam_out, &node_out);
                 if verdict == Verdict::Watchdog {
+                    let row = watchdog_row(&name, &oam_out, &node_out);
+                    let pipes = pipe_held_note(&oam_out, &node_out);
                     println!(
-                        "  WATCHDOG {name} (both runtimes cut it short; compared up to the shorter cut)"
+                        "  WATCHDOG {name} (both runtimes cut it short; compared up to the shorter cut){pipes}"
                     );
-                    Outcome::Watchdog
+                    Outcome::Watchdog(row)
                 } else if verdict == Verdict::Pass {
                     println!("  pass {name}");
                     Outcome::Pass
@@ -1915,6 +1920,10 @@ pub(crate) struct Captured {
     pub(crate) stderr: String,
     pub(crate) code: i32,
     pub(crate) timed_out: bool,
+    /// Whether an unfinished collection was caused only by a descendant-held
+    /// pipe after the direct child exited by itself, rather than by the
+    /// harness killing it at the deadline.
+    pub(crate) pipe_held: bool,
 }
 
 /// How long the output readers get to reach end-of-file once the child has
@@ -2033,12 +2042,15 @@ pub(crate) fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<C
     let stderr = stderr_reader.finish(until);
     if stdout.is_none() || stderr.is_none() {
         // A pipe outlived the deadline: the run did not finish in time,
-        // whatever the direct child's exit status said.
+        // whatever the direct child's exit status said. Keep that status:
+        // a watchdog that already exited 9 is not a killed child, and the
+        // distinction is what makes the eventual report self-explaining.
         return Ok(Captured {
             stdout: stdout.unwrap_or_else(|| PipeReader::so_far(&stdout_bytes)),
             stderr: stderr.unwrap_or_else(|| PipeReader::so_far(&stderr_bytes)),
-            code: -2,
+            code,
             timed_out: true,
+            pipe_held: !timed_out,
         });
     }
     Ok(Captured {
@@ -2046,6 +2058,7 @@ pub(crate) fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<C
         stderr: stderr.unwrap_or_default(),
         code,
         timed_out,
+        pipe_held: false,
     })
 }
 
@@ -2071,6 +2084,122 @@ fn watchdog_sides(oam: &Captured, node: &Captured) -> Option<&'static str> {
         (false, true) => Some("node"),
         (false, false) => None,
     }
+}
+
+/// Last non-empty lines of one captured stream. A timeout's final output is
+/// the evidence the leg otherwise loses when its remote scorecard is gone.
+const OUTPUT_TAIL_LINES: usize = 8;
+
+fn output_tail(text: &str) -> String {
+    let mut lines: Vec<&str> = normalize(text).lines().collect();
+    let omitted = lines.len().saturating_sub(OUTPUT_TAIL_LINES);
+    if omitted > 0 {
+        lines.drain(..omitted);
+        lines.insert(0, "... output truncated ...");
+    }
+    lines.join(" | ")
+}
+
+fn capture_tail(out: &Captured) -> Value {
+    json!({
+        "code": out.code,
+        "timedOut": out.timed_out,
+        "pipeHeld": out.pipe_held,
+        "watchdog": fired_watchdog(&out.stdout),
+        "stdoutTail": output_tail(&out.stdout),
+        "stderrTail": output_tail(&out.stderr),
+    })
+}
+
+/// A self-exited watchdog whose descendant kept a pipe open is a case cut,
+/// not a side that hit the harness's deadline.
+fn pipe_held_watchdog(out: &Captured) -> bool {
+    out.pipe_held && fired_watchdog(&out.stdout)
+}
+
+fn harness_timed_out(out: &Captured) -> bool {
+    out.timed_out && !pipe_held_watchdog(out)
+}
+
+fn timed_out_sides(oam: &Captured, node: &Captured) -> &'static str {
+    match (harness_timed_out(oam), harness_timed_out(node)) {
+        (true, true) => "both",
+        (true, false) => "oam",
+        (false, true) => "node",
+        (false, false) => "neither",
+    }
+}
+
+/// A watchdog on either side belongs in the usual watchdog verdict when only
+/// its descendant's pipe delayed collection: one side is a divergence, two
+/// agreeing sides are a watchdog cut.
+fn differential_timed_out(oam: &Captured, node: &Captured) -> bool {
+    harness_timed_out(oam) || harness_timed_out(node)
+}
+
+fn pipe_held_sides(oam: &Captured, node: &Captured) -> Option<&'static str> {
+    match (oam.pipe_held, node.pipe_held) {
+        (true, true) => Some("both"),
+        (true, false) => Some("oam"),
+        (false, true) => Some("node"),
+        (false, false) => None,
+    }
+}
+
+fn pipe_held_note(oam: &Captured, node: &Captured) -> String {
+    pipe_held_sides(oam, node)
+        .map(|sides| format!("; {sides} output pipe(s) held by a descendant"))
+        .unwrap_or_default()
+}
+
+/// Timeout rows retain both sides, including the side that finished. The
+/// per-side flags separate a self-exited watchdog with a held pipe from a
+/// child the harness killed at its ceiling, even when both printed WATCHDOG.
+fn timeout_row(name: &str, oam: &Captured, node: &Captured) -> Value {
+    json!({
+        "case": name,
+        "status": "timeout",
+        "sides": timed_out_sides(oam, node),
+        "pipeHeld": pipe_held_sides(oam, node),
+        "exit": { "oam": oam.code, "node": node.code },
+        "oam": capture_tail(oam),
+        "node": capture_tail(node),
+    })
+}
+
+fn timeout_block(row: &Value, fired: Option<&str>) -> String {
+    let mut block = format!(
+        "  TIMEOUT {} (sides: {}; exit: oam={} node={})\n",
+        row["case"].as_str().unwrap_or("<unknown>"),
+        row["sides"].as_str().unwrap_or("unknown"),
+        row["exit"]["oam"], row["exit"]["node"]
+    );
+    if let Some(sides) = row["pipeHeld"].as_str() {
+        block.push_str(&format!("    descendant held output pipe(s): {sides}\n"));
+    }
+    if let Some(side) = fired {
+        block.push_str(&format!("    watchdog: {side} printed its final watchdog line\n"));
+    }
+    for side in ["oam", "node"] {
+        for stream in ["stdoutTail", "stderrTail"] {
+            if let Some(tail) = row[side][stream].as_str().filter(|tail| !tail.is_empty()) {
+                block.push_str(&format!("    {side} {stream}: {tail}\n"));
+            }
+        }
+    }
+    block
+}
+
+/// A pipe-held watchdog is still a watchdog, not a harness timeout. The old
+/// timeout-first branch hid its exit code and final line behind `TIMEOUT`.
+fn watchdog_row(name: &str, oam: &Captured, node: &Captured) -> Value {
+    json!({
+        "case": name,
+        "status": "watchdog",
+        "sides": "both",
+        "pipeHeld": pipe_held_sides(oam, node),
+        "exit": { "oam": oam.code, "node": node.code },
+    })
 }
 
 #[derive(Debug, PartialEq)]
@@ -2291,11 +2420,11 @@ fn reassemble(
                 pass += 1;
                 rows.push(json!({ "case": name, "status": "pass" }));
             }
-            Some(Outcome::Watchdog) => {
-                rows.push(json!({ "case": name, "status": "watchdog", "sides": "both" }));
+            Some(Outcome::Watchdog(row)) => {
+                rows.push(row);
                 watchdog.push(name);
             }
-            Some(Outcome::Timeout) => rows.push(json!({ "case": name, "status": "timeout" })),
+            Some(Outcome::Timeout(row)) => rows.push(row),
             Some(Outcome::Fail(detail)) => rows.push(detail),
             Some(Outcome::Harness(error)) => rows.push(json!({
                 "case": name,
@@ -2711,6 +2840,7 @@ mod tests {
         .expect("the shell spawns");
         let took = started.elapsed();
         assert!(out.timed_out, "the run outlived its deadline");
+        assert!(!out.pipe_held, "the harness killed the direct child");
         assert_eq!(out.code, -2);
         // The descendant holds the pipes for ~20 s. Returning well inside
         // that is the property: deadline + READER_GRACE, with slack for a
@@ -2721,6 +2851,161 @@ mod tests {
         );
         // What was written before the deadline is still reported.
         assert!(out.stdout.contains("started"), "stdout: {:?}", out.stdout);
+    }
+
+    /// A watchdog that exits while leaving another process on its output
+    /// pipes. The descendant ends on its own after the harness's full reader
+    /// window, independent of the watchdog parent's exit.
+    #[cfg(not(windows))]
+    fn watchdog_with_a_held_pipe() -> Command {
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            // Detach the cleaner's stdio so it does not itself hold the
+            // harness's pipes. Its 5 s delay exceeds READER_GRACE even when
+            // the direct child exits immediately; the 20 s sleeper cannot
+            // finish early enough to change the assertion.
+            "sleep 20 & child=$!; \
+             (sleep 5; kill \"$child\" 2>/dev/null) </dev/null >/dev/null 2>&1 & \
+             echo WATCHDOG; exit 9",
+        ]);
+        cmd
+    }
+
+    #[cfg(windows)]
+    fn watchdog_with_a_held_pipe() -> Command {
+        let mut cmd = Command::new("cmd");
+        cmd.args([
+            "/C",
+            // The delayed ping inherits the watchdog's pipes. The timeout
+            // command needs no input; redirect only its output and error
+            // away from the harness.
+            "start \"oam-watchdog-cleanup\" /B cmd /C \"timeout /T 5 /NOBREAK >NUL 2>NUL & \
+             ping -n 20 127.0.0.1 >NUL\" & echo WATCHDOG & exit /B 9",
+        ]);
+        cmd
+    }
+
+    #[test]
+    fn a_watchdog_exit_with_a_held_pipe_keeps_its_code_and_output() {
+        let out = run_with_timeout(&mut watchdog_with_a_held_pipe(), Duration::from_secs(10))
+            .expect("the watchdog shell spawns");
+        assert!(out.timed_out, "a held pipe still bounds the collection");
+        assert!(out.pipe_held);
+        assert_eq!(out.code, 9, "the watchdog was not killed by the harness");
+        assert!(fired_watchdog(&out.stdout), "stdout: {:?}", out.stdout);
+        assert!(!differential_timed_out(&out, &out));
+        assert_eq!(watchdog_sides(&out, &out), Some("both"));
+        assert_eq!(verdict(&out, &out), Verdict::Watchdog);
+        assert!(pipe_held_note(&out, &out).contains("both"));
+    }
+
+    #[test]
+    fn a_self_exit_with_a_held_pipe_keeps_its_code_and_partial_output() {
+        let mut cmd = if cfg!(windows) {
+            let mut cmd = Command::new("cmd");
+            cmd.args([
+                "/C",
+                "start \"oam-pipe-cleanup\" /B cmd /C \"timeout /T 5 /NOBREAK >NUL 2>NUL & \
+                 ping -n 20 127.0.0.1 >NUL\" & echo partial & exit /B 7",
+            ]);
+            cmd
+        } else {
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                "sleep 20 & child=$!; \
+                 (sleep 5; kill \"$child\" 2>/dev/null) </dev/null >/dev/null 2>&1 & \
+                 echo partial; exit 7",
+            ]);
+            cmd
+        };
+        let out = run_with_timeout(&mut cmd, Duration::from_secs(10)).expect("the shell spawns");
+        assert!(out.timed_out);
+        assert!(out.pipe_held);
+        assert_eq!(out.code, 7);
+        assert_eq!(normalize(&out.stdout), "partial");
+        assert!(!fired_watchdog(&out.stdout));
+        assert!(differential_timed_out(&out, &captured("", 0)));
+    }
+
+    #[test]
+    fn a_descendant_holding_only_stderr_preserves_partial_stderr() {
+        let mut cmd = if cfg!(windows) {
+            let mut cmd = Command::new("cmd");
+            cmd.args([
+                "/C",
+                "start \"oam-stderr-cleanup\" /B cmd /C \"timeout /T 5 /NOBREAK >NUL 2>NUL & \
+                 ping -n 20 127.0.0.1 >NUL 2>NUL\" & echo server failed 1>&2 & exit /B 7",
+            ]);
+            cmd
+        } else {
+            let mut cmd = Command::new("sh");
+            cmd.args([
+                "-c",
+                "sleep 20 >/dev/null & child=$!; \
+                 (sleep 5; kill \"$child\" 2>/dev/null) </dev/null >/dev/null 2>&1 & \
+                 echo server failed >&2; exit 7",
+            ]);
+            cmd
+        };
+        let out = run_with_timeout(&mut cmd, Duration::from_secs(10)).expect("the shell spawns");
+        assert!(out.timed_out);
+        assert!(out.pipe_held);
+        assert_eq!(out.code, 7);
+        assert!(out.stdout.is_empty(), "stdout was redirected to null");
+        assert_eq!(normalize(&out.stderr), "server failed");
+    }
+
+    #[test]
+    fn goaway_cases_kill_their_server_when_the_watchdog_fires() {
+        for name in [
+            "352-http2-connect-goaway.mjs",
+            "353-http2-connect-goaway-held-open.mjs",
+        ] {
+            let case = repo_root()
+                .expect("repo root")
+                .join("conformance/cases")
+                .join(name);
+            // Instrument the real startServer child, then stall the first
+            // request so the watchdog runs with that child still registered.
+            let source = std::fs::read_to_string(&case).expect("read case");
+            let source = source
+                .replace("}, 50000).unref();", "}, 500).unref();")
+                .replace(
+                    "server.stdout.setEncoding(\"utf8\");",
+                    concat!(
+                        "server.stdout.setEncoding(\"utf8\");\n",
+                        "    server.once(\"exit\", () => console.log(\"probe server exited\"));"
+                    ),
+                )
+                .replace(
+                    "const session = http2.connect(",
+                    "await new Promise(() => {});\n  const session = http2.connect(",
+                );
+            let dir = std::env::temp_dir()
+                .join(format!("oam-watchdog-case-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("watchdog probe directory");
+            let _scratch = ScratchDir(dir.clone());
+            let path = dir.join(name);
+            std::fs::write(&path, source).expect("write watchdog probe");
+            let out = run_with_timeout(
+                Command::new("node").arg(&path),
+                Duration::from_secs(10),
+            )
+            .expect("node runs the watchdog probe");
+            assert!(fired_watchdog(&out.stdout), "{name}: {:?}", out.stdout);
+            assert_eq!(out.code, 9, "{name}: the case watchdog fired");
+            assert!(
+                out.stdout.contains("probe server exited"),
+                "{name}: the watchdog killed the tracked server: {:?}",
+                out.stdout
+            );
+            assert!(
+                !out.timed_out && !out.pipe_held,
+                "{name}: the watchdog killed the inherited-stderr server"
+            );
+        }
     }
 
     #[test]
@@ -2778,6 +3063,7 @@ mod tests {
             stderr: String::new(),
             code,
             timed_out: false,
+            pipe_held: false,
         }
     }
 
@@ -2877,7 +3163,9 @@ mod tests {
         let slots: Vec<Mutex<Option<Outcome>>> = cases.iter().map(|_| Mutex::new(None)).collect();
         // Filled out of order; slot 1 (bbb) left empty, as a panicking
         // worker leaves it.
-        *slots[2].lock().unwrap() = Some(Outcome::Watchdog);
+        *slots[2].lock().unwrap() = Some(Outcome::Watchdog(
+            json!({ "case": "ccc.mjs", "status": "watchdog", "sides": "both" }),
+        ));
         *slots[0].lock().unwrap() = Some(Outcome::Fail(
             json!({ "case": "aaa.mjs", "status": "fail" }),
         ));
@@ -2906,10 +3194,23 @@ mod tests {
         let cases: Vec<PathBuf> = names.iter().map(PathBuf::from).collect();
         let slots: Vec<Mutex<Option<Outcome>>> = cases.iter().map(|_| Mutex::new(None)).collect();
         *slots[0].lock().unwrap() = Some(Outcome::Pass);
-        *slots[1].lock().unwrap() = Some(Outcome::Timeout);
-        *slots[2].lock().unwrap() = Some(Outcome::Watchdog);
+        *slots[1].lock().unwrap() = Some(Outcome::Timeout(timeout_row(
+            "bbb.mjs",
+            &Captured {
+                code: -2,
+                timed_out: true,
+                pipe_held: false,
+                ..captured("", 0)
+            },
+            &captured("done\n", 0),
+        )));
+        *slots[2].lock().unwrap() = Some(Outcome::Watchdog(json!({
+            "case": "ccc.mjs", "status": "watchdog", "sides": "both"
+        })));
         let (rows, pass, watchdog) = reassemble(&slots, &cases);
-        assert_eq!(rows[1], json!({ "case": "bbb.mjs", "status": "timeout" }));
+        assert_eq!(rows[1]["status"], "timeout");
+        assert_eq!(rows[1]["sides"], "oam");
+        assert_eq!(rows[1]["exit"], json!({ "oam": -2, "node": 0 }));
         assert_eq!(pass, 1, "a timeout is not a pass");
         assert_eq!(
             watchdog,
@@ -3195,6 +3496,7 @@ mod tests {
             stderr: "err one\nerr two\n".to_string(),
             code: 9,
             timed_out: false,
+            pipe_held: false,
         };
         let node = captured("one\ntwo\nthree\n", 0);
         let fired = watchdog_sides(&oam, &node);
@@ -3241,6 +3543,107 @@ mod tests {
         assert_eq!(detail, json!(null));
         let block = fail_block("002-y.mjs", fired, &oam, &node, &detail);
         assert_eq!(block, "  FAIL 002-y.mjs\n    exit: oam=1 node=0\n");
+    }
+
+    #[test]
+    fn a_timeout_row_names_the_side_exit_codes_and_output_tails() {
+        let mut oam = captured("before\nWATCHDOG server\n", -2);
+        oam.stderr = "server failed\n".to_string();
+        oam.timed_out = true;
+        oam.pipe_held = false;
+        let node = captured("finished\n", 0);
+        let row = timeout_row("352-http2-connect-goaway.mjs", &oam, &node);
+        assert_eq!(row["sides"], "oam");
+        assert_eq!(row["pipeHeld"], Value::Null);
+        assert_eq!(row["exit"], json!({ "oam": -2, "node": 0 }));
+        assert_eq!(row["oam"]["watchdog"], true);
+        assert_eq!(row["node"]["watchdog"], false);
+        assert_eq!(row["node"]["timedOut"], false);
+        let block = timeout_block(&row, watchdog_sides(&oam, &node));
+        assert_eq!(
+            block,
+            "  TIMEOUT 352-http2-connect-goaway.mjs (sides: oam; exit: oam=-2 node=0)\n\
+             \x20   watchdog: oam printed its final watchdog line\n\
+             \x20   oam stdoutTail: before | WATCHDOG server\n\
+             \x20   oam stderrTail: server failed\n\
+             \x20   node stdoutTail: finished\n"
+        );
+    }
+
+    #[test]
+    fn a_silent_timeout_has_no_empty_output_or_trailing_blank_line() {
+        let mut oam = captured("", -2);
+        oam.timed_out = true;
+        let node = captured("", 0);
+        let row = timeout_row("silent.mjs", &oam, &node);
+        let block = timeout_block(&row, watchdog_sides(&oam, &node));
+        assert_eq!(
+            block,
+            "  TIMEOUT silent.mjs (sides: oam; exit: oam=-2 node=0)\n"
+        );
+        assert!(!block.contains("Tail"));
+        assert!(!block.ends_with("\n\n"));
+    }
+
+    #[test]
+    fn an_output_tail_is_bounded_and_keeps_the_end() {
+        let text = (1..=20).map(|n| format!("line {n}\n")).collect::<String>();
+        let tail = output_tail(&text);
+        assert!(tail.starts_with("... output truncated ... | line 13"));
+        assert!(tail.ends_with("line 20"));
+        assert!(!tail.contains("line 12"));
+        assert_eq!(output_tail("\r\n"), "");
+    }
+
+    #[test]
+    fn a_pipe_held_watchdog_row_is_not_a_timeout() {
+        let mut cut = captured("one\nWATCHDOG\n", 9);
+        cut.pipe_held = true;
+        cut.timed_out = true;
+        let row = watchdog_row("352-http2-connect-goaway.mjs", &cut, &cut);
+        assert_eq!(row["status"], "watchdog");
+        assert_eq!(row["sides"], "both");
+        assert_eq!(row["pipeHeld"], "both");
+        assert_eq!(row["exit"], json!({ "oam": 9, "node": 9 }));
+        assert_eq!(verdict(&cut, &cut), Verdict::Watchdog);
+        assert!(!differential_timed_out(&cut, &cut));
+
+        let mut killed = captured("WATCHDOG\n", -2);
+        killed.pipe_held = true;
+        killed.timed_out = true;
+        assert!(
+            differential_timed_out(&killed, &cut),
+            "a kill after a printed watchdog is still a timeout"
+        );
+
+        let row = timeout_row("352-http2-connect-goaway.mjs", &cut, &killed);
+        assert_eq!(
+            row["sides"], "node",
+            "the self-exited watchdog did not hit the harness deadline"
+        );
+        assert_eq!(row["pipeHeld"], "oam");
+        assert!(differential_timed_out(&cut, &killed));
+    }
+
+    #[test]
+    fn a_one_sided_pipe_held_watchdog_is_a_divergence() {
+        let mut cut = captured("one\nWATCHDOG\n", 9);
+        cut.pipe_held = true;
+        cut.timed_out = true;
+        let finished = captured("one\ntwo\n", 0);
+        assert!(!differential_timed_out(&cut, &finished));
+        assert_eq!(watchdog_sides(&cut, &finished), Some("oam"));
+        assert_eq!(verdict(&cut, &finished), Verdict::Fail);
+
+        let lingering = Captured {
+            timed_out: true,
+            pipe_held: true,
+            ..captured("partial\n", 0)
+        };
+        assert!(
+            differential_timed_out(&lingering, &finished),
+            "a self-exited process with no watchdog and a held pipe is still a timeout"
+        );
     }
 
     #[test]

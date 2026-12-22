@@ -1902,6 +1902,7 @@ mod tests {
             stderr: stderr.to_string(),
             code: 1,
             timed_out: false,
+            pipe_held: false,
         }
     }
 
@@ -1912,6 +1913,7 @@ mod tests {
             stderr: String::new(),
             code,
             timed_out,
+            pipe_held: false,
         }
     }
 
@@ -2975,6 +2977,7 @@ mod tests {
                 stderr: format!("boom at {}", Path::new(win).join("conformance").display()),
                 code: 1,
                 timed_out: false,
+                pipe_held: false,
             },
             &Path::new(win)
                 .join("conformance")

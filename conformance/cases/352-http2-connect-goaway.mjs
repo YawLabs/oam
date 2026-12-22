@@ -57,8 +57,12 @@ j0ngz5dpnyIRlajsUptN/qPisRoVJ5BqZjfz4MS1vVN0KGg7vDRoCO1V
 -----END PRIVATE KEY-----
 `;
 
+const servers = new Set();
 setTimeout(() => {
   console.log("WATCHDOG");
+  // The server inherits this process's stderr. If it survives the watchdog,
+  // its open pipe hides this exit behind a harness timeout (#546).
+  for (const server of servers) server.kill();
   process.exit(9);
 }, 50000).unref();
 
@@ -89,6 +93,8 @@ function startServer(mode) {
   const server = spawn("node", ["--input-type=module", "-e", SERVER, JSON.stringify([CERT, KEY, mode])], {
     stdio: ["ignore", "pipe", "inherit"],
   });
+  servers.add(server);
+  server.once("exit", () => servers.delete(server));
   return new Promise((resolve) => {
     let out = "";
     server.stdout.setEncoding("utf8");
@@ -160,6 +166,7 @@ async function run(mode) {
   }
   session.destroy();
   server.kill();
+  servers.delete(server);
   console.log(mode === "close" ? "session.close():" : "session.goaway(11, 1, 'calm'):");
   for (const line of lines) console.log("  " + line);
 }

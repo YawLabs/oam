@@ -26,8 +26,11 @@
 import http2 from "node:http2";
 import { spawn } from "node:child_process";
 
+const servers = new Set();
 setTimeout(() => {
   console.log("WATCHDOG");
+  // Do not leave an inherited stderr pipe holding the harness open (#546).
+  for (const server of servers) server.kill();
   process.exit(9);
 }, 50000).unref();
 
@@ -82,6 +85,8 @@ function startServer(mode) {
   const server = spawn("node", ["--input-type=module", "-e", SERVER, mode], {
     stdio: ["ignore", "pipe", "inherit"],
   });
+  servers.add(server);
+  server.once("exit", () => servers.delete(server));
   const seen = [];
   let requested;
   const request = new Promise((r) => (requested = r));
@@ -135,6 +140,7 @@ async function run(mode) {
   }
   await new Promise((r) => setTimeout(r, 100));
   server.kill();
+  servers.delete(server);
   console.log(mode + ":");
   for (const line of lines) console.log("  " + line);
   // The client's GOAWAY, as the server's session reported it: node's
