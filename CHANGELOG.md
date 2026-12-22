@@ -24,6 +24,16 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
 
 ## [Unreleased]
 
+### Fixed
+
+- **The conformance harness distinguishes a descendant-held output pipe from a harness
+  timeout (#546).** A case's own watchdog that has already exited keeps its real exit code and
+  goes through the normal watchdog verdict even when a descendant still holds stdout or
+  stderr; a child the harness actually killed remains a `TIMEOUT`. Timeout logs and
+  scorecard rows now name the affected runtime, exit codes, held pipes, watchdog state,
+  and bounded stdout/stderr tails. The two HTTP/2 GOAWAY cases also kill their spawned
+  servers when their watchdog fires, so an inherited stderr pipe cannot hide the exit.
+
 ## [0.28.0] - 2026-12-21
 
 ### Fixed
