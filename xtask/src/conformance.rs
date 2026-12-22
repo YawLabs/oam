@@ -2984,8 +2984,9 @@ mod tests {
                     "await new Promise(() => {});\n  const session = http2.connect(",
                 );
             let dir = std::env::temp_dir()
-                .join(format!("oam-watchdog-case-{}", std::process::id()));
+                .join(format!("oam-watchdog-case-{}-{name}", std::process::id()));
             std::fs::create_dir_all(&dir).expect("watchdog probe directory");
+            let _scratch = ScratchDir(dir.clone());
             let path = dir.join(name);
             std::fs::write(&path, source).expect("write watchdog probe");
             let out = run_with_timeout(
@@ -2993,7 +2994,6 @@ mod tests {
                 Duration::from_secs(10),
             )
             .expect("node runs the watchdog probe");
-            let _ = std::fs::remove_dir_all(&dir);
             assert!(fired_watchdog(&out.stdout), "{name}: {:?}", out.stdout);
             assert_eq!(out.code, 9, "{name}: the case watchdog fired");
             assert!(
