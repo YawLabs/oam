@@ -22,7 +22,7 @@ members = [
 exclude = ["vendor"]
 
 [workspace.package]
-version = "0.28.0"
+version = "0.29.0"
 # Internal crates: oam ships BINARIES, nothing here goes to crates.io.
 # Also lets `cargo about` filter them out of THIRD_PARTY_LICENSES.md.
 publish = false
