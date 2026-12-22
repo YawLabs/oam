@@ -2091,7 +2091,8 @@ fn watchdog_sides(oam: &Captured, node: &Captured) -> Option<&'static str> {
 const OUTPUT_TAIL_LINES: usize = 8;
 
 fn output_tail(text: &str) -> String {
-    let mut lines: Vec<&str> = normalize(text).lines().collect();
+    let normalized = normalize(text);
+    let mut lines: Vec<&str> = normalized.lines().collect();
     let omitted = lines.len().saturating_sub(OUTPUT_TAIL_LINES);
     if omitted > 0 {
         lines.drain(..omitted);
