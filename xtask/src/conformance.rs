@@ -2152,9 +2152,9 @@ fn pipe_held_note(oam: &Captured, node: &Captured) -> String {
         .unwrap_or_default()
 }
 
-/// Timeout rows retain both sides, including the side that finished. In
-/// particular, `code=9` plus a final WATCHDOG line identifies a case cut whose
-/// descendant held a pipe, not a child the harness killed at its ceiling.
+/// Timeout rows retain both sides, including the side that finished. The
+/// per-side flags separate a self-exited watchdog with a held pipe from a
+/// child the harness killed at its ceiling, even when both printed WATCHDOG.
 fn timeout_row(name: &str, oam: &Captured, node: &Captured) -> Value {
     json!({
         "case": name,
@@ -2853,34 +2853,42 @@ mod tests {
         assert!(out.stdout.contains("started"), "stdout: {:?}", out.stdout);
     }
 
+    /// A watchdog that exits while leaving another process on its output
+    /// pipes. The descendant ends on its own after the harness's full reader
+    /// window, independent of the watchdog parent's exit.
+    #[cfg(not(windows))]
+    fn watchdog_with_a_held_pipe() -> Command {
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            // Detach the cleaner's stdio so it does not itself hold the
+            // harness's pipes. Its 5 s delay exceeds READER_GRACE even when
+            // the direct child exits immediately; the 20 s sleeper cannot
+            // finish early enough to change the assertion.
+            "sleep 20 & child=$!; \
+             (sleep 5; kill \"$child\" 2>/dev/null) </dev/null >/dev/null 2>&1 & \
+             echo WATCHDOG; exit 9",
+        ]);
+        cmd
+    }
+
+    #[cfg(windows)]
+    fn watchdog_with_a_held_pipe() -> Command {
+        let mut cmd = Command::new("cmd");
+        cmd.args([
+            "/C",
+            // The delayed ping inherits the watchdog's pipes. The timeout
+            // command needs no input; redirect only its output and error
+            // away from the harness.
+            "start \"oam-watchdog-cleanup\" /B cmd /C \"timeout /T 5 /NOBREAK >NUL 2>NUL & \
+             ping -n 20 127.0.0.1 >NUL\" & echo WATCHDOG & exit /B 9",
+        ]);
+        cmd
+    }
+
     #[test]
     fn a_watchdog_exit_with_a_held_pipe_keeps_its_code_and_output() {
-        // Same shape as case 352: a child inherits the case's stderr and
-        // survives its watchdog exit briefly. Cleanup is direct and bounded;
-        // stdin is null in run_with_timeout, so no handshake can use it.
-        let mut cmd = if cfg!(windows) {
-            let mut cmd = Command::new("powershell");
-            cmd.args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "$p = Start-Process ping -ArgumentList '-n','20','127.0.0.1' \
-                 -NoNewWindow -PassThru; try { Start-Sleep -Milliseconds 250; \
-                 [Console]::Out.WriteLine('WATCHDOG'); exit 9 } \
-                 finally { Stop-Process -Id $p.Id -Force }",
-            ]);
-            cmd
-        } else {
-            let mut cmd = Command::new("sh");
-            cmd.args([
-                "-c",
-                "sleep 20 & child=$!; \
-                 trap 'kill \"$child\" 2>/dev/null; wait \"$child\" 2>/dev/null || true' EXIT; \
-                 sleep 1; echo WATCHDOG; exit 9",
-            ]);
-            cmd
-        };
-        let out = run_with_timeout(&mut cmd, Duration::from_secs(10))
+        let out = run_with_timeout(&mut watchdog_with_a_held_pipe(), Duration::from_secs(10))
             .expect("the watchdog shell spawns");
         assert!(out.timed_out, "a held pipe still bounds the collection");
         assert!(out.pipe_held);
