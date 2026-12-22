@@ -2111,8 +2111,18 @@ fn capture_tail(out: &Captured) -> Value {
     })
 }
 
+/// A self-exited watchdog whose descendant kept a pipe open is a case cut,
+/// not a side that hit the harness's deadline.
+fn pipe_held_watchdog(out: &Captured) -> bool {
+    out.pipe_held && fired_watchdog(&out.stdout)
+}
+
+fn harness_timed_out(out: &Captured) -> bool {
+    out.timed_out && !pipe_held_watchdog(out)
+}
+
 fn timed_out_sides(oam: &Captured, node: &Captured) -> &'static str {
-    match (oam.timed_out, node.timed_out) {
+    match (harness_timed_out(oam), harness_timed_out(node)) {
         (true, true) => "both",
         (true, false) => "oam",
         (false, true) => "node",
@@ -2120,14 +2130,11 @@ fn timed_out_sides(oam: &Captured, node: &Captured) -> &'static str {
     }
 }
 
-/// `pipe_held` distinguishes a self-exited watchdog whose descendant kept a
-/// pipe open from the harness killing the direct child. A watchdog on either
-/// side then belongs in the usual watchdog verdict: one side is a divergence,
-/// two agreeing sides are a watchdog cut.
+/// A watchdog on either side belongs in the usual watchdog verdict when only
+/// its descendant's pipe delayed collection: one side is a divergence, two
+/// agreeing sides are a watchdog cut.
 fn differential_timed_out(oam: &Captured, node: &Captured) -> bool {
-    let pipe_held_watchdog = |out: &Captured| out.pipe_held && fired_watchdog(&out.stdout);
-    (oam.timed_out && !pipe_held_watchdog(oam))
-        || (node.timed_out && !pipe_held_watchdog(node))
+    harness_timed_out(oam) || harness_timed_out(node)
 }
 
 fn pipe_held_sides(oam: &Captured, node: &Captured) -> Option<&'static str> {
@@ -2833,7 +2840,7 @@ mod tests {
         .expect("the shell spawns");
         let took = started.elapsed();
         assert!(out.timed_out, "the run outlived its deadline");
-        assert!(out.pipe_held, "the descendant kept the pipes open");
+        assert!(!out.pipe_held, "the harness killed the direct child");
         assert_eq!(out.code, -2);
         // The descendant holds the pipes for ~20 s. Returning well inside
         // that is the property: deadline + READER_GRACE, with slack for a
@@ -2867,7 +2874,8 @@ mod tests {
             let mut cmd = Command::new("sh");
             cmd.args([
                 "-c",
-                "sleep 20 & child=$!; trap 'kill \"$child\" 2>/dev/null' EXIT; \
+                "sleep 20 & child=$!; \
+                 trap 'kill \"$child\" 2>/dev/null; wait \"$child\" 2>/dev/null || true' EXIT; \
                  sleep 1; echo WATCHDOG; exit 9",
             ]);
             cmd
@@ -3476,6 +3484,14 @@ mod tests {
             differential_timed_out(&killed, &cut),
             "a kill after a printed watchdog is still a timeout"
         );
+
+        let row = timeout_row("352-http2-connect-goaway.mjs", &cut, &killed);
+        assert_eq!(
+            row["sides"], "node",
+            "the self-exited watchdog did not hit the harness deadline"
+        );
+        assert_eq!(row["pipeHeld"], "oam");
+        assert!(differential_timed_out(&cut, &killed));
     }
 
     #[test]
