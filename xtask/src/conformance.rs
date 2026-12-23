@@ -2027,13 +2027,11 @@ pub(crate) fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Result<C
         }
         std::thread::sleep(Duration::from_millis(50));
     };
-    // A child that exited by itself still has the rest of its deadline for
-    // its output to end; a killed one gets the grace period.
-    let until = if timed_out {
-        Instant::now() + READER_GRACE
-    } else {
-        deadline.max(Instant::now() + READER_GRACE)
-    };
+    // A child that exited by itself gets only the reader grace period to
+    // drain its output.  A descendant that inherited the pipe keeps it open;
+    // if EOF does not arrive within READER_GRACE we flag pipe_held so the
+    // harness can tell a self-exited watchdog from a harness kill.
+    let until = Instant::now() + READER_GRACE;
     let (stdout_bytes, stderr_bytes) = (
         std::sync::Arc::clone(&stdout_reader.bytes),
         std::sync::Arc::clone(&stderr_reader.bytes),
@@ -2113,9 +2111,11 @@ fn capture_tail(out: &Captured) -> Value {
 }
 
 /// A self-exited watchdog whose descendant kept a pipe open is a case cut,
-/// not a side that hit the harness's deadline.
+/// not a side that hit the harness's deadline.  Only applies when the child
+/// exited on its own (code != -2); a harness kill with code -2 is always a
+/// timeout regardless of pipe state or watchdog output.
 fn pipe_held_watchdog(out: &Captured) -> bool {
-    out.pipe_held && fired_watchdog(&out.stdout)
+    out.code != -2 && out.pipe_held && fired_watchdog(&out.stdout)
 }
 
 fn harness_timed_out(out: &Captured) -> bool {
