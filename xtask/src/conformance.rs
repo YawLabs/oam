@@ -2823,15 +2823,9 @@ mod tests {
     /// stdout/stderr and then waits on it: the shell is the child the
     /// harness kills, the sleeper keeps the pipes open afterwards.
     fn shell_with_a_lingering_descendant() -> Command {
-        if cfg!(windows) {
-            let mut cmd = Command::new("cmd");
-            cmd.args(["/C", "echo started& ping -n 20 127.0.0.1"]);
-            cmd
-        } else {
-            let mut cmd = Command::new("sh");
-            cmd.args(["-c", "echo started; sleep 20 & wait"]);
-            cmd
-        }
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "echo started; sleep 20 & wait"]);
+        cmd
     }
 
     #[test]
@@ -2860,7 +2854,14 @@ mod tests {
     /// A watchdog that exits while leaving another process on its output
     /// pipes. The descendant ends on its own after the harness's full reader
     /// window, independent of the watchdog parent's exit.
-    #[cfg(not(windows))]
+    ///
+    /// Both arms use the same POSIX-style shell because on Windows a cmd
+    /// descendant does not keep the harness's pipe open once the direct
+    /// child is gone: neither cmd's `start /B` nor a node grandchild with
+    /// 'inherit' stdio held the pipe past the parent's exit when probed
+    /// (end-of-file arrived with the parent), while an MSYS sh background
+    /// child does hold it -- Git for Windows ships sh with the tools xtask
+    /// and the release gate already require.
     fn watchdog_with_a_held_pipe() -> Command {
         let mut cmd = Command::new("sh");
         cmd.args([
@@ -2872,20 +2873,6 @@ mod tests {
             "sleep 20 & child=$!; \
              (sleep 5; kill \"$child\" 2>/dev/null) </dev/null >/dev/null 2>&1 & \
              echo WATCHDOG; exit 9",
-        ]);
-        cmd
-    }
-
-    #[cfg(windows)]
-    fn watchdog_with_a_held_pipe() -> Command {
-        let mut cmd = Command::new("cmd");
-        cmd.args([
-            "/C",
-            // The delayed ping inherits the watchdog's pipes. The timeout
-            // command needs no input; redirect only its output and error
-            // away from the harness.
-            "start \"oam-watchdog-cleanup\" /B cmd /C \"timeout /T 5 /NOBREAK >NUL 2>NUL & \
-             ping -n 20 127.0.0.1 >NUL\" & echo WATCHDOG & exit /B 9",
         ]);
         cmd
     }
@@ -2906,24 +2893,17 @@ mod tests {
 
     #[test]
     fn a_self_exit_with_a_held_pipe_keeps_its_code_and_partial_output() {
-        let mut cmd = if cfg!(windows) {
-            let mut cmd = Command::new("cmd");
-            cmd.args([
-                "/C",
-                "start \"oam-pipe-cleanup\" /B cmd /C \"timeout /T 5 /NOBREAK >NUL 2>NUL & \
-                 ping -n 20 127.0.0.1 >NUL\" & echo partial & exit /B 7",
-            ]);
-            cmd
-        } else {
-            let mut cmd = Command::new("sh");
-            cmd.args([
-                "-c",
-                "sleep 20 & child=$!; \
-                 (sleep 5; kill \"$child\" 2>/dev/null) </dev/null >/dev/null 2>&1 & \
-                 echo partial; exit 7",
-            ]);
-            cmd
-        };
+        // One fixture for every host: the cmd `start /B` variant never held
+        // the harness's pipes on Windows (probe: end-of-file arrived with the
+        // direct child), while an MSYS sh background child does. See
+        // watchdog_with_a_held_pipe.
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "sleep 20 & child=$!; \
+             (sleep 5; kill \"$child\" 2>/dev/null) </dev/null >/dev/null 2>&1 & \
+             echo partial; exit 7",
+        ]);
         let out = run_with_timeout(&mut cmd, Duration::from_secs(10)).expect("the shell spawns");
         assert!(out.timed_out);
         assert!(out.pipe_held);
@@ -2935,24 +2915,16 @@ mod tests {
 
     #[test]
     fn a_descendant_holding_only_stderr_preserves_partial_stderr() {
-        let mut cmd = if cfg!(windows) {
-            let mut cmd = Command::new("cmd");
-            cmd.args([
-                "/C",
-                "start \"oam-stderr-cleanup\" /B cmd /C \"timeout /T 5 /NOBREAK >NUL 2>NUL & \
-                 ping -n 20 127.0.0.1 >NUL 2>NUL\" & echo server failed 1>&2 & exit /B 7",
-            ]);
-            cmd
-        } else {
-            let mut cmd = Command::new("sh");
-            cmd.args([
-                "-c",
-                "sleep 20 >/dev/null & child=$!; \
-                 (sleep 5; kill \"$child\" 2>/dev/null) </dev/null >/dev/null 2>&1 & \
-                 echo server failed >&2; exit 7",
-            ]);
-            cmd
-        };
+        // Same sh-only fixture rationale as watchdog_with_a_held_pipe: the
+        // cmd `start /B` variant did not hold the harness's stderr on
+        // Windows (probe: end-of-file arrived with the direct child).
+        let mut cmd = Command::new("sh");
+        cmd.args([
+            "-c",
+            "sleep 20 >/dev/null & child=$!; \
+             (sleep 5; kill \"$child\" 2>/dev/null) </dev/null >/dev/null 2>&1 & \
+             echo server failed >&2; exit 7",
+        ]);
         let out = run_with_timeout(&mut cmd, Duration::from_secs(10)).expect("the shell spawns");
         assert!(out.timed_out);
         assert!(out.pipe_held);
@@ -2973,14 +2945,25 @@ mod tests {
                 .join(name);
             // Instrument the real startServer child, then stall the first
             // request so the watchdog runs with that child still registered.
+            // The probe line reports each kill's synchronous return value as
+            // it happens: a probe fired from a ChildProcess 'exit' event can
+            // never print, because the case's watchdog calls process.exit(9)
+            // right after the kills and the event loop never turns again
+            // (probed: the exit-event line never appeared on any run). A
+            // final WATCHDOG ends stdout so the case still reads as a
+            // watchdog cut to fired_watchdog's last-line check, and keeps
+            // the buffered probe line alive past process.exit on a Windows
+            // pipe, which otherwise discards writes still in flight.
             let source = std::fs::read_to_string(&case).expect("read case");
             let source = source
                 .replace("}, 50000).unref();", "}, 500).unref();")
                 .replace(
-                    "server.stdout.setEncoding(\"utf8\");",
+                    "for (const server of servers) server.kill();",
                     concat!(
-                        "server.stdout.setEncoding(\"utf8\");\n",
-                        "    server.once(\"exit\", () => console.log(\"probe server exited\"));"
+                        "for (const server of servers) {\n",
+                        "    console.log(\"probe server killed \" + server.kill());\n",
+                        "  }\n",
+                        "  console.log(\"WATCHDOG\");"
                     ),
                 )
                 .replace(
@@ -2998,7 +2981,7 @@ mod tests {
             assert!(fired_watchdog(&out.stdout), "{name}: {:?}", out.stdout);
             assert_eq!(out.code, 9, "{name}: the case watchdog fired");
             assert!(
-                out.stdout.contains("probe server exited"),
+                out.stdout.contains("probe server killed true"),
                 "{name}: the watchdog killed the tracked server: {:?}",
                 out.stdout
             );
@@ -3609,8 +3592,11 @@ mod tests {
         assert_eq!(verdict(&cut, &cut), Verdict::Watchdog);
         assert!(!differential_timed_out(&cut, &cut));
 
+        // The killed side is a harness kill: run_with_timeout never sets
+        // pipe_held on that path (the flag means a self-exited child's
+        // descendant held the pipe), and a code -2 side is always a timeout
+        // regardless of its output.
         let mut killed = captured("WATCHDOG\n", -2);
-        killed.pipe_held = true;
         killed.timed_out = true;
         assert!(
             differential_timed_out(&killed, &cut),
