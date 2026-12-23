@@ -1,7 +1,7 @@
 {
   "schema": "oam-conformance/1",
-  "commit": "527961c0",
-  "oamVersion": "oam 0.23.1",
+  "commit": "2532f2ce",
+  "oamVersion": "oam 0.29.0",
   "nodeVersion": "v26.13.1",
   "host": "windows-aarch64",
   "suites": {
@@ -1084,7 +1084,12 @@
         {
           "case": "384-harness-pins-a-deliberate-watchdog.mjs",
           "status": "watchdog",
-          "sides": "both"
+          "sides": "both",
+          "pipeHeld": null,
+          "exit": {
+            "oam": 9,
+            "node": 9
+          }
         },
         {
           "case": "385-child-exec-promisify-custom.mjs",
