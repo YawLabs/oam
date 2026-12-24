@@ -58,15 +58,11 @@ its own module ecosystem. Those are not goals here.
 
 ## vs Bun
 
-Every figure in this section comes from the committed run at commit `860413f3`
-(oam 0.27.0), release profile, host windows-aarch64, Snapdragon(R) X Elite - X1E80100 - Qualcomm(R) Oryon(TM) CPU, 32 GB,
+Every figure in this section comes from the committed run at commit `f94e5115`
+(oam 0.29.0), release profile, host windows-aarch64, Snapdragon(R) X Elite - X1E80100 - Qualcomm(R) Oryon(TM) CPU, 32 GB,
 against node v26.13.1 and bun 1.4.5. The benchmarks are a manual run that no gate or release script
 repeats, so these figures describe that tree and not necessarily the current
-release. That run was taken while the host was busy (the oam release build
-was rebuilt during it): every absolute figure is inflated against an idle box,
-spawn-bound rows roughly doubled for all three runtimes, so compare the ratios
-of the interleaved cases and re-measure on a quiet machine before quoting an
-absolute number. The run took the harness's full sample counts (the median of 20 runs
+release. The run took the harness's full sample counts (the median of 20 runs
 for `cold-start` and the three MCP rows, 15 for `url-parse`, `fs-read`,
 `json-parse` and `crypto-hash`, 10 for the two HTTP rows), but a gap of a few
 percent is still within what the raw samples spread over. The full table is in
@@ -78,26 +74,26 @@ and the `oam_sdk` column is the oam binary running the same
 
 Bun is faster than oam at several things and the benchmark table says so
 plainly — it wins six of the ten rows on the same hardware: `url-parse`
-(3.29ms against oam's 7.05ms), `http-throughput` (33.50ms against oam's 118.49ms),
-`http-keepalive-latency` (0.06ms against oam's 0.48ms; Node is at 0.21ms, so
-oam is far behind both runtimes on that row), `fs-read` (50.94ms against oam's
-56.73ms), `json-parse` (58.27ms against oam's 95.54ms) and `crypto-hash`
-(40.55ms against oam's 42.75ms). HTTP over loopback is
-still oam's weak spot in this run: `http-throughput` is 118.49ms against Node's
-119.29ms and Bun's 33.50ms, and `http-keepalive-latency` 0.48ms against Node's
-0.21ms and Bun's 0.06ms -- though both HTTP rows are far improved over the
+(2.04ms against oam's 4.86ms), `http-throughput` (16.24ms against oam's 91.80ms),
+`http-keepalive-latency` (0.05ms against oam's 0.40ms; Node is at 0.07ms, so
+oam is far behind both runtimes on that row), `fs-read` (24.46ms against oam's
+27.67ms), `json-parse` (40.61ms against oam's 59.41ms) and `crypto-hash`
+(28.18ms against oam's 29.69ms). HTTP over loopback is
+still oam's weak spot in this run: `http-throughput` is 91.80ms against Node's
+58.41ms and Bun's 16.24ms, and `http-keepalive-latency` 0.40ms against Node's
+0.07ms and Bun's 0.05ms -- though both HTTP rows are far improved over the
 older committed runs (251.62ms and 1.20ms at `089e2fe3`, 1886.79ms and 9.58ms
 at `077332c9`). If raw single-process throughput is what you are optimising,
 benchmark Bun.
 
 oam wins where the workload is **spawn-heavy and short-lived**, which is exactly
-the MCP sidecar shape: `mcp-cold-start` 71.66ms vs Bun's 191.66ms and Node's
-427.55ms; `mcp-idle-rss` 35.64MB vs Bun's 50.63MB and Node's 62.86MB;
-`mcp-first-call-latency` 0.40ms vs Bun's 3.10ms and Node's 2.50ms. oam also wins
-`cold-start` (41.31ms vs Bun's 77.32ms and Node's 152.88ms). The `oam_sdk` column
+the MCP sidecar shape: `mcp-cold-start` 30.99ms vs Bun's 77.21ms and Node's
+169.78ms; `mcp-idle-rss` 35.59MB vs Bun's 49.37MB and Node's 62.62MB;
+`mcp-first-call-latency` 0.17ms vs Bun's 1.43ms and Node's 1.22ms. oam also wins
+`cold-start` (26.10ms vs Bun's 44.33ms and Node's 63.31ms). The `oam_sdk` column
 shows what part of the MCP
 win is the runtime and what part is the built-in `oam:mcp` module: oam_sdk is
-239.88ms on `mcp-cold-start`, 56.47MB on `mcp-idle-rss` and 3.42ms on
+103.90ms on `mcp-cold-start`, 56.30MB on `mcp-idle-rss` and 1.55ms on
 `mcp-first-call-latency` -- between node and bun, not ahead of them. A broker
 that starts a dozen sidecars pays those costs a dozen times.
 
