@@ -526,3 +526,174 @@ fn a_final_error_after_a_transient_one_returns_immediately() {
     assert_eq!(requests[0].status, 500, "the first request hit the fault");
     assert_eq!(requests[1].status, 401, "the retry hit the token check");
 }
+
+/// The ETag cache: with a cache dir supplied, the first fetch stores the
+/// packument with the validator the registry sent; the second fetch sends
+/// `If-None-Match` and gets a `304 Not Modified` -- the stored document is
+/// returned without a body. The fake registry only answers 304 when the
+/// `ETag` behaviour is on, so a 304 in the log is proof the validator
+/// round-tripped.
+#[test]
+fn a_cached_packument_revalidates_with_if_none_match_and_a_304() {
+    let fake = FakeRegistry::start_with(universe(), Behaviors::new().etag(Route::Packuments))
+        .expect("start the registry");
+    let cache_dir = std::env::temp_dir().join(format!(
+        "oam-etag-cache-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let registry = Registry::new(Some(&fake.url()), client())
+        .expect("a registry")
+        .with_cache_dir(Some(cache_dir.clone()));
+    let rt = runtime();
+
+    let first = registry
+        .packument(&rt, "left-pad", 0)
+        .expect("the first fetch");
+    let after_first = fake.requests_matching(&Route::Packuments);
+    assert_eq!(after_first.len(), 1, "one fresh request");
+    assert_eq!(after_first[0].status, 200, "the first response is a body");
+    assert!(
+        after_first[0].if_none_match().is_none(),
+        "the first request carries no validator"
+    );
+
+    let second = registry
+        .packument(&rt, "left-pad", 0)
+        .expect("the revalidated fetch");
+    assert_eq!(second, first, "304 serves the stored packument");
+    let after_second = fake.requests_matching(&Route::Packuments);
+    assert_eq!(after_second.len(), 2, "the second fetch still asked");
+    assert!(
+        after_second[1].if_none_match().is_some(),
+        "the second request revalidated with If-None-Match"
+    );
+    assert_eq!(
+        after_second[1].status, 304,
+        "the registry answered Not Modified"
+    );
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+/// A registry whose packument changes invalidates the cache: the revalidation
+/// `If-None-Match` no longer matches, the registry answers a fresh `200`, and
+/// the new document is returned and re-stored under its new validator.
+#[test]
+fn a_changed_packument_replaces_the_cached_document() {
+    let fake = FakeRegistry::start_with(universe(), Behaviors::new().etag(Route::Packuments))
+        .expect("start the registry");
+    let cache_dir = std::env::temp_dir().join(format!(
+        "oam-etag-cache-change-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let registry = Registry::new(Some(&fake.url()), client())
+        .expect("a registry")
+        .with_cache_dir(Some(cache_dir.clone()));
+    let rt = runtime();
+
+    let before = registry.packument(&rt, "left-pad", 0).expect("first");
+    // Publish a new version: the packument body (and so its ETag) changes.
+    fake.publish(
+        "left-pad",
+        PackageVersion::new("1.4.0")
+            .license("WTFPL")
+            .file("index.js", "3"),
+    )
+    .expect("publish");
+    let after = registry.packument(&rt, "left-pad", 0).expect("second");
+
+    assert_ne!(before, after, "the changed packument is returned");
+    assert!(
+        after.get("versions").and_then(|v| v.get("1.4.0")).is_some(),
+        "the new version is in the re-fetched document"
+    );
+    let requests = fake.requests_matching(&Route::Packuments);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].status, 200, "the changed document is a body");
+    assert!(
+        requests[1].if_none_match().is_some(),
+        "the old validator was offered"
+    );
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+/// A registry with a credential is never cached on disk: a cache dir supplied
+/// to a credentialed registry is ignored, so a token's documents cannot land
+/// in a shared anonymous cache entry.
+#[test]
+fn a_credentialed_registry_does_not_use_the_packument_cache() {
+    let fake = FakeRegistry::start_with(
+        universe(),
+        Behaviors::new()
+            .etag(Route::Packuments)
+            .require_token(Route::Packuments, "s3cret"),
+    )
+    .expect("start the registry");
+    let cache_dir = std::env::temp_dir().join(format!(
+        "oam-etag-cache-cred-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let npmrc = oam_pkg::npmrc::Npmrc::parse(
+        &format!(
+            "//{}/:_authToken=s3cret\n",
+            fake.url().trim_start_matches("http://")
+        ),
+        &|_| None,
+    )
+    .expect("parse npmrc");
+    let registry = Registry::new(Some(&fake.url()), client())
+        .expect("a registry")
+        .with_credential(npmrc.credential_for(&fake.url()))
+        .with_cache_dir(Some(cache_dir.clone()));
+    assert!(
+        registry.has_credential(),
+        "the token is scoped to the registry"
+    );
+    let rt = runtime();
+
+    registry.packument(&rt, "left-pad", 0).expect("first");
+    registry.packument(&rt, "left-pad", 0).expect("second");
+    let requests = fake.requests_matching(&Route::Packuments);
+    assert_eq!(requests.len(), 2, "two fresh requests");
+    assert!(
+        requests.iter().all(|r| r.status == 200),
+        "no 304: the credentialed registry never revalidates from disk"
+    );
+    assert!(
+        !cache_dir.exists()
+            || std::fs::read_dir(&cache_dir)
+                .ok()
+                .map(|mut d| d.next().is_none())
+                .unwrap_or(true),
+        "no entry was written: {:?}",
+        std::fs::read_dir(&cache_dir).ok().map(|d| d.count())
+    );
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+/// With no cache dir the registry behaves exactly as before: every call is a
+/// fresh request with no validator.
+#[test]
+fn a_registry_without_a_cache_dir_fetches_fresh_every_time() {
+    let fake = FakeRegistry::start_with(universe(), Behaviors::new().etag(Route::Packuments))
+        .expect("start the registry");
+    let registry = Registry::new(Some(&fake.url()), client()).expect("a registry");
+    let rt = runtime();
+    registry.packument(&rt, "left-pad", 0).expect("first");
+    registry.packument(&rt, "left-pad", 0).expect("second");
+    let requests = fake.requests_matching(&Route::Packuments);
+    assert_eq!(requests.len(), 2);
+    assert!(requests.iter().all(|r| r.if_none_match().is_none()));
+    assert!(requests.iter().all(|r| r.status == 200));
+}

@@ -30,7 +30,11 @@
 //!
 //! * [`registry`] -- fetching a packument over HTTP and decoding it. The one
 //!   part of this crate that does network I/O, and it does no more than that:
-//!   it is handed a client, it fetches, it parses.
+//!   it is handed a client, it fetches, it parses -- revalidating against
+//!   [`packument_cache`] with `If-None-Match` when a cache dir is supplied.
+//! * [`packument_cache`] -- the ETag packument disk cache: a packument a
+//!   registry already served, kept with its validator so a later run gets a
+//!   `304 Not Modified` instead of the body.
 //! * [`npmrc`] -- where the registry is and what credential to send it: an
 //!   owned subset of npm's `.npmrc` (a project file over a user file,
 //!   `${VAR}` expansion, `@scope:registry`, and tokens scoped to a URL prefix
@@ -90,6 +94,7 @@ pub mod json;
 pub mod lockdoc;
 pub mod manifest;
 pub mod npmrc;
+pub mod packument_cache;
 pub mod pick;
 pub mod plan;
 pub mod registry;

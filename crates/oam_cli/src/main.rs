@@ -3184,7 +3184,22 @@ fn build_registry(
     // Resolve the credential against the registry's OWN base, which is the
     // whole point: a token scoped to another host must not be sent here.
     let credential = npmrc.credential_for(registry.base());
-    Ok(registry.with_credential(credential))
+    // The ETag packument cache sits beside the tarball cache. It is a pure
+    // accelerator: a registry with a credential never uses it, and every
+    // filesystem failure is a silent miss (see oam_pkg::packument_cache).
+    let packument_dir = oam_pkg::packument_cache::active_dir(packument_cache_dir());
+    Ok(registry
+        .with_credential(credential)
+        .with_cache_dir(packument_dir))
+}
+
+/// The packument cache directory: `<cache dir>/packuments` beside the
+/// tarball cache, derived the same way (`oam_loader::tarball_cache::dir`'s
+/// parent rule: the transpile subdir's parent is the cache root). `None` when
+/// no safe cache root could be established.
+fn packument_cache_dir() -> Option<std::path::PathBuf> {
+    let transpile = oam_loader::transpile_cache::dir()?;
+    Some(transpile.parent()?.join("packuments"))
 }
 
 /// Drains the layered `.npmrc`'s ignored keys to stderr as OAM-PKG0023: a
@@ -7248,6 +7263,12 @@ fn cache_command(action: &CacheAction, json: bool) -> ExitCode {
             // integrity. Reported beside the bytecode one so `oam cache info`
             // answers "how much is oam keeping on disk" in one place.
             let tarballs = oam_loader::tarball_cache::stats();
+            // The ETag packument cache (`<cache dir>/packuments`) beside it:
+            // cached packuments revalidated with `If-None-Match`.
+            let packuments_dir = packument_cache_dir();
+            let packuments = packuments_dir
+                .as_deref()
+                .and_then(oam_pkg::packument_cache::stats);
             if json {
                 let mut out = serde_json::json!({
                     "path": stats.path.to_string_lossy(),
@@ -7257,6 +7278,16 @@ fn cache_command(action: &CacheAction, json: bool) -> ExitCode {
                 if let Some((entries, bytes)) = tarballs {
                     out["tarballs"] = serde_json::json!({
                         "path": oam_loader::tarball_cache::dir()
+                            .map(|d| d.to_string_lossy().into_owned())
+                            .unwrap_or_default(),
+                        "entries": entries,
+                        "bytes": bytes,
+                    });
+                }
+                if let Some((entries, bytes)) = packuments {
+                    out["packuments"] = serde_json::json!({
+                        "path": packuments_dir
+                            .as_ref()
                             .map(|d| d.to_string_lossy().into_owned())
                             .unwrap_or_default(),
                         "entries": entries,
@@ -7274,6 +7305,17 @@ fn cache_command(action: &CacheAction, json: bool) -> ExitCode {
                         entries,
                         bytes,
                         oam_loader::tarball_cache::dir()
+                            .map(|d| d.display().to_string())
+                            .unwrap_or_default()
+                    );
+                }
+                if let Some((entries, bytes)) = packuments {
+                    println!(
+                        "packuments: {} entries, {} bytes ({})",
+                        entries,
+                        bytes,
+                        packuments_dir
+                            .as_ref()
                             .map(|d| d.display().to_string())
                             .unwrap_or_default()
                     );
@@ -7310,6 +7352,19 @@ fn cache_command(action: &CacheAction, json: bool) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             };
+            // And the packument cache: a cached packument is only ever served
+            // after a `304` revalidation, so removing it just costs a body
+            // download on the next run.
+            let packuments = match packument_cache_dir() {
+                Some(dir) => match oam_pkg::packument_cache::clean(&dir) {
+                    Ok(removed) => removed,
+                    Err(e) => {
+                        eprintln!("oam cache: could not remove {}: {e}", dir.display());
+                        return ExitCode::FAILURE;
+                    }
+                },
+                None => None,
+            };
             if json {
                 let mut removed = serde_json::json!({ "removed": path.to_string_lossy() });
                 if let Some(dir) = &transpile {
@@ -7318,6 +7373,9 @@ fn cache_command(action: &CacheAction, json: bool) -> ExitCode {
                 if let Some(dir) = &tarballs {
                     removed["removed_tarballs"] = serde_json::json!(dir.to_string_lossy());
                 }
+                if let Some(dir) = &packuments {
+                    removed["removed_packuments"] = serde_json::json!(dir.to_string_lossy());
+                }
                 println!("{removed}");
             } else {
                 eprintln!("oam cache: removed {}", path.display());
@@ -7325,6 +7383,9 @@ fn cache_command(action: &CacheAction, json: bool) -> ExitCode {
                     eprintln!("oam cache: removed {}", dir.display());
                 }
                 if let Some(dir) = &tarballs {
+                    eprintln!("oam cache: removed {}", dir.display());
+                }
+                if let Some(dir) = &packuments {
                     eprintln!("oam cache: removed {}", dir.display());
                 }
             }

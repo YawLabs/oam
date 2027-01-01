@@ -33,6 +33,8 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
   `--frozen-lockfile` the user did not type), and a frozen run in a directory without a
   lockfile is refused with OAM-PKG0019 even when there is no package.json.
 
+- **ETag packument disk cache (`oam install` / `add` / `update`).** A packument a registry already served is kept under `<cache dir>/packuments`, keyed by registry + package + Accept variant, with the `ETag` the registry sent; the next run sends `If-None-Match` and a `304 Not Modified` serves the stored document without a body (a changed document replaces it). A registry with a credential is never cached on disk. `OAM_PACKUMENT_CACHE=0|off|false|no` turns it off; `oam cache info` reports it and `oam cache clean` removes it. Every filesystem failure is a silent miss, so the cache is a pure accelerator.
+
 ### Changed
 
 - **`oam install` / `oam update` reuse a pinned lockfile package without asking the registry
