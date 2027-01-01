@@ -615,14 +615,61 @@ impl RootManifest {
     }
 }
 
+/// One lockfile version the resolver may reuse instead of re-picking it.
+///
+/// A pin built from a lockfile entry carries the manifest rebuilt from that
+/// entry ([`Pin::manifest`]), which is all [`node_from_manifest`] and
+/// `load_edges` read: a satisfying pin is then reused with NO packument
+/// fetch. A bare `name@version` pin has no manifest; reusing it still asks
+/// the source for the packument, because the registry's `versions[version]`
+/// is where the manifest comes from.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pin {
+    /// The package name.
+    pub name: String,
+    /// The pinned version, as the lockfile spells it.
+    pub version: String,
+    /// The manifest rebuilt from the lockfile entry, when its fields were
+    /// enough to rebuild one (a registry entry with `resolved`). `None` for a
+    /// bare pin.
+    pub manifest: Option<Value>,
+}
+
+impl Pin {
+    /// A bare `name@version` pin with no manifest: the resolver fetches the
+    /// packument to reuse it.
+    pub fn new(name: impl Into<String>, version: impl Into<String>) -> Pin {
+        Pin {
+            name: name.into(),
+            version: version.into(),
+            manifest: None,
+        }
+    }
+
+    /// A pin that carries the manifest rebuilt from its lockfile entry.
+    pub fn with_manifest(
+        name: impl Into<String>,
+        version: impl Into<String>,
+        manifest: Value,
+    ) -> Pin {
+        Pin {
+            name: name.into(),
+            version: version.into(),
+            manifest: Some(manifest),
+        }
+    }
+}
+
 /// Resolves `root`'s dependencies into a hoisted tree.
 ///
 /// The tree starts empty (the root only) and is grown: each dependency edge
 /// that nothing satisfies gets a node placed at the shallowest legal spot, and
-/// that node's own dependencies are then resolved. `existing` supplies nodes
-/// the caller already knows about -- the entries of a lockfile being updated --
-/// so a version already pinned in the tree is reused rather than re-picked,
-/// which is what keeps `oam add` from churning the whole lockfile.
+/// that node's own dependencies are then resolved. `existing` supplies the
+/// lockfile pins the caller already knows about, so a version already pinned
+/// in the tree is reused rather than re-picked, which is what keeps `oam add`
+/// from churning the whole lockfile -- and when a pin carries the manifest
+/// rebuilt from its lockfile entry, the registry is not asked about that
+/// package at all.
 ///
 /// `explicit` names the dependencies the user asked for by name (`oam add
 /// foo`). npm calls this `explicitRequest`, and it is what decides `REPLACE`
@@ -642,7 +689,7 @@ pub fn resolve(
     root: &RootManifest,
     source: &mut dyn ManifestSource,
     env: &EngineEnv,
-    existing: &[(String, String)],
+    existing: &[Pin],
     explicit: &[String],
 ) -> Result<Tree, ResolveError> {
     let mut resolver = Resolver {
@@ -665,9 +712,9 @@ pub fn resolve(
         },
         source,
         env: env.clone(),
-        // The lockfile's pins, keyed `name@version`, so a satisfying pin is
-        // reused instead of re-picked.
-        existing: existing.iter().cloned().collect(),
+        // The lockfile's pins, so a satisfying pin is reused instead of
+        // re-picked (and, with a manifest, without a packument fetch).
+        existing: existing.to_vec(),
         // The names the user asked for, which decide REPLACE over KEEP.
         explicit: explicit.iter().cloned().collect(),
         // Nothing given up on yet.
@@ -690,8 +737,8 @@ struct Resolver<'a> {
     tree: Tree,
     source: &'a mut dyn ManifestSource,
     env: EngineEnv,
-    /// `name@version` pairs the caller already pinned.
-    existing: BTreeSet<(String, String)>,
+    /// The lockfile pins the caller supplied.
+    existing: Vec<Pin>,
     /// The dependency names the user asked for by name (`oam add foo`), which
     /// is npm's `explicitRequest`.
     explicit: BTreeSet<String>,
@@ -1223,11 +1270,9 @@ impl Resolver<'_> {
         Ok((Some(index), true))
     }
 
-    /// The node that satisfies `edge`: an existing satisfying node, a pinned
-    /// lockfile version, else a freshly picked one.
+    /// The node that satisfies `edge`: a pinned lockfile version, else a
+    /// freshly picked one.
     fn node_for_edge(&mut self, edge: &Edge) -> Result<Node, ResolveError> {
-        let packument = self.source.packument(&edge.name)?;
-
         // A version the caller already pinned and that still satisfies is
         // reused, so an update does not churn versions it did not have to.
         //
@@ -1238,28 +1283,50 @@ impl Resolver<'_> {
         // `can_place`'s REPLACE would then swap the pin for itself. The same
         // root-only scope as `place` applies, so a transitive edge on the
         // same name still keeps its pin.
+        //
+        // The pin check runs BEFORE any packument fetch. A pin rebuilt from
+        // its lockfile entry carries the manifest ([`Pin::manifest`]), so a
+        // satisfying one answers the edge with no request at all; only a bare
+        // pin (or no satisfying pin) asks the source, because the manifest of
+        // a bare pin is the packument's `versions[version]`.
         let explicit = self.tree.nodes[edge.from].is_root && self.explicit.contains(&edge.name);
+        let mut bare: Vec<&str> = Vec::new();
         if !explicit && let Some(range) = &edge.range {
             // The newest satisfying pin wins, by semver precedence rather
             // than by text: `"1.30.0"` sorts before `"1.3.0"` as text but is
             // the higher version. The raw pin text is kept for the manifest
             // lookup, because that is the key the packument spells.
-            let mut pins: Vec<(&String, Version)> = self
+            let mut pins: Vec<&Pin> = self
                 .existing
                 .iter()
-                .filter(|(name, _)| name == &edge.name)
-                .filter_map(|(_, version)| Version::parse_loose(version).ok().map(|p| (version, p)))
+                .filter(|pin| pin.name == edge.name)
+                .filter(|pin| Version::parse_loose(&pin.version).is_ok())
                 .collect();
-            pins.sort_by(|a, b| b.1.compare(&a.1).then_with(|| b.0.cmp(a.0)));
-            for (version, parsed) in pins {
-                if range.satisfied_by(&parsed)
-                    && let Some(manifest) = packument
-                        .get("versions")
-                        .and_then(Value::as_object)
-                        .and_then(|versions| versions.get(version))
-                {
-                    return Ok(node_from_manifest(&edge.name, version, manifest));
+            pins.sort_by(|a, b| {
+                let va = Version::parse_loose(&a.version).expect("filtered on parse");
+                let vb = Version::parse_loose(&b.version).expect("filtered on parse");
+                vb.compare(&va).then_with(|| a.version.cmp(&b.version))
+            });
+            for pin in pins {
+                let parsed = Version::parse_loose(&pin.version).expect("filtered on parse");
+                if !range.satisfied_by(&parsed) {
+                    continue;
                 }
+                if let Some(manifest) = &pin.manifest {
+                    return Ok(node_from_manifest(&edge.name, &pin.version, manifest));
+                }
+                bare.push(&pin.version);
+            }
+        }
+
+        let packument = self.source.packument(&edge.name)?;
+        for version in bare {
+            if let Some(manifest) = packument
+                .get("versions")
+                .and_then(Value::as_object)
+                .and_then(|versions| versions.get(version))
+            {
+                return Ok(node_from_manifest(&edge.name, version, manifest));
             }
         }
 
@@ -1734,7 +1801,7 @@ mod tests {
             &root(&[("ms", "^2.1.0")]),
             &mut src,
             &EngineEnv::none(),
-            &[("ms".to_owned(), "2.1.0".to_owned())],
+            &[Pin::new("ms", "2.1.0")],
             &[],
         )
         .unwrap();
@@ -1753,7 +1820,7 @@ mod tests {
             &root(&[("ms", "^2.0.0")]),
             &mut src,
             &EngineEnv::none(),
-            &[("ms".to_owned(), "1.0.0".to_owned())],
+            &[Pin::new("ms", "1.0.0")],
             &[],
         )
         .unwrap();
@@ -1798,10 +1865,7 @@ mod tests {
             &root(&[("ms", "^1.0.0")]),
             &mut src,
             &EngineEnv::none(),
-            &[
-                ("ms".to_owned(), "1.3.0".to_owned()),
-                ("ms".to_owned(), "1.30.0".to_owned()),
-            ],
+            &[Pin::new("ms", "1.3.0"), Pin::new("ms", "1.30.0")],
             &[],
         )
         .unwrap();
@@ -1810,6 +1874,150 @@ mod tests {
             "1.30.0",
             "the higher semver pin is reused"
         );
+    }
+
+    /// A pin carrying the manifest rebuilt from its lockfile entry satisfies
+    /// the edge WITHOUT a packument request: the source never even holds the
+    /// package, so a fetch would fail the resolve.
+    #[test]
+    fn a_manifest_pin_is_reused_without_a_packument_fetch() {
+        let mut inner = MapSource::new();
+        inner.publish("ms", &[("2.1.3", &[])]);
+        let mut src = RecordingSource::new(inner);
+        let pin = Pin::with_manifest(
+            "ms",
+            "2.1.0",
+            json!({
+                "name": "ms",
+                "version": "2.1.0",
+                "dist": {
+                    "tarball": "https://registry.example.test/ms/-/ms-2.1.0.tgz",
+                    "integrity": "sha512-ms210"
+                }
+            }),
+        );
+        let tree = resolve(
+            &root(&[("ms", "^2.1.0")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[pin],
+            &[],
+        )
+        .unwrap();
+        let index = tree
+            .at_key("node_modules/ms")
+            .expect("ms placed from its pin");
+        assert_eq!(tree.nodes[index].version.normalized(), "2.1.0");
+        assert_eq!(
+            tree.nodes[index].resolved.as_deref(),
+            Some("https://registry.example.test/ms/-/ms-2.1.0.tgz"),
+            "dist.tarball comes from the rebuilt manifest"
+        );
+        assert_eq!(tree.nodes[index].integrity.as_deref(), Some("sha512-ms210"));
+        assert!(
+            src.requests.is_empty(),
+            "the pinned package was never fetched: {:?}",
+            src.requests
+        );
+    }
+
+    /// A reused manifest pin's own dependencies are loaded from the manifest
+    /// and resolved normally (the pin only short-circuits the pinned package's
+    /// packument).
+    #[test]
+    fn a_manifest_pin_loads_its_edges_and_resolves_them() {
+        let mut src = source(&[("c", &[("1.0.0", &[])])]);
+        let pin = Pin::with_manifest(
+            "a",
+            "1.0.0",
+            json!({
+                "name": "a",
+                "version": "1.0.0",
+                "dependencies": { "c": "^1.0.0" },
+                "dist": {
+                    "tarball": "https://registry.example.test/a/-/a-1.0.0.tgz",
+                    "integrity": "sha512-a100"
+                }
+            }),
+        );
+        let tree = resolve(
+            &root(&[("a", "^1.0.0")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[pin],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(
+            keys(&tree),
+            ["", "node_modules/a", "node_modules/c"],
+            "the pin's dependency edge placed c"
+        );
+        assert_eq!(
+            tree.nodes[tree.at_key("node_modules/c").unwrap()]
+                .version
+                .normalized(),
+            "1.0.0"
+        );
+    }
+
+    /// An explicit request ignores a manifest pin (the user named the
+    /// package, so it gets a fresh pick and the registry IS asked).
+    #[test]
+    fn an_explicit_request_ignores_a_manifest_pin() {
+        let mut src = RecordingSource::new(source(&[("ms", &[("2.1.0", &[]), ("2.1.3", &[])])]));
+        let pin = Pin::with_manifest(
+            "ms",
+            "2.1.0",
+            json!({
+                "name": "ms",
+                "version": "2.1.0",
+                "dist": {
+                    "tarball": "https://registry.example.test/ms/-/ms-2.1.0.tgz",
+                    "integrity": "sha512-ms210"
+                }
+            }),
+        );
+        let tree = resolve(
+            &root(&[("ms", "^2.1.0")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[pin],
+            &["ms".to_owned()],
+        )
+        .unwrap();
+        let index = tree.at_key("node_modules/ms").expect("ms placed");
+        assert_eq!(tree.nodes[index].version.normalized(), "2.1.3");
+        assert_eq!(src.requests, ["ms"], "the explicit request fetched");
+    }
+
+    /// A manifest pin that no longer satisfies the range is ignored and the
+    /// registry picks the best match, exactly as a bare pin behaves.
+    #[test]
+    fn a_manifest_pin_outside_the_range_is_not_reused() {
+        let mut src = RecordingSource::new(source(&[("ms", &[("1.0.0", &[]), ("2.1.3", &[])])]));
+        let pin = Pin::with_manifest(
+            "ms",
+            "1.0.0",
+            json!({
+                "name": "ms",
+                "version": "1.0.0",
+                "dist": {
+                    "tarball": "https://registry.example.test/ms/-/ms-1.0.0.tgz",
+                    "integrity": "sha512-ms100"
+                }
+            }),
+        );
+        let tree = resolve(
+            &root(&[("ms", "^2.0.0")]),
+            &mut src,
+            &EngineEnv::none(),
+            &[pin],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(tree.nodes[1].version.normalized(), "2.1.3");
+        assert_eq!(src.requests, ["ms"], "the registry answered the pick");
     }
 
     /// A transitive dependency is resolved with its `dist`, so the entry
@@ -2038,7 +2246,7 @@ mod tests {
             },
             source: &mut src,
             env: EngineEnv::none(),
-            existing: BTreeSet::new(),
+            existing: Vec::new(),
             explicit: BTreeSet::new(),
             given_up: BTreeSet::new(),
             skipped: Vec::new(),
@@ -2282,7 +2490,7 @@ mod tests {
 
         // Pinned at 2.1.0, which satisfies ^2.1.0 -- so a non-explicit run
         // keeps the pin (proved by the sibling test).
-        let pinned = [("ms".to_owned(), "2.1.0".to_owned())];
+        let pinned = [Pin::new("ms", "2.1.0")];
 
         // Explicitly asked for: the pin is replaced by a fresh pick (2.1.3),
         // because the user named it.
@@ -2317,7 +2525,7 @@ mod tests {
             &root(&[("a", "^1.0.0")]),
             &mut src,
             &EngineEnv::none(),
-            &[("c".to_owned(), "1.0.0".to_owned())],
+            &[Pin::new("c", "1.0.0")],
             &["a".to_owned()],
         )
         .unwrap();

@@ -53,8 +53,18 @@ probe deltas, **assumed** = neither.
   (`oam ci` never mentions `--frozen-lockfile`); a frozen run in a directory
   with no lockfile reports OAM-PKG0019 even without a package.json. Three
   subcommand lists updated; drift + parse + ci e2e tests pass.
+- **P5 (part) -- a lockfile pin skips its packument fetch** (2027-01-01):
+  `plan::lockfile_pins` now returns `resolve::Pin`s that, for a complete
+  registry entry (`resolved` + `integrity`), carry the manifest rebuilt from
+  the entry (its `dist` plus the manifest fields npm copies into a lockfile
+  entry). `Resolver::node_for_edge` consults the pins BEFORE calling the
+  source, so a satisfying pin with a manifest answers the edge with zero
+  packument requests; a bare pin (no manifest, or a link entry) still asks the
+  registry, and an explicit request (`oam add foo`) still re-picks. Unit tests
+  in `plan.rs`/`resolve.rs`, live-registry request-count tests, and an e2e
+  that asserts the pinned package's packument route is never hit.
 - **Still open**: P4 (lazy `CoreRuntime`, lazy op binding), P5's other items
-  (ETag packument cache, skip packument fetch on a pin, workspaces, nested
+  (ETag packument cache, workspaces, nested
   `.bin`, proxy), and D5 (V8 build flags). The P1/P2/P3 exit-gate numbers on
   the bench box have NOT been re-measured yet -- they were verified by
   unit/e2e tests and local debug-build probes only.
@@ -110,8 +120,9 @@ Each decision is a yes/no with a default recommendation and the evidence.
 - **D4 -- oam_pkg perf set.** Default: yes, after the install benchmark row
   exists. Bounded-concurrent tarball fetch (`install.rs:639`, currently one
   `block_on` per package, current-thread runtime at `:517`); ETag packument
-  disk cache (`registry.rs:37`); check the existing pin before fetching a
-  packument (`resolve.rs:1229` vs `:1242`); drop the redundant second SRI hash
+  disk cache (`registry.rs:37`); [done: a lockfile pin with a rebuilt
+  manifest is reused before any packument fetch, see the status section];
+  drop the redundant second SRI hash
   on cache hits (`install.rs:1179`); extract files from a streamed file and
   link from the tarball cache instead of copy (`install.rs:1509`). Measured
   locally: fetch loop is strictly serial; tarball cache is wired but re-hashes.

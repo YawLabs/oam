@@ -40530,6 +40530,91 @@ fn update_dry_run_on_an_empty_project_writes_nothing() {
     );
 }
 
+/// A package the lockfile already pins is reused from its entry's rebuilt
+/// manifest: resolving a drifted install (a new dependency added to
+/// package.json) writes the new package and re-pins the existing one with NO
+/// packument request for the pinned package. Both packages are published on
+/// the fake registry so the tarball downloads succeed; the assertion is on
+/// the packument route only.
+#[test]
+fn install_reuses_a_pinned_package_without_fetching_its_packument() {
+    use oam_test_registry::{PackageVersion, Registry as FakeRegistry, Universe};
+    let mut universe = Universe::new();
+    universe
+        .publish(
+            "newdep",
+            PackageVersion::new("1.0.0").file("index.js", "module.exports = 1;\n"),
+        )
+        .unwrap();
+    universe
+        .publish(
+            "pinned",
+            PackageVersion::new("1.0.0").file("index.js", "module.exports = 2;\n"),
+        )
+        .unwrap();
+    let fake = FakeRegistry::start(universe).expect("start the fake registry");
+
+    let manifest = write_temp(
+        "install-pin-reuse/package.json",
+        r#"{"name":"install-pin-reuse","version":"1.0.0",
+            "dependencies":{"newdep":"^1.0.0","pinned":"^1.0.0"}}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    let pinned_resolved = fake.tarball_url("pinned", "1.0.0");
+    let pinned_integrity = fake.integrity("pinned", "1.0.0").expect("pinned integrity");
+    // The lockfile does not record `newdep` in its root (stale) and pins
+    // `pinned` at 1.0.0 with a complete entry.
+    std::fs::write(
+        dir.join("package-lock.json"),
+        format!(
+            r#"{{
+  "name": "install-pin-reuse",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {{
+    "": {{
+      "name": "install-pin-reuse",
+      "version": "1.0.0",
+      "dependencies": {{ "pinned": "^1.0.0" }}
+    }},
+    "node_modules/pinned": {{
+      "version": "1.0.0",
+      "resolved": "{pinned_resolved}",
+      "integrity": "{pinned_integrity}"
+    }}
+  }}
+}}"#
+        ),
+    )
+    .unwrap();
+
+    let registry_url = fake.url();
+    let mut cmd = oam_command(&["install", "--registry", &registry_url]);
+    cmd.current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"));
+    let out = bounded_output(&mut cmd);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "a drifted install reuses the pin without a packument fetch: {stderr}"
+    );
+    let lock = std::fs::read_to_string(dir.join("package-lock.json")).expect("a lockfile");
+    assert!(
+        lock.contains("node_modules/newdep") && lock.contains("node_modules/pinned"),
+        "both packages are recorded: {lock}"
+    );
+    assert_eq!(
+        fake.packument_fetches("pinned"),
+        0,
+        "the pinned package's packument was never requested"
+    );
+    assert_eq!(
+        fake.packument_fetches("newdep"),
+        1,
+        "the new package was fetched once"
+    );
+}
+
 /// A valid v3 lockfile with no deps should succeed with 0 packages.
 #[test]
 fn install_parses_empty_lockfile_v3() {
