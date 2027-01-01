@@ -186,6 +186,28 @@ enum Command {
         #[arg(long)]
         registry: Option<String>,
     },
+    /// Install exactly the committed lockfile (npm ci): always
+    /// `--frozen-lockfile` -- the lockfile must exist and match package.json,
+    /// never resolved or rewritten. An alias for `oam install
+    /// --frozen-lockfile` with nothing to pass.
+    Ci {
+        /// Pre-compile TypeScript files in installed packages to .js at install
+        /// time. Cached under node_modules/.oam/precompile/ for faster first run.
+        #[arg(long, default_value = "false")]
+        precompile: bool,
+        /// Allow lifecycle scripts for these packages FOR THIS INSTALL ONLY,
+        /// as a comma-separated list of package names (`esbuild`, `@scope/pkg`).
+        /// Unioned with the trust list; no trust file is written. Repeatable.
+        #[arg(long, value_name = "PKG[,PKG...]", value_delimiter = ',', action = clap::ArgAction::Append)]
+        allow_scripts: Vec<String>,
+        /// Fail the install when any package's lifecycle scripts are skipped
+        /// (every OAM-PKG0007), instead of warning and exiting 0.
+        #[arg(long)]
+        strict_scripts: bool,
+        /// Use this registry instead of the default, when resolving.
+        #[arg(long)]
+        registry: Option<String>,
+    },
     /// Remove packages from package.json and the lockfile (npm uninstall).
     ///
     /// Drops each name from every dependency section of package.json and from
@@ -1828,6 +1850,19 @@ fn dispatch(cli: Cli) -> ExitCode {
             registry,
         } => install_command(
             *frozen_lockfile,
+            *precompile,
+            allow_scripts,
+            *strict_scripts,
+            registry.as_deref(),
+            cli.json,
+        ),
+        Command::Ci {
+            precompile,
+            allow_scripts,
+            strict_scripts,
+            registry,
+        } => install_command(
+            true,
             *precompile,
             allow_scripts,
             *strict_scripts,
@@ -5769,6 +5804,7 @@ const SUBCOMMANDS: &[&str] = &[
     "mcp",
     "serve",
     "install",
+    "ci",
     "remove",
     "add",
     "trust",
@@ -7874,6 +7910,38 @@ mod tests {
                 "js OAM_SUBCOMMANDS lists '{name}' which is not an oam subcommand: a \
                  script file named that would stop being rewritten to `run`"
             );
+        }
+    }
+
+    /// `oam ci` parses as its own subcommand (not a clap alias of `install`,
+    /// which would leave `frozen_lockfile` false), and takes the frozen
+    /// install's flags.
+    #[test]
+    fn ci_is_a_subcommand_that_means_frozen_install() {
+        use clap::Parser as _;
+        let cli = super::Cli::try_parse_from(["oam", "ci"]).expect("oam ci parses");
+        match cli.command {
+            Some(super::Command::Ci { .. }) => {}
+            _ => panic!("oam ci must parse as Command::Ci"),
+        }
+        let cli = super::Cli::try_parse_from([
+            "oam",
+            "ci",
+            "--precompile",
+            "--registry",
+            "https://r.test",
+        ])
+        .expect("ci takes the install flags");
+        match cli.command {
+            Some(super::Command::Ci {
+                precompile,
+                registry,
+                ..
+            }) => {
+                assert!(precompile);
+                assert_eq!(registry.as_deref(), Some("https://r.test"));
+            }
+            _ => panic!("oam ci with flags must parse as Command::Ci"),
         }
     }
 
