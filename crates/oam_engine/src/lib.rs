@@ -883,6 +883,13 @@ impl JsRuntime {
         worker_env: Option<worker::WorkerEnv>,
     ) -> Self {
         init_platform();
+        // NODE_EXTRA_CA_CERTS is read once per process at boot, as node does
+        // in its crypto initialisation: the warning for a bundle that will
+        // not load prints before any script runs, even one that never uses
+        // TLS. CoreRuntime::new() (built lazily on the first core-runtime op)
+        // calls this too, for embedders that construct one directly; the
+        // OnceLock makes it one env lookup and one read per process.
+        oam_core::tls::extra_ca_certs();
         // OAM_MAX_HEAP_MB: hard cap on the V8 heap (Node's --max-old-space-size
         // analogue). Applied at isolate creation so EVERY isolate -- top-level,
         // `oam serve` workers, and fork-prewarm threads -- inherits the cap;
@@ -948,15 +955,16 @@ impl JsRuntime {
         // prints, so catch_unwind boundaries still recover.
         isolate.set_oom_error_handler(crash::v8_oom_handler);
         isolate.set_slot(timers::TimerQueue::default());
-        // CoreRuntime is NOT created here: execute_module / execute_cjs call
-        // reset_run_slots() which builds a fresh CoreRuntime before any ops
-        // run. Skipping the construction here avoids a wasted multi-thread
-        // Tokio runtime (2 worker threads, the TLS provider and the
-        // NODE_EXTRA_CA_CERTS read, the fetch transport) that would be
-        // dropped and rebuilt on the first module execution.
-        //
-        // The REPL path (which doesn't call reset_run_slots) lazily inits
-        // via ensure_core_runtime() before its first tick/eval.
+        // CoreRuntime is NOT created here: it is built lazily on the first
+        // core-runtime op (ensure_core_runtime_in_scope, through the
+        // core_runtime! macros and the few direct slot readers).
+        // reset_run_slots removes any previous run's, so a later run on this
+        // JsRuntime starts fresh. A script that never touches a core-runtime
+        // op never builds the multi-thread Tokio runtime (2 worker threads),
+        // the TLS provider, the fetch transport (proxy env parse) at all.
+        // NODE_EXTRA_CA_CERTS is still read at boot in new_inner, as node
+        // does. The REPL's ensure_core_runtime() is a no-op when the slot is
+        // already set and builds it otherwise.
         isolate.set_slot(ops::PendingOps::default());
         isolate.set_slot(crypto_ops::CryptoState::default());
         #[cfg(feature = "napi")]
@@ -1053,16 +1061,14 @@ impl JsRuntime {
         self.isolate.set_slot(ProcessArgv(argv));
     }
 
-    /// Lazily create the CoreRuntime if it has not been set yet. The REPL
-    /// path needs this because it calls `tick()` / `repl_eval()` without
-    /// going through `reset_run_slots()`. The normal run_file path skips
-    /// this: `reset_run_slots()` builds a fresh CoreRuntime before any ops.
+    /// Build the CoreRuntime if it has not been set yet (the REPL path calls
+    /// this before its first tick/eval). Every other path builds it lazily
+    /// on the first core-runtime op instead, so a run that never uses one
+    /// never builds it; `reset_run_slots()` removes a previous run's runtime
+    /// so the next run starts fresh. Panics when the tokio runtime cannot be
+    /// built.
     pub fn ensure_core_runtime(&mut self) {
-        if self.isolate.get_slot::<oam_core::CoreRuntime>().is_none() {
-            self.isolate
-                .set_slot(oam_core::CoreRuntime::new().expect("tokio runtime builds"));
-            attach_loop_waker(&mut self.isolate);
-        }
+        ensure_core_runtime_in_isolate(&mut self.isolate).expect("tokio runtime builds");
     }
 
     /// Activate record or replay mode. Call before executing the entry (after
@@ -1531,6 +1537,50 @@ pub(crate) fn attach_loop_waker(isolate: &mut v8::Isolate) {
     if let Some(tasks) = isolate.get_slot::<platform::PlatformTasks>() {
         tasks.0.set_waker(waker);
     }
+}
+
+/// Make sure `scope`'s isolate has a `CoreRuntime`, building one (and
+/// pointing the V8 foreground-task waker at it) on first use. The
+/// `core_runtime!` / `core_runtime_mut!` macros and the direct slot readers
+/// in ops.rs / node_ops.rs call this, so a run that never uses a
+/// core-runtime op never builds the tokio runtime, the TLS provider or the
+/// fetch transport.
+pub(crate) fn ensure_core_runtime_in_scope(
+    scope: &mut v8::PinScope<'_, '_>,
+) -> std::result::Result<(), String> {
+    if scope.get_slot::<oam_core::CoreRuntime>().is_some() {
+        return Ok(());
+    }
+    scope.set_slot(oam_core::CoreRuntime::new()?);
+    attach_loop_waker(scope);
+    Ok(())
+}
+
+/// [`ensure_core_runtime_in_scope`] for an embedder handle outside any V8
+/// scope (behind [`JsRuntime::ensure_core_runtime`]).
+pub(crate) fn ensure_core_runtime_in_isolate(
+    isolate: &mut v8::Isolate,
+) -> std::result::Result<(), String> {
+    if isolate.get_slot::<oam_core::CoreRuntime>().is_some() {
+        return Ok(());
+    }
+    isolate.set_slot(oam_core::CoreRuntime::new()?);
+    attach_loop_waker(isolate);
+    Ok(())
+}
+
+/// Throw the plain `internal: io runtime failed to start: ...` Error an op
+/// reports when the lazy CoreRuntime build fails. A no-op pending exception
+/// the caller must check (`return;` / `return None;`) as with the other
+/// throw helpers.
+pub(crate) fn throw_runtime_start_error(scope: &mut v8::PinScope<'_, '_>, detail: &str) {
+    let msg = v8::String::new(
+        scope,
+        &format!("internal: io runtime failed to start: {detail}"),
+    )
+    .unwrap();
+    let exc = v8::Exception::error(scope, msg);
+    scope.throw_exception(exc);
 }
 
 pub(crate) fn exception_to_error(
@@ -3217,6 +3267,164 @@ mod tests {
         assert_eq!(
             ok, "true",
             "permissions query module did not complete: {ok}"
+        );
+    }
+
+    // ------------------------------------------- lazy CoreRuntime (P4 lever a)
+
+    use oam_diagnostics::{Diagnostic, Origin, Severity};
+
+    /// A one-file inline module host: any entry named `lazy_rt_test.mjs`
+    /// loads `source`; nothing else resolves or loads.
+    struct LazyHost {
+        source: String,
+    }
+    impl ModuleHost for LazyHost {
+        fn resolve(
+            &self,
+            specifier: &str,
+            _referrer: &std::path::Path,
+        ) -> std::result::Result<std::path::PathBuf, Vec<Diagnostic>> {
+            Err(vec![Diagnostic::new(
+                "OAM-MOD0001",
+                Severity::Error,
+                Origin::Resolve,
+                format!("cannot resolve {specifier}"),
+            )])
+        }
+        fn load(&self, path: &std::path::Path) -> std::result::Result<String, Vec<Diagnostic>> {
+            if path.file_name().and_then(|n| n.to_str()) == Some("lazy_rt_test.mjs") {
+                return Ok(self.source.clone());
+            }
+            Err(vec![Diagnostic::new(
+                "OAM-RT0002",
+                Severity::Error,
+                Origin::Runtime,
+                format!("cannot load {}", path.display()),
+            )])
+        }
+    }
+
+    fn has_core_runtime(rt: &JsRuntime) -> bool {
+        rt.isolate.get_slot::<oam_core::CoreRuntime>().is_some()
+    }
+
+    fn run_inline_module(rt: &mut JsRuntime, source: &str) -> Result<()> {
+        let host = LazyHost {
+            source: source.to_string(),
+        };
+        rt.execute_module(std::path::Path::new("lazy_rt_test.mjs"), &host)
+            .map_err(|diags| anyhow!("{diags:?}"))
+    }
+
+    /// A script that touches no core-runtime op never builds CoreRuntime --
+    /// no tokio runtime, no TLS provider, no fetch transport.
+    #[test]
+    fn plain_script_leaves_core_runtime_unbuilt() {
+        let mut rt = JsRuntime::new();
+        assert!(
+            !has_core_runtime(&rt),
+            "fresh runtime must have no CoreRuntime"
+        );
+        let result = rt.execute_script("noop.js", "1 + 1").unwrap();
+        assert_eq!(result, "2");
+        assert!(
+            !has_core_runtime(&rt),
+            "execute_script('1+1') must not build CoreRuntime"
+        );
+        // A module run that also does no I/O (reset_run_slots does not build
+        // one either).
+        run_inline_module(&mut rt, "globalThis.__lazy_ran = 'yes';").unwrap();
+        let ran = rt
+            .execute_script_draining("read.js", "globalThis.__lazy_ran", AfterScript::Nothing)
+            .unwrap();
+        assert_eq!(ran, "yes");
+        assert!(
+            !has_core_runtime(&rt),
+            "a module run that touches no core-runtime op must not build CoreRuntime"
+        );
+    }
+
+    /// An op that goes through the `core_runtime!` macro (here `oam.sleep`,
+    /// via `spawn_op` -> `spawn_with` -> `core_runtime_mut!`) builds the
+    /// CoreRuntime on first use and completes through the event loop.
+    #[test]
+    fn first_core_runtime_op_builds_runtime_and_completes() {
+        let mut rt = JsRuntime::new();
+        assert!(!has_core_runtime(&rt));
+        run_inline_module(
+            &mut rt,
+            r#"
+            const v = await oam.sleep(1);
+            globalThis.__lazy_slept = typeof v === 'undefined';
+            "#,
+        )
+        .unwrap();
+        assert!(
+            has_core_runtime(&rt),
+            "oam.sleep (core_runtime_mut!) must have built the CoreRuntime"
+        );
+        let slept = rt
+            .execute_script_draining(
+                "read.js",
+                "String(globalThis.__lazy_slept)",
+                AfterScript::Nothing,
+            )
+            .unwrap();
+        assert_eq!(slept, "true");
+    }
+
+    /// A timer-only script runs its timer and exits at the deadline while the
+    /// CoreRuntime stays unbuilt, and the no-runtime idle wait sleeps to the
+    /// deadline instead of busy-spinning (elapsed >= the delay, and far
+    /// below a spin's expected wall time bound).
+    #[test]
+    fn timer_only_script_waits_without_building_core_runtime() {
+        let mut rt = JsRuntime::new();
+        let started = std::time::Instant::now();
+        run_inline_module(
+            &mut rt,
+            r#"
+            globalThis.__lazy_fired = false;
+            setTimeout(() => { globalThis.__lazy_fired = true; }, 120);
+            "#,
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            !has_core_runtime(&rt),
+            "a setTimeout-only script must not build CoreRuntime"
+        );
+        let fired = rt
+            .execute_script_draining(
+                "read.js",
+                "String(globalThis.__lazy_fired)",
+                AfterScript::Nothing,
+            )
+            .unwrap();
+        assert_eq!(fired, "true", "the timer callback must have run");
+        assert!(
+            elapsed >= std::time::Duration::from_millis(115),
+            "returned before the timer was due: {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "timer-only wait took far too long ({elapsed:?}); possible spin/missed wake"
+        );
+    }
+
+    /// Per-run freshness: reset_run_slots drops the previous run's
+    /// CoreRuntime, so a second run starts with no runtime (and rebuilds one
+    /// lazily only if it uses a core-runtime op).
+    #[test]
+    fn reset_run_slots_drops_previous_core_runtime() {
+        let mut rt = JsRuntime::new();
+        rt.ensure_core_runtime();
+        assert!(has_core_runtime(&rt));
+        rt.reset_run_slots().expect("run slots");
+        assert!(
+            !has_core_runtime(&rt),
+            "reset_run_slots must remove the previous CoreRuntime"
         );
     }
 }

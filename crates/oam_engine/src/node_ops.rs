@@ -815,7 +815,11 @@ mod port_arg_tests {
 }
 
 macro_rules! core_runtime {
-    ($scope:expr) => {
+    ($scope:expr) => {{
+        if let Err(e) = crate::ensure_core_runtime_in_scope($scope) {
+            crate::throw_runtime_start_error($scope, &e);
+            return;
+        }
         match $scope.get_slot::<oam_core::CoreRuntime>() {
             Some(rt) => rt,
             None => {
@@ -823,11 +827,15 @@ macro_rules! core_runtime {
                 return;
             }
         }
-    };
+    }};
 }
 
 macro_rules! core_runtime_mut {
-    ($scope:expr) => {
+    ($scope:expr) => {{
+        if let Err(e) = crate::ensure_core_runtime_in_scope($scope) {
+            crate::throw_runtime_start_error($scope, &e);
+            return;
+        }
         match $scope.get_slot_mut::<oam_core::CoreRuntime>() {
             Some(rt) => rt,
             None => {
@@ -835,7 +843,7 @@ macro_rules! core_runtime_mut {
                 return;
             }
         }
-    };
+    }};
 }
 
 /// Node's `err.errno`. Single source of truth lives in oam_core so the
@@ -6348,6 +6356,10 @@ fn connect_pin_arg(
             ticket: Some(ticket),
             ips: None,
         }) => {
+            if let Err(e) = crate::ensure_core_runtime_in_scope(scope) {
+                crate::throw_runtime_start_error(scope, &e);
+                return None;
+            }
             let Some(core) = scope.get_slot::<oam_core::CoreRuntime>() else {
                 throw_type_error(scope, "internal: runtime not initialized");
                 return None;
@@ -7125,6 +7137,12 @@ fn client_context_arg(
         return Some(None);
     }
     let id = value.number_value(scope).and_then(handle_id_from_number);
+    if id.is_some()
+        && let Err(e) = crate::ensure_core_runtime_in_scope(scope)
+    {
+        crate::throw_runtime_start_error(scope, &e);
+        return None;
+    }
     let found = match (scope.get_slot::<oam_core::CoreRuntime>(), id) {
         (Some(rt), Some(id)) => oam_core::tls::client_context(&rt.tls(), id),
         _ => None,
@@ -7889,6 +7907,10 @@ fn zstd_engine(
     handle: u64,
 ) -> Option<std::sync::Arc<std::sync::Mutex<oam_core::zstd::ZstdHandle>>> {
     // Not `core_runtime!`: that macro's early `return;` only fits a `()` op.
+    if let Err(e) = crate::ensure_core_runtime_in_scope(scope) {
+        crate::throw_runtime_start_error(scope, &e);
+        return None;
+    }
     let Some(core) = scope.get_slot::<oam_core::CoreRuntime>() else {
         throw_type_error(scope, "internal: runtime not initialized");
         return None;
@@ -11021,7 +11043,8 @@ fn op_spawn_sync(
 
     let env_pairs = opt_env_pairs(scope, opts);
 
-    let stdio = arg_stdio_spec(scope, opts, &core_runtime!(scope).sync_files());
+    let files = core_runtime!(scope).sync_files();
+    let stdio = arg_stdio_spec(scope, opts, &files);
 
     // Read argv0 from the options object (node's spawn/child_process API).
     let argv0 = opt_argv0(scope, opts);
@@ -11196,7 +11219,8 @@ fn op_spawn_async(
 
     let env_pairs = opt_env_pairs(scope, opts);
 
-    let stdio = arg_stdio_spec(scope, opts, &core_runtime!(scope).sync_files());
+    let files = core_runtime!(scope).sync_files();
+    let stdio = arg_stdio_spec(scope, opts, &files);
     let detached = opt_detached(scope, opts);
     let windows_hide = opt_windows_hide(scope, opts);
     let windows_verbatim = opt_windows_verbatim(scope, opts);

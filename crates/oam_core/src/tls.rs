@@ -370,7 +370,9 @@ static EXTRA_CA_CERTS: OnceLock<ExtraCaCerts> = OnceLock::new();
 /// prints the load warning right there, as a bare `Warning: ...` line on
 /// stderr: not through `process.emitWarning`, so `--no-warnings` does not
 /// silence it and `process.on('warning')` never sees it (measured on
-/// v22.22.2). `CoreRuntime::new` calls this so oam does the same at boot.
+/// v22.22.2). The engine calls this once at isolate creation (`JsRuntime`)
+/// and `CoreRuntime::new` calls it too, so oam does the same at boot even
+/// when the CoreRuntime itself is only built lazily on first use.
 pub fn extra_ca_certs() -> &'static ExtraCaCerts {
     EXTRA_CA_CERTS.get_or_init(|| {
         let loaded = match std::env::var_os("NODE_EXTRA_CA_CERTS") {

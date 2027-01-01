@@ -77,6 +77,14 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
   hashed by the tarball cache and then hashed again by the installer, and a cacheable download
   was hashed before storing and again after; each path now verifies exactly once (the cache
   stores already-verified bytes through a non-hashing `put_verified`).
+- **`CoreRuntime` (tokio, TLS, fetch transport) is built on first use (performance, P4).** A run
+  that never touches a core-runtime op -- a plain script, a `setTimeout`-only script, an
+  async WebAssembly compile -- no longer builds the two-thread tokio runtime, the TLS provider or
+  the fetch transport (with its proxy env parse) at start; the two `core_runtime!` macros and the
+  few direct slot readers create it lazily on the first op that needs it. A per-run
+  `reset_run_slots` now drops the previous run's runtime instead of replacing it, the event
+  loop sleeps to its deadline (bounded by V8 platform tasks) when no runtime exists yet instead
+  of spinning, and `NODE_EXTRA_CA_CERTS` is still read (and warned about) at boot, as node does.
 
 ## [0.29.0] - 2026-12-22
 

@@ -261,6 +261,23 @@ impl IsolateTasks {
         self.ready.load(Ordering::Acquire)
     }
 
+    /// When the event loop must next look at this isolate's platform tasks
+    /// if it has no CoreRuntime to wake it through the op channel: `None`
+    /// when nothing is pending (block to the timer deadline), else the
+    /// instant to wake — now when a task is ready to run, or the earliest
+    /// delayed task's due time (at least a millisecond away, so a task the
+    /// timer thread has not promoted yet cannot spin the loop).
+    pub(crate) fn next_wake(&self) -> Option<Instant> {
+        let state = lock(&self.state);
+        if self.ready.load(Ordering::Acquire) {
+            return Some(Instant::now());
+        }
+        state
+            .delayed
+            .peek()
+            .map(|d| d.due.max(Instant::now() + Duration::from_millis(1)))
+    }
+
     /// Take every ready task, in posting order. A task posted after the take
     /// re-raises `ready` (and wakes the loop) for the next turn.
     pub(crate) fn take_ready(&self) -> VecDeque<v8::Task> {

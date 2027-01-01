@@ -58193,9 +58193,10 @@
     }
 
     // Fork IPC child side: store port for lazy connect.
-    // Cannot connect during installRuntimeGlobals because CoreRuntime
-    // (tokio, TCP ops) is not installed until execute_module/reset_run_slots.
-    // Instead, store the port and connect lazily on first process.on('message').
+    // Must not connect during installRuntimeGlobals: CoreRuntime (tokio, TCP
+    // ops) is built lazily on the first core-runtime op, and this install runs
+    // before any script does. Instead, store the port and connect lazily on
+    // first process.on('message').
     // Taken from the real environment (natives.forkIpcPort), which also
     // removes it, as node deletes NODE_CHANNEL_FD: process.env does not show
     // it, so this process's own children and workers do not inherit it, and

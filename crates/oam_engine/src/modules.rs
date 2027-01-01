@@ -1588,14 +1588,18 @@ impl JsRuntime {
         self.isolate.set_slot(crate::cjs::CjsCache::default());
         self.isolate
             .set_slot(crate::crypto_ops::CryptoState::default());
-        // Fresh CoreRuntime per run: dropping the old one cancels any ops a
-        // previous execute_module left in flight; PendingOps resolvers from
-        // that run die with it.
-        self.isolate.set_slot(
-            oam_core::CoreRuntime::new()
-                .map_err(|e| rt_diag("OAM-RT0002", format!("io runtime failed to start: {e}")))?,
-        );
-        crate::attach_loop_waker(&mut self.isolate);
+        // Fresh CoreRuntime per run, built lazily on the first core-runtime
+        // op (the core_runtime! macros / direct readers call
+        // ensure_core_runtime_in_scope). Drop any previous run's: that
+        // cancels any ops a previous execute_module left in flight;
+        // PendingOps resolvers from that run die with it. The platform
+        // tasks' waker still holds the dropped runtime's LoopWaker: a send
+        // on its closed channel is ignored, and the new runtime's
+        // attach_loop_waker replaces it. Until then a V8 task posted wakes
+        // nobody, which is fine -- no op channel can carry work, the loop
+        // polls run_platform_tasks each turn and sleeps to its next
+        // deadline meanwhile.
+        self.isolate.remove_slot::<oam_core::CoreRuntime>();
         self.isolate.set_slot(crate::ops::PendingOps::default());
         Ok(())
     }
@@ -2336,9 +2340,19 @@ impl JsRuntime {
                 Some(timer) if timer < deadline => timer,
                 _ => deadline,
             };
-            let completion = tc
-                .get_slot_mut::<oam_core::CoreRuntime>()
-                .and_then(|core| core.recv_deadline(Some(wait_until)));
+            let completion = if tc.get_slot::<oam_core::CoreRuntime>().is_some() {
+                tc.get_slot_mut::<oam_core::CoreRuntime>()
+                    .and_then(|core| core.recv_deadline(Some(wait_until)))
+            } else {
+                // No CoreRuntime yet (lazy): no op can complete, so sleep
+                // to the wait deadline instead of returning at once, which
+                // would spin the loop at full CPU until the timer is due.
+                // A pending V8 platform task wakes it early; go run it.
+                if sleep_without_runtime(tc, wait_until) {
+                    continue;
+                }
+                None
+            };
             if let Some(completion) = completion {
                 // Its uncaught throws are delivered here: the loop may
                 // return at the deadline check before the drain above.
@@ -2909,6 +2923,41 @@ fn pump_until_settled(
 /// channel, so the loop polls it at least this often.
 const INSPECTOR_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(50);
 
+/// How long one idle wait may last when no CoreRuntime exists yet (built
+/// lazily on the first core-runtime op) and V8 platform work is pending: a
+/// posted/delayed V8 task wakes the loop through the op channel, which only
+/// exists once a runtime is built, so without one the wait bounds itself to
+/// this so the loop's next turn polls the tasks (and V8's in-flight
+/// background work). No runtime and no pending platform work blocks to the
+/// deadline with no polling at all.
+const PLATFORM_IDLE_BOUND: std::time::Duration = std::time::Duration::from_millis(50);
+
+/// Idle-wait helper for the no-CoreRuntime case: the loop has nothing to
+/// block on that can deliver an op completion, so sleep out `deadline`
+/// instead of returning at once (which would spin the loop at full CPU until
+/// the next timer is due). While V8 platform work is pending (a ready or
+/// delayed foreground task, or background work V8 owes a task for -- an
+/// async WebAssembly compile), wake earlier to poll it on the next turn and
+/// return true so an inner wait loop leaves for the outer turn (which runs
+/// ready tasks); false means the deadline was simply slept out.
+fn sleep_without_runtime(
+    tc: &v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>,
+    deadline: std::time::Instant,
+) -> bool {
+    let now = std::time::Instant::now();
+    let bound = match tc
+        .get_slot::<crate::platform::PlatformTasks>()
+        .and_then(|tasks| tasks.0.next_wake())
+    {
+        Some(at) => at.min(now + PLATFORM_IDLE_BOUND),
+        None if tc.has_pending_background_tasks() => now + PLATFORM_IDLE_BOUND,
+        None => deadline,
+    };
+    let until = deadline.min(bound);
+    std::thread::sleep(until.saturating_duration_since(std::time::Instant::now()));
+    until < deadline
+}
+
 fn pump_event_loop_inner(
     tc: &mut v8::PinnedRef<'_, v8::TryCatch<'_, '_, v8::HandleScope<'_>>>,
     entry_promise: Option<v8::Local<'_, v8::Promise>>,
@@ -3226,9 +3275,16 @@ fn pump_event_loop_inner(
             // in the channel); the slice only bounds how long V8's answer
             // goes unasked again.
             const DRAIN_SLICE: std::time::Duration = std::time::Duration::from_millis(50);
-            let completion = tc
-                .get_slot_mut::<oam_core::CoreRuntime>()
-                .and_then(|core| core.recv_deadline(Some(std::time::Instant::now() + DRAIN_SLICE)));
+            let slice_deadline = std::time::Instant::now() + DRAIN_SLICE;
+            let completion = if tc.get_slot::<oam_core::CoreRuntime>().is_some() {
+                tc.get_slot_mut::<oam_core::CoreRuntime>()
+                    .and_then(|core| core.recv_deadline(Some(slice_deadline)))
+            } else {
+                // No CoreRuntime yet (lazy): the slice is a plain sleep; the
+                // loop's next turn polls run_platform_tasks for the task.
+                sleep_without_runtime(tc, slice_deadline);
+                None
+            };
             if let Some(completion) = completion {
                 settle_received(tc, completion)?;
                 last_ran = LastRan::Other;
@@ -3339,9 +3395,22 @@ fn pump_event_loop_inner(
                             Some(_) => (now + INSPECTOR_POLL_INTERVAL).min(deadline),
                             None => deadline,
                         };
-                        let completion = tc
-                            .get_slot_mut::<oam_core::CoreRuntime>()
-                            .and_then(|core| core.recv_deadline(Some(chunk_deadline)));
+                        let completion = if tc.get_slot::<oam_core::CoreRuntime>().is_some() {
+                            tc.get_slot_mut::<oam_core::CoreRuntime>()
+                                .and_then(|core| core.recv_deadline(Some(chunk_deadline)))
+                        } else {
+                            // No CoreRuntime yet (lazy): nothing can wake
+                            // the op channel (a signal watcher needs the
+                            // runtime), so sleep out the chunk -- the timer
+                            // deadline, or the inspector poll cap when one
+                            // is attached -- instead of spinning.
+                            if sleep_without_runtime(tc, chunk_deadline) {
+                                // V8 platform work is pending: back to the
+                                // outer turn, which runs ready tasks.
+                                break;
+                            }
+                            None
+                        };
                         if let Some(completion) = completion {
                             settle_received(tc, completion)?;
                             last_ran = LastRan::Other;
