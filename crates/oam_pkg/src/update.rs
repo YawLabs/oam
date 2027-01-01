@@ -103,13 +103,13 @@ impl Update {
 /// pin that still satisfies, else pick", which is precisely npm's
 /// `npm-pick-manifest` behaviour, and re-expressing an update as a pin set
 /// keeps the two paths from drifting.
-pub fn pins(lock: &LockDoc, names: &[String]) -> Vec<(String, String)> {
+pub fn pins(lock: &LockDoc, names: &[String]) -> Vec<crate::resolve::Pin> {
     let all = lockfile_pins(lock);
     if names.is_empty() {
         return Vec::new();
     }
     all.into_iter()
-        .filter(|(name, _)| !names.iter().any(|wanted| wanted == name))
+        .filter(|pin| !names.iter().any(|wanted| wanted == &pin.name))
         .collect()
 }
 
@@ -347,7 +347,7 @@ mod tests {
         );
         assert_eq!(
             pins(&lock, &["ms".to_owned()]),
-            vec![("a".to_owned(), "1.0.0".to_owned())]
+            vec![crate::resolve::Pin::new("a", "1.0.0")]
         );
     }
 
@@ -361,7 +361,7 @@ mod tests {
         );
         assert_eq!(
             pins(&lock, &["nonexistent".to_owned()]),
-            vec![("ms".to_owned(), "2.1.3".to_owned())]
+            vec![crate::resolve::Pin::new("ms", "2.1.3")]
         );
     }
 

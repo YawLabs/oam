@@ -270,7 +270,7 @@ fn a_second_run_reuses_the_pinned_version() {
         &root,
         &mut source,
         &EngineEnv::none(),
-        &[("left-pad".to_owned(), "1.2.0".to_owned())],
+        &[oam_pkg::resolve::Pin::new("left-pad", "1.2.0")],
         &[],
     )
     .expect("second resolve");
@@ -322,12 +322,12 @@ fn update_re_picks_only_the_named_package_and_reports_it() {
     let named = vec!["left-pad".to_owned()];
     let pins = oam_pkg::update::pins(&lock, &named);
     assert!(
-        pins.iter().all(|(name, _)| name != "left-pad"),
+        pins.iter().all(|pin| pin.name != "left-pad"),
         "left-pad's pin is dropped: {pins:?}"
     );
     assert!(
         pins.iter()
-            .any(|(name, v)| name == "@acme/cli" && v == "2.0.0"),
+            .any(|pin| pin.name == "@acme/cli" && pin.version == "2.0.0"),
         "@acme/cli's pin survives: {pins:?}"
     );
 
@@ -453,7 +453,7 @@ fn an_explicit_request_replaces_a_pin_through_the_client() {
         &root,
         &mut source,
         &EngineEnv::none(),
-        &[("left-pad".to_owned(), "1.2.0".to_owned())],
+        &[oam_pkg::resolve::Pin::new("left-pad", "1.2.0")],
         &[],
     )
     .expect("resolve");
@@ -466,7 +466,7 @@ fn an_explicit_request_replaces_a_pin_through_the_client() {
         &root,
         &mut source,
         &EngineEnv::none(),
-        &[("left-pad".to_owned(), "1.2.0".to_owned())],
+        &[oam_pkg::resolve::Pin::new("left-pad", "1.2.0")],
         &["left-pad".to_owned()],
     )
     .expect("resolve");
@@ -484,4 +484,85 @@ fn an_explicit_request_replaces_a_pin_through_the_client() {
     sorted.dedup();
     assert_eq!(sorted.len(), keys.len(), "no duplicate keys: {keys:?}");
     assert_eq!(replaced.live().len(), keys.len());
+}
+
+/// A pin built from a lockfile entry (manifest included) reuses the pinned
+/// version with ZERO packument requests on the wire: the source is never
+/// called, so `fetches` stays 0 and the fake registry records none.
+#[test]
+fn a_manifest_pin_reuses_a_lockfile_version_with_no_packument_request() {
+    let (fake, registry, rt) = start();
+
+    let lock = LockDoc::parse(
+        br#"{"lockfileVersion":3,"packages":{
+            "":{"name":"fixture-add","version":"1.0.0",
+                 "dependencies":{"left-pad":"^1.2.0"}},
+            "node_modules/left-pad":{
+                 "version":"1.2.0",
+                 "resolved":"https://registry.example.invalid/left-pad/-/left-pad-1.2.0.tgz",
+                 "integrity":"sha512-pinned-left-pad"}}}"#,
+    )
+    .expect("a lockfile");
+    let pins = oam_pkg::plan::lockfile_pins(&lock);
+    assert_eq!(pins.len(), 1);
+    assert!(pins[0].manifest.is_some(), "the pin carries its manifest");
+
+    let root = RootManifest {
+        name: Some("fixture-add".to_owned()),
+        version: Some("1.0.0".to_owned()),
+        dependencies: vec![("left-pad".to_owned(), "^1.2.0".to_owned())],
+        ..Default::default()
+    };
+    let mut source = RegistrySource::new(&registry, &rt);
+    let tree = resolve(&root, &mut source, &EngineEnv::none(), &pins, &[])
+        .expect("the pinned resolve succeeds");
+
+    let index = tree
+        .at_key("node_modules/left-pad")
+        .expect("left-pad placed");
+    assert_eq!(tree.nodes[index].version.normalized(), "1.2.0");
+    assert_eq!(
+        tree.nodes[index].resolved.as_deref(),
+        Some("https://registry.example.invalid/left-pad/-/left-pad-1.2.0.tgz"),
+        "the tarball URL comes from the lockfile entry"
+    );
+    assert_eq!(
+        tree.nodes[index].integrity.as_deref(),
+        Some("sha512-pinned-left-pad")
+    );
+    assert_eq!(source.fetches, 0, "the pinned package was never fetched");
+    assert_eq!(
+        fake.requests_matching(&Route::Packuments).len(),
+        0,
+        "zero packument requests on the wire"
+    );
+}
+
+/// The same pin as a bare `name@version` (no manifest) still has to ask the
+/// registry for the version's manifest: the fetch happens, the pin version is
+/// still reused.
+#[test]
+fn a_bare_pin_still_fetches_the_packument_and_reuses_the_pin() {
+    let (fake, registry, rt) = start();
+    let root = RootManifest {
+        name: Some("fixture-add".to_owned()),
+        version: Some("1.0.0".to_owned()),
+        dependencies: vec![("left-pad".to_owned(), "^1.2.0".to_owned())],
+        ..Default::default()
+    };
+    let mut source = RegistrySource::new(&registry, &rt);
+    let tree = resolve(
+        &root,
+        &mut source,
+        &EngineEnv::none(),
+        &[oam_pkg::resolve::Pin::new("left-pad", "1.2.0")],
+        &[],
+    )
+    .expect("the bare-pin resolve succeeds");
+    let index = tree
+        .at_key("node_modules/left-pad")
+        .expect("left-pad placed");
+    assert_eq!(tree.nodes[index].version.normalized(), "1.2.0");
+    assert_eq!(source.fetches, 1, "a bare pin asks the registry once");
+    assert_eq!(fake.packument_fetches("left-pad"), 1);
 }

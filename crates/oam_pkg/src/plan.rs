@@ -296,25 +296,85 @@ pub fn root_request(
     crate::resolve::RootManifest::from_manifest(&serde_json::Value::Object(value))
 }
 
-/// The `name@version` pins a lockfile holds, for reuse during resolution.
+/// The lockfile pins, for reuse during resolution.
 ///
 /// A pin is what keeps a non-frozen install from churning versions it did not
 /// have to: the resolver reuses a pinned version that still satisfies its
 /// range, and only re-picks when the range moved.
-pub fn lockfile_pins(lock: &LockDoc) -> Vec<(String, String)> {
-    let mut pins = Vec::new();
+///
+/// Every pin also carries the manifest rebuilt from its lockfile entry when
+/// the entry is a complete registry entry (`resolved` and `integrity`
+/// present): its `dist` (tarball + integrity plus the entry's `version`) and
+/// the manifest fields npm copies into an entry (`dependencies`, `bin`,
+/// `engines`, ...). That is everything the resolver reads off a reused pin,
+/// so a package the lockfile already pins costs no packument request. A bare
+/// entry (no `resolved`, no `integrity` -- a link or a bundled copy) stays a
+/// `name@version`-only pin and still asks the registry.
+pub fn lockfile_pins(lock: &LockDoc) -> Vec<crate::resolve::Pin> {
+    let mut pins: Vec<crate::resolve::Pin> = Vec::new();
     for key in lock.keys() {
         let Some(entry) = lock.get(key) else { continue };
         let Some(name) = package_name_of_key(key) else {
             continue;
         };
         if let Some(version) = entry.version() {
-            pins.push((name.to_owned(), version.to_owned()));
+            let pin = match pinned_manifest(entry, name, version) {
+                Some(manifest) => crate::resolve::Pin::with_manifest(name, version, manifest),
+                None => crate::resolve::Pin::new(name, version),
+            };
+            pins.push(pin);
         }
     }
-    pins.sort();
-    pins.dedup();
+    pins.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.version.cmp(&b.version)));
+    pins.dedup_by(|a, b| a.name == b.name && a.version == b.version);
     pins
+}
+
+/// The manifest a lockfile entry records for its package, rebuilt from the
+/// fields npm copied into it, or `None` when the entry is not a complete
+/// registry entry.
+///
+/// The `dist` object is synthesized from the entry's own `resolved` and
+/// `integrity` (what `node_from_manifest` reads), and every manifest field
+/// npm stores on the entry comes back under its manifest name. `version` is
+/// the entry's version and `name` the entry's `name` (an alias) or the name
+/// the key names.
+fn pinned_manifest(
+    entry: crate::lockdoc::EntryRef<'_>,
+    name: &str,
+    version: &str,
+) -> Option<serde_json::Value> {
+    // A link's `resolved` is a directory path, not a tarball URL, and it has
+    // no integrity: it is never a registry manifest.
+    if entry.flag(crate::lockdoc::Flag::Link) {
+        return None;
+    }
+    let resolved = entry.resolved()?;
+    let integrity = entry.integrity()?;
+    let mut manifest = serde_json::Map::new();
+    manifest.insert(
+        "name".to_owned(),
+        serde_json::Value::String(entry.name().unwrap_or(name).to_owned()),
+    );
+    manifest.insert(
+        "version".to_owned(),
+        serde_json::Value::String(version.to_owned()),
+    );
+    for key in crate::entry::PKG_META_KEYS {
+        // `version` is set above; `_integrity` is npm's manifest spelling of
+        // the entry's `integrity`, which lives in `dist.integrity` here.
+        if key == "version" || key == "_integrity" {
+            continue;
+        }
+        if let Some(value) = entry.field(key) {
+            manifest.insert(key.to_owned(), value.to_value());
+        }
+    }
+    manifest.insert(
+        "dist".to_owned(),
+        serde_json::json!({ "tarball": resolved, "integrity": integrity }),
+    );
+    Some(serde_json::Value::Object(manifest))
 }
 
 /// The package name a `packages` key names, delegating to
@@ -494,11 +554,88 @@ mod tests {
         assert_eq!(
             pins,
             vec![
-                ("@scope/c".to_owned(), "3.0.0".to_owned()),
-                ("b".to_owned(), "2.0.0".to_owned()),
-                ("ms".to_owned(), "2.1.3".to_owned()),
+                crate::resolve::Pin::new("@scope/c", "3.0.0"),
+                crate::resolve::Pin::new("b", "2.0.0"),
+                crate::resolve::Pin::new("ms", "2.1.3"),
             ],
-            "a nested and a scoped key both name a package"
+            "a nested and a scoped key both name a package; an entry with no \
+             resolved/integrity stays a bare pin"
+        );
+    }
+
+    /// A complete registry entry's pin carries the manifest rebuilt from the
+    /// entry: `dist` from `resolved`/`integrity`, and the manifest fields npm
+    /// copies (dependencies, bin, engines, os/cpu/libc, license, ...), so the
+    /// resolver can reuse it without a packument fetch.
+    #[test]
+    fn a_complete_entry_pin_carries_its_rebuilt_manifest() {
+        let lock = lock(
+            r#"{"lockfileVersion":3,"packages":{
+                "":{"name":"x","dependencies":{"a":"^1.0.0"}},
+                "node_modules/a":{
+                    "version":"1.2.3",
+                    "resolved":"https://registry.example.test/a/-/a-1.2.3.tgz",
+                    "integrity":"sha512-AAAA",
+                    "license":"MIT",
+                    "bin":{"a":"bin/a.js"},
+                    "engines":{"node":">=18"},
+                    "dependencies":{"b":"^2.0.0"},
+                    "optionalDependencies":{"c":"^3.0.0"},
+                    "peerDependencies":{"p":"^4.0.0"},
+                    "peerDependenciesMeta":{"p":{"optional":true}},
+                    "os":["linux"],
+                    "hasInstallScript":true}}}"#,
+        );
+        let pins = lockfile_pins(&lock);
+        assert_eq!(pins.len(), 1);
+        let pin = &pins[0];
+        assert_eq!(pin.name, "a");
+        assert_eq!(pin.version, "1.2.3");
+        let manifest = pin.manifest.as_ref().expect("a rebuilt manifest");
+        assert_eq!(manifest["name"], "a");
+        assert_eq!(manifest["version"], "1.2.3");
+        assert_eq!(
+            manifest["dist"]["tarball"],
+            "https://registry.example.test/a/-/a-1.2.3.tgz"
+        );
+        assert_eq!(manifest["dist"]["integrity"], "sha512-AAAA");
+        assert_eq!(manifest["license"], "MIT");
+        assert_eq!(manifest["bin"]["a"], "bin/a.js");
+        assert_eq!(manifest["engines"]["node"], ">=18");
+        assert_eq!(manifest["dependencies"]["b"], "^2.0.0");
+        assert_eq!(manifest["optionalDependencies"]["c"], "^3.0.0");
+        assert_eq!(manifest["peerDependencies"]["p"], "^4.0.0");
+        assert_eq!(manifest["peerDependenciesMeta"]["p"]["optional"], true);
+        assert_eq!(manifest["os"][0], "linux");
+        assert_eq!(manifest["hasInstallScript"], true);
+        assert!(
+            manifest.get("resolved").is_none() && manifest.get("integrity").is_none(),
+            "the entry's own resolved/integrity live under dist: {manifest}"
+        );
+    }
+
+    /// An entry missing either `resolved` or `integrity` is not complete enough
+    /// to synthesize a manifest from: it stays a bare pin (the resolver then
+    /// consults the registry, as it always did).
+    #[test]
+    fn an_incomplete_entry_stays_a_bare_pin() {
+        let lock = lock(
+            r#"{"lockfileVersion":3,"packages":{
+                "":{"name":"x"},
+                "node_modules/a":{"version":"1.0.0",
+                    "resolved":"https://registry.example.test/a/-/a-1.0.0.tgz"},
+                "node_modules/b":{"version":"1.0.0","integrity":"sha512-BBBB"},
+                "node_modules/c":{"version":"1.0.0","link":true,
+                    "resolved":"packages/c"}}}"#,
+        );
+        let pins = lockfile_pins(&lock);
+        assert_eq!(
+            pins,
+            vec![
+                crate::resolve::Pin::new("a", "1.0.0"),
+                crate::resolve::Pin::new("b", "1.0.0"),
+                crate::resolve::Pin::new("c", "1.0.0"),
+            ]
         );
     }
 

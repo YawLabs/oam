@@ -35,6 +35,14 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
 
 ### Changed
 
+- **`oam install` / `oam update` reuse a pinned lockfile package without asking the registry
+  for its packument (performance only).** A complete lockfile entry (`resolved` and
+  `integrity`) now carries the manifest rebuilt from its own fields (its dependency maps, `bin`,
+  `engines`, `os`/`cpu`/`libc`, ...), and the resolver checks the pins before fetching, so a
+  version the lockfile already pins and that still satisfies its range costs no packument
+  request. A bare pin (no `resolved`/`integrity`, or a link) and an explicit request
+  (`oam add foo`) still fetch; the resolved version, tarball URL, integrity and entry fields
+  are unchanged.
 - **A parked plain-TCP connection's socket is peeked at checkout (performance only).** One
   non-blocking `MSG_PEEK` (`ConnStats::peer_probe` on a `Weak` socket handle the connection
   owns) fast-drops a just-parked plain-TCP h1 entry whose FIN or reset is already queued and
