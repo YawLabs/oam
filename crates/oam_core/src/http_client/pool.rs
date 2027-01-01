@@ -817,7 +817,11 @@ impl Pool {
                 && !(may_resend && self.inner.fresh_proven(key))
             {
                 let skip = match entry.stats.peer_probe() {
-                    PeerProbe::Alive if may_resend => true,
+                    // Nothing queued on the socket. Re-check the sender's own
+                    // state too: the dispatcher may already have marked it
+                    // closed (a local close, or an EOF it read before the
+                    // peer's FIN was visible to a fresh peek).
+                    PeerProbe::Alive if may_resend && !entry.is_dead() => true,
                     PeerProbe::Closed => {
                         if !entry.stats.closed_here() {
                             self.inner.saw_an_early_close(key);
