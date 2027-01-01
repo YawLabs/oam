@@ -261,6 +261,23 @@ impl IsolateTasks {
         self.ready.load(Ordering::Acquire)
     }
 
+    /// When the event loop must next look at this isolate's platform tasks
+    /// if it has no CoreRuntime to wake it through the op channel: `None`
+    /// when nothing is pending (block to the timer deadline), else the
+    /// instant to wake — now when a task is ready to run, or the earliest
+    /// delayed task's due time (at least a millisecond away, so a task the
+    /// timer thread has not promoted yet cannot spin the loop).
+    pub(crate) fn next_wake(&self) -> Option<Instant> {
+        let state = lock(&self.state);
+        if self.ready.load(Ordering::Acquire) {
+            return Some(Instant::now());
+        }
+        state
+            .delayed
+            .peek()
+            .map(|d| d.due.max(Instant::now() + Duration::from_millis(1)))
+    }
+
     /// Take every ready task, in posting order. A task posted after the take
     /// re-raises `ready` (and wakes the loop) for the next turn.
     pub(crate) fn take_ready(&self) -> VecDeque<v8::Task> {
@@ -507,6 +524,223 @@ mod tests {
             tasks: new_tasks,
         });
         assert!(entry(key).is_none());
+    }
+
+    /// A fresh runtime's own task queues plus a real V8 foreground task
+    /// still queued as a DELAYED one: `Atomics.waitAsync(sab, 0, 0, 10000)`
+    /// arms a timeout task V8 posts delayed ten seconds out (nothing
+    /// promotes it during the test), and `AfterScript::Nothing` leaves the
+    /// event loop un-run so it is still in the heap when we take it.
+    fn runtime_with_delayed_task() -> (crate::JsRuntime, Arc<IsolateTasks>, v8::Task) {
+        let mut rt = crate::JsRuntime::new();
+        rt.execute_script_draining(
+            "arm-wait-async.js",
+            "globalThis.__sab = new Int32Array(new SharedArrayBuffer(4)); \
+             Atomics.waitAsync(globalThis.__sab, 0, 0, 10000); 'armed'",
+            crate::AfterScript::Nothing,
+        )
+        .expect("arm script runs");
+        let tasks = rt
+            .isolate
+            .get_slot::<PlatformTasks>()
+            .expect("PlatformTasks slot")
+            .0
+            .clone();
+        // V8 may post more than one delayed task for one waitAsync timeout
+        // (it did at the time of writing); take them all so the tests below
+        // see only the delayed entries they push themselves, and keep one.
+        let mut delayed = std::mem::take(&mut lock(&tasks.state).delayed);
+        let task = delayed
+            .pop()
+            .expect("Atomics.waitAsync timeout posts a delayed V8 task")
+            .task;
+        (rt, tasks, task)
+    }
+
+    /// A delayed task and a READY one from the same runtime: the delayed
+    /// task is the `Atomics.waitAsync` timeout (harvested as above), and
+    /// `Atomics.notify` posts the waiter's settle task ready, which we take
+    /// off the ready queue undrained.
+    fn runtime_with_delayed_and_ready_tasks()
+    -> (crate::JsRuntime, Arc<IsolateTasks>, v8::Task, v8::Task) {
+        let (mut rt, tasks, delayed) = runtime_with_delayed_task();
+        rt.execute_script_draining(
+            "notify.js",
+            "Atomics.notify(globalThis.__sab, 0); 'notified'",
+            crate::AfterScript::Nothing,
+        )
+        .expect("notify script runs");
+        let ready = tasks
+            .take_ready()
+            .pop_front()
+            .expect("Atomics.notify posts a ready V8 task");
+        (rt, tasks, delayed, ready)
+    }
+
+    /// Nothing pending is `None` -- the loop may block to its timer deadline.
+    #[test]
+    fn next_wake_is_none_when_nothing_is_pending() {
+        assert!(
+            IsolateTasks::default().next_wake().is_none(),
+            "an empty queue has nothing to wake for"
+        );
+        let mut rt = crate::JsRuntime::new();
+        rt.execute_script_draining("noop.js", "1 + 1", crate::AfterScript::Nothing)
+            .expect("noop runs");
+        let tasks = rt
+            .isolate
+            .get_slot::<PlatformTasks>()
+            .expect("PlatformTasks slot")
+            .0
+            .clone();
+        assert!(
+            tasks.next_wake().is_none(),
+            "a fresh runtime with nothing armed has nothing to wake for"
+        );
+    }
+
+    /// A delayed task is woken for at its due time, and one already due (in
+    /// the past) clamps to at least a millisecond out so the loop cannot spin
+    /// while the timer thread has yet to promote it.
+    #[test]
+    fn next_wake_reports_a_delayed_due_and_clamps_a_past_due_to_one_millisecond() {
+        let (_rt, tasks, task) = runtime_with_delayed_task();
+
+        let due = Instant::now() + Duration::from_millis(100);
+        lock(&tasks.state)
+            .delayed
+            .push(Delayed { due, seq: 0, task });
+        let wake = tasks.next_wake().expect("a delayed task is pending");
+        assert_eq!(
+            wake, due,
+            "a delayed task due in the future is woken for at its due time"
+        );
+
+        // Re-push the same task with a due time already past.
+        let task = lock(&tasks.state)
+            .delayed
+            .pop()
+            .expect("the task we pushed")
+            .task;
+        lock(&tasks.state).delayed.push(Delayed {
+            due: Instant::now() - Duration::from_secs(1),
+            seq: 1,
+            task,
+        });
+        let floor = Instant::now() + Duration::from_millis(1);
+        let wake = tasks.next_wake().expect("a delayed task is pending");
+        let ceiling = Instant::now() + Duration::from_millis(1);
+        assert!(
+            wake >= floor,
+            "a past-due wake {wake:?} must clamp to now+1ms (at least {floor:?})"
+        );
+        assert!(
+            wake <= ceiling,
+            "a past-due wake {wake:?} must clamp to now+1ms (at most {ceiling:?})"
+        );
+    }
+
+    /// A ready flag with no delayed task wakes now.
+    #[test]
+    fn next_wake_is_now_when_a_task_is_ready() {
+        let (_rt, tasks, _delayed, ready) = runtime_with_delayed_and_ready_tasks();
+        assert!(!tasks.has_ready(), "take_ready cleared the flag");
+        tasks.post(ready);
+        assert!(tasks.has_ready());
+        let t0 = Instant::now();
+        let wake = tasks.next_wake().expect("a ready task is pending");
+        let t1 = Instant::now();
+        assert!(
+            wake >= t0 && wake <= t1,
+            "a ready task must wake now, got {wake:?} (call spanned {t0:?}..{t1:?})"
+        );
+        assert_eq!(tasks.take_ready().len(), 1);
+    }
+
+    /// Ready beats delayed: a ready task is woken for now, not at the
+    /// delayed task's due time.
+    #[test]
+    fn next_wake_prefers_a_ready_task_over_a_delayed_one() {
+        let (_rt, tasks, delayed, ready) = runtime_with_delayed_and_ready_tasks();
+        let due = Instant::now() + Duration::from_millis(100);
+        {
+            let mut state = lock(&tasks.state);
+            state.delayed.push(Delayed {
+                due,
+                seq: 0,
+                task: delayed,
+            });
+        }
+        assert!(tasks.next_wake().expect("delayed pending") >= due);
+        tasks.post(ready);
+        let t0 = Instant::now();
+        let wake = tasks.next_wake().expect("pending");
+        let t1 = Instant::now();
+        assert!(
+            wake >= t0 && wake <= t1,
+            "the ready task must win over the delayed one (due {due:?}), got {wake:?}"
+        );
+        assert_eq!(tasks.take_ready().len(), 1);
+    }
+
+    /// After reset_run_slots drops the CoreRuntime, the platform queues still
+    /// hold that runtime's LoopWaker, whose op channel is closed. A task V8
+    /// posts now wakes the closed channel -- ignored, no panic -- and the
+    /// task is still marked ready for the loop to take.
+    #[test]
+    fn a_post_after_reset_run_slots_signals_the_dropped_waker_safely() {
+        let mut rt = crate::JsRuntime::new();
+        rt.ensure_core_runtime();
+        let tasks = rt
+            .isolate
+            .get_slot::<PlatformTasks>()
+            .expect("PlatformTasks slot")
+            .0
+            .clone();
+        assert!(
+            lock(&tasks.state).waker.is_some(),
+            "ensure_core_runtime attached the op-channel waker"
+        );
+        rt.reset_run_slots().expect("run slots");
+        assert!(
+            rt.isolate.get_slot::<oam_core::CoreRuntime>().is_none(),
+            "reset_run_slots dropped the CoreRuntime"
+        );
+        assert!(
+            lock(&tasks.state).waker.is_some(),
+            "the stale waker is still attached until a new runtime replaces it"
+        );
+
+        // Harvest a real task (the Atomics.waitAsync delayed one), then post
+        // it: `post` signals the stale waker on its closed channel.
+        rt.execute_script_draining(
+            "arm-after-reset.js",
+            "globalThis.__sab = new Int32Array(new SharedArrayBuffer(4)); \
+             Atomics.waitAsync(globalThis.__sab, 0, 0, 10000); 'armed'",
+            crate::AfterScript::Nothing,
+        )
+        .expect("arm script runs");
+        let task = lock(&tasks.state)
+            .delayed
+            .pop()
+            .expect("the timeout task is queued")
+            .task;
+        tasks.post(task);
+        assert!(tasks.has_ready(), "the task is still marked ready");
+        assert_eq!(tasks.take_ready().len(), 1);
+        assert!(!tasks.has_ready(), "take_ready cleared it");
+    }
+
+    /// A LoopWaker whose CoreRuntime (and so op channel) is gone ignores
+    /// wakes instead of panicking.
+    #[test]
+    fn loop_waker_wake_after_its_runtime_is_dropped_is_a_noop() {
+        let waker = {
+            let core = oam_core::CoreRuntime::new().expect("core runtime builds");
+            core.loop_waker()
+        };
+        waker.wake();
+        waker.wake();
     }
 
     /// Outside isolate creation, a live entry is shared, not replaced.

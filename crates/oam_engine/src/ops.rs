@@ -42,7 +42,11 @@ pub(crate) enum Settled {
 }
 
 macro_rules! core_runtime {
-    ($scope:expr) => {
+    ($scope:expr) => {{
+        if let Err(e) = crate::ensure_core_runtime_in_scope($scope) {
+            crate::throw_runtime_start_error($scope, &e);
+            return;
+        }
         match $scope.get_slot::<CoreRuntime>() {
             Some(rt) => rt,
             None => {
@@ -52,11 +56,15 @@ macro_rules! core_runtime {
                 return;
             }
         }
-    };
+    }};
 }
 
 macro_rules! core_runtime_mut {
-    ($scope:expr) => {
+    ($scope:expr) => {{
+        if let Err(e) = crate::ensure_core_runtime_in_scope($scope) {
+            crate::throw_runtime_start_error($scope, &e);
+            return;
+        }
         match $scope.get_slot_mut::<CoreRuntime>() {
             Some(rt) => rt,
             None => {
@@ -66,7 +74,7 @@ macro_rules! core_runtime_mut {
                 return;
             }
         }
-    };
+    }};
 }
 
 macro_rules! pending_ops_mut {
@@ -1487,6 +1495,10 @@ fn op_fork_spawn(
         return;
     }
 
+    if let Err(e) = crate::ensure_core_runtime_in_scope(scope) {
+        crate::throw_runtime_start_error(scope, &e);
+        return;
+    }
     let workers = match scope.get_slot::<oam_core::CoreRuntime>() {
         Some(core) => core.workers(),
         None => {
