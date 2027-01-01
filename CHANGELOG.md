@@ -64,6 +64,19 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
   tarball; peak memory stays bounded by the window. Cache hits and warm entries stay on the
   serial path, and prefetch failures are carried to their entry with the same diagnostics and
   optional-package rule as before.
+- **Nested `node_modules/.bin` shims and npm's lifecycle `PATH`.** Every installed package with
+  a `bin` field now gets its shims in the `.bin` of its nearest enclosing `node_modules`
+  directory (`node_modules/zeta/node_modules/.bin` for a package nested under `zeta`), not only
+  the root `node_modules/.bin`; within one `.bin` the first package in lockfile-key order wins a
+  command-name collision, and one directory's create/canonicalize failure no longer suppresses
+  the others. A lifecycle script runs with its package's `node_modules/.bin` directories on
+  `PATH` up to the project root, nearest first. `oam remove` sweeps stale shims from the root
+  and nested `.bin` directories alike. `oam install` still does not prune stale shims as it
+  runs.
+- **A tarball is integrity-hashed once per install path (performance only).** A cache hit was
+  hashed by the tarball cache and then hashed again by the installer, and a cacheable download
+  was hashed before storing and again after; each path now verifies exactly once (the cache
+  stores already-verified bytes through a non-hashing `put_verified`).
 
 ## [0.29.0] - 2026-12-22
 

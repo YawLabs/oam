@@ -29,6 +29,13 @@
 //! is the caller's own integrity check, so this module does not need to know
 //! the hash algorithms; it only stores and fetches bytes.
 //!
+//! The caller hashes each tarball ONCE per install path: a [`get_in`] hit is
+//! hashed by `get_in` and returned without a second check, and a download is
+//! hashed once by the caller, which then stores the verified bytes through
+//! [`put_verified`] (no second hash on the way into the cache). [`put_in`]
+//! keeps the verify-then-store contract for callers that have not hashed the
+//! bytes yet.
+//!
 //! # What is NOT here
 //!
 //! No eviction by age or size (`oam cache clean` removes the whole root, and
@@ -146,7 +153,8 @@ pub fn active_dir() -> Option<PathBuf> {
 }
 
 /// Reads a cached tarball for `integrity` from `dir`, re-verifying it against
-/// `verify` before returning it.
+/// `verify` before returning it. The returned bytes have ALREADY passed
+/// `verify`, so the caller must not hash them again.
 ///
 /// `verify` is the caller's integrity check (in the installer,
 /// `install::verify_integrity`), so this module stores bytes and nothing more.
@@ -186,7 +194,8 @@ pub(crate) fn has_in(dir: &Path, integrity: &str) -> bool {
     file_name_for(integrity).is_some_and(|name| dir.join(name).is_file())
 }
 
-/// Stores `data` under `integrity` in `dir`, for a later [`get_in`].
+/// Stores `data` under `integrity` in `dir`, for a later [`get_in`],
+/// verifying it against `verify` first.
 ///
 /// Best-effort by design: any failure (an unwritable directory, a `verify`
 /// that rejects the bytes) leaves no entry and returns without an error,
@@ -195,19 +204,39 @@ pub(crate) fn has_in(dir: &Path, integrity: &str) -> bool {
 ///
 /// The bytes are verified BEFORE they are stored, so a registry that served
 /// something other than the integrity it promised never lands in the cache
-/// under a name it does not match.
+/// under a name it does not match. A caller that has ALREADY verified the
+/// bytes (the installer's download path) calls [`put_verified`] directly and
+/// saves the second hash.
+///
+/// Since the installer moved to verify-once + `put_verified`, nothing outside
+/// tests calls this; it stays as the module's safe-by-default store (a future
+/// caller that has not hashed its bytes yet should use this, not
+/// `put_verified`).
+#[allow(dead_code)]
 pub(crate) fn put_in(
     dir: &Path,
     integrity: &str,
     data: &[u8],
     verify: impl Fn(&[u8], &str) -> Result<(), String>,
 ) {
-    let Some(name) = file_name_for(integrity) else {
-        return;
-    };
     if verify(data, integrity).is_err() {
         return;
     }
+    put_verified(dir, integrity, data);
+}
+
+/// Stores `data`, which the CALLER has already verified against `integrity`,
+/// under `integrity` in `dir` for a later [`get_in`].
+///
+/// Best-effort by design: any filesystem failure leaves no entry and returns
+/// without an error, because the caller has already extracted the package
+/// successfully and a cache miss only costs a future download. This function
+/// does NOT hash the bytes: it is only safe for bytes already checked against
+/// `integrity` (which is what [`put_in`] does before calling it).
+pub(crate) fn put_verified(dir: &Path, integrity: &str, data: &[u8]) {
+    let Some(name) = file_name_for(integrity) else {
+        return;
+    };
     if own_files::create_dir_all(dir, Audience::Kept).is_err() {
         return;
     }
@@ -438,6 +467,42 @@ mod tests {
                 == 0,
             "and no file was left behind"
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each cache operation hashes the bytes EXACTLY ONCE: `put_in` verifies
+    /// before storing, `get_in` verifies the bytes it returns. A caller that
+    /// trusts `get_in`'s result (and stores through `put_verified` after its
+    /// own check) therefore pays one hash per install path, not two.
+    #[test]
+    fn put_in_and_get_in_each_verify_exactly_once() {
+        use std::cell::Cell;
+
+        let dir = test_dir("verify-count");
+        let data = b"counted bytes";
+        let integrity = sha512_integrity(data);
+        let calls = Cell::new(0usize);
+        let counting = |data: &[u8], integrity: &str| {
+            calls.set(calls.get() + 1);
+            verify(data, integrity)
+        };
+
+        put_in(&dir, &integrity, data, counting);
+        assert_eq!(calls.get(), 1, "put_in verifies once before storing");
+
+        let got = get_in(&dir, &integrity, counting).expect("stored by put_in");
+        assert_eq!(got, data);
+        assert_eq!(calls.get(), 2, "get_in verifies once on the hit");
+
+        // put_verified does not hash: the caller already did.
+        calls.set(0);
+        put_verified(&dir, &integrity, data);
+        assert_eq!(calls.get(), 0, "put_verified stores without verifying");
+
+        // A failing verify on get_in still counts once and is a miss.
+        assert!(get_in(&dir, &integrity, |_, _| Err("no".to_owned())).is_none());
+        assert_eq!(calls.get(), 0);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
