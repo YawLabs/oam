@@ -33,9 +33,11 @@
 //!
 //! No eviction by age or size (`oam cache clean` removes the whole root, and
 //! a `.tmp-<pid>-<seq>` orphan from an interrupted write is swept on the next
-//! store in the same directory). No packument/ETag cache. No
-//! bounded-concurrency fetch: the install loop is still serial. Each is a
-//! named gap, not an approximation.
+//! store in the same directory). No packument/ETag cache. Tarballs are
+//! prefetched with bounded concurrency: a bounded lookahead window of
+//! `PREFETCH_CONCURRENCY` in `install.rs` keeps downloads overlapping while
+//! buffered bytes stay bounded. Each remaining omission is a named gap, not an
+//! approximation.
 
 use std::path::{Path, PathBuf};
 
@@ -174,6 +176,14 @@ pub(crate) fn get_in(
             None
         }
     }
+}
+
+/// Whether `dir` holds an entry for `integrity`, by file name alone: a stat,
+/// no read and no hashing. For the installer's prefetch pre-check, which only
+/// needs to know whether the serial path would hit the cache (a corrupt entry
+/// is still caught there, by [`get_in`]'s verify).
+pub(crate) fn has_in(dir: &Path, integrity: &str) -> bool {
+    file_name_for(integrity).is_some_and(|name| dir.join(name).is_file())
 }
 
 /// Stores `data` under `integrity` in `dir`, for a later [`get_in`].

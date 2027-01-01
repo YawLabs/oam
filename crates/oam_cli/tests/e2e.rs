@@ -6223,6 +6223,173 @@ fn url_search_params_full_surface() {
     assert_eq!(lines[5], "yes null");
 }
 
+/// The lazy component cache and the searchParams handle are PRIVATE fields
+/// (`#c`, `#params`), so `util.isDeepStrictEqual` on two URLs depends only on
+/// their href, as node's private-field URL state does -- never on which
+/// getters each one has run (the sparse `_c` object used to leak through
+/// util.isDeepStrictEqual: a URL whose `.port` was read did not equal an
+/// otherwise identical one whose `.hash` was read). Only `_href` stays an
+/// own property, and equal URLs still carry equal values for it.
+#[test]
+fn url_deep_equality_ignores_which_getters_ran() {
+    let stdout = run_ok(
+        "url_deep_eq.mjs",
+        "import util from 'node:util';\n\
+         import assert from 'node:assert';\n\
+         const mk = () => new URL('http://example.com/p?q=1#h');\n\
+         const a = mk(); const b = mk();\n\
+         a.port; b.hash;\n\
+         console.log('diff-getters', util.isDeepStrictEqual(a, b));\n\
+         const c = mk();\n\
+         console.log('one-touched', util.isDeepStrictEqual(a, c));\n\
+         const d = mk(); d.port = '8080'; const e = new URL(d.href);\n\
+         console.log('updated-vs-fresh', util.isDeepStrictEqual(d, e));\n\
+         const f = mk(); f.searchParams.get('q');\n\
+         console.log('params-read', util.isDeepStrictEqual(f, mk()));\n\
+         const g = mk(); g.extra = 1;\n\
+         console.log('extra-own-prop', util.isDeepStrictEqual(g, mk()));\n\
+         console.log('case-canonical', util.isDeepStrictEqual(new URL('HTTP://A/x'), new URL('http://a/x')));\n\
+         console.log('hash-differs', util.isDeepStrictEqual(new URL('http://a/x'), new URL('http://a/x#')));\n\
+         assert.deepStrictEqual(a, mk());\n\
+         console.log('assert-ok', util.isPartialDeepStrictEqual(a, mk()));\n\
+         console.log('own-keys', JSON.stringify(Object.keys(mk())));\n\
+         // searchParams still bidirectionally linked after the private move.\n\
+         const u = new URL('https://x.dev/p?one=1');\n\
+         u.searchParams.set('two', '2');\n\
+         u.search = '?fresh=yes';\n\
+         console.log(u.href, u.searchParams.get('fresh'), u.searchParams.get('one'));",
+    );
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines[0], "diff-getters true");
+    assert_eq!(lines[1], "one-touched true");
+    assert_eq!(lines[2], "updated-vs-fresh true");
+    assert_eq!(lines[3], "params-read true");
+    assert_eq!(lines[4], "extra-own-prop false");
+    assert_eq!(lines[5], "case-canonical true");
+    assert_eq!(lines[6], "hash-differs false");
+    assert_eq!(lines[7], "assert-ok true");
+    assert_eq!(
+        lines[8], "own-keys [\"_href\"]",
+        "only _href is an own property; the cache and params are private fields"
+    );
+    assert_eq!(lines[9], "https://x.dev/p?fresh=yes yes null");
+}
+
+/// The component cache (`#c`) is populated by the first getters; every setter
+/// must replace it wholesale with the freshly serialized URL, not leave stale
+/// entries behind. Node-verified (v26.15.1).
+#[test]
+fn url_setters_on_a_populated_cache_refresh_every_component() {
+    let stdout = run_ok(
+        "url_cache_refresh.mjs",
+        "const u = new URL('http://user:pw@a.example:8080/p?q=1#h');\n\
+         u.hostname; u.origin;\n\
+         u.hostname = 'b.example';\n\
+         console.log(u.href, u.origin, u.protocol, u.username, u.password, u.host, u.hostname, u.port, u.pathname, u.search, u.hash);\n\
+         u.port = '9090';\n\
+         console.log(u.origin, u.host, u.port, u.href);\n\
+         u.protocol = 'https:';\n\
+         console.log(u.origin, u.protocol, u.href);\n\
+         u.port = '';\n\
+         console.log(u.host, JSON.stringify(u.port), u.href);",
+    );
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines[0],
+        "http://user:pw@b.example:8080/p?q=1#h http://b.example:8080 http: user pw b.example:8080 b.example 8080 /p ?q=1 #h"
+    );
+    assert_eq!(
+        lines[1],
+        "http://b.example:9090 b.example:9090 9090 http://user:pw@b.example:9090/p?q=1#h"
+    );
+    assert_eq!(
+        lines[2],
+        "https://b.example:9090 https: https://user:pw@b.example:9090/p?q=1#h"
+    );
+    assert_eq!(lines[3], "b.example \"\" https://user:pw@b.example/p?q=1#h");
+}
+
+/// A live searchParams handle survives an href setter (re-parsed from the new
+/// query), stays linked through later params mutations, and is emptied when
+/// the href setter installs a query-less URL. Node-verified (v26.15.1).
+#[test]
+fn url_href_setter_keeps_a_live_search_params_handle_in_sync() {
+    let stdout = run_ok(
+        "url_href_params_sync.mjs",
+        "const v = new URL('http://a.example/x?q=1');\n\
+         v.searchParams.get('q');\n\
+         v.href = 'http://b.example/y?r=2#z';\n\
+         console.log(v.href, v.origin, JSON.stringify(v.search), JSON.stringify([...v.searchParams]), v.hash, v.hostname);\n\
+         v.searchParams.set('s', '3');\n\
+         console.log(v.href, v.search);\n\
+         v.href = 'http://c.example/plain';\n\
+         console.log(JSON.stringify(v.search), v.href, JSON.stringify(v.searchParams.toString()));",
+    );
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines[0],
+        "http://b.example/y?r=2#z http://b.example \"?r=2\" [[\"r\",\"2\"]] #z b.example"
+    );
+    assert_eq!(lines[1], "http://b.example/y?r=2&s=3#z ?r=2&s=3");
+    assert_eq!(lines[2], "\"\" http://c.example/plain \"\"");
+}
+
+/// Deleting the last query parameter leaves href without the `?` and the
+/// search getter reports "", never a bare "?". Node-verified (v26.15.1).
+#[test]
+fn url_search_getter_after_search_params_mutation_includes_the_empty_query() {
+    let stdout = run_ok(
+        "url_params_empty_search.mjs",
+        "const w = new URL('http://a.example/x?q=1');\n\
+         w.searchParams.delete('q');\n\
+         console.log(JSON.stringify(w.search), w.href, JSON.stringify(w.searchParams.toString()));\n\
+         const w2 = new URL('http://a.example/x?q=1');\n\
+         w2.searchParams.set('r', '2');\n\
+         w2.searchParams.delete('q');\n\
+         console.log(JSON.stringify(w2.search), w2.href, w2.origin);",
+    );
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines[0], "\"\" http://a.example/x \"\"");
+    assert_eq!(lines[1], "\"?r=2\" http://a.example/x?r=2 http://a.example");
+}
+
+/// A URL subclass reaches the lazy component getters and the searchParams
+/// handle through super's private fields, and stays branded. Node-verified
+/// (v26.15.1).
+#[test]
+fn url_subclass_reads_lazy_components_through_super() {
+    let stdout = run_ok(
+        "url_subclass.mjs",
+        "class U extends URL { host2() { return this.hostname + '|' + this.searchParams.get('a'); } }\n\
+         const u = new U('http://x.example/p?a=1');\n\
+         u.port; u.hostname = 'y.example';\n\
+         console.log(u.href, u.origin, u.host2(), u instanceof URL, u instanceof U);",
+    );
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(
+        lines[0],
+        "http://y.example/p?a=1 http://y.example y.example|1 true true"
+    );
+}
+
+/// The internal urlPart op (URL.prototype._parsePart's native backend) is
+/// reachable on globalThis.__oam.node in a plain script, and rejects a
+/// missing href/part and an unknown component name with a TypeError carrying
+/// the node_ops.rs messages. Checked as substrings so the test pins the
+/// refusal, not the wrapping.
+#[test]
+fn url_part_op_rejects_bad_arguments() {
+    let stdout = run_ok(
+        "url_part_errors.mjs",
+        "let a = '', b = '', at = '', bt = '';\n\
+         try { globalThis.__oam.node.urlPart(undefined, undefined, 'host'); } catch (e) { at = e.constructor.name; a = e.message; }\n\
+         try { globalThis.__oam.node.urlPart('http://a/x', undefined, 'bogus'); } catch (e) { bt = e.constructor.name; b = e.message; }\n\
+         console.log(at, a.includes('requires'), bt, b.includes('unknown part'));",
+    );
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert_eq!(lines[0], "TypeError true TypeError true");
+}
+
 // The portable half of the parity-fleet regressions (URLSearchParams, the
 // search/port/hostname/pathname setters, urlToHttpOptions): nothing here
 // depends on the host's path shapes, so it runs on every platform. The
@@ -21353,98 +21520,6 @@ ws.addEventListener("close", (ev) => {{
         lines[1].starts_with("closed 1000"),
         "clean close: {}",
         lines[1]
-    );
-}
-
-// ------------------------------------------ url: portable parity cases
-
-/// Portable (all-platform) subset of `url_parity_fleet_regressions`.
-/// The parent test is cfg_attr-ignored on non-Windows because several of
-/// its assertions use Windows file:// shapes (drive letters, device paths).
-/// The cases extracted here are purely WHATWG-URL behavior with no
-/// file:// path assumptions: URLSearchParams astral chars, live-iteration
-/// delete, empty-query search, port setter, hostname setter no-op on ':',
-/// opaque-path setter, and urlToHttpOptions shape.
-#[test]
-fn url_parity_portable() {
-    let stdout = run_ok(
-        "url_parity_portable.mjs",
-        "import { urlToHttpOptions } from 'node:url';\n\
-         // Astral chars through URLSearchParams string init.\n\
-         const sp = new URLSearchParams('e=\\u{1F984}');\n\
-         console.log(sp.toString(), sp.get('e') === '\\u{1F984}');\n\
-         // Live (not snapshot) iteration: delete-during-iterate skips every\n\
-         // other entry (deletes current, iterator advances past next).\n\
-         const live = new URLSearchParams('a=1&b=2&c=3&d=4');\n\
-         for (const [k] of live) live.delete(k);\n\
-         console.log(live.toString(), live.size);\n\
-         // search edge: empty-present query reads '' but href keeps '?'.\n\
-         const q = new URL('https://x.example/p?');\n\
-         console.log(JSON.stringify(q.search), q.href);\n\
-         // search setter with '?' alone: empty-but-present query, href keeps '?'.\n\
-         const q2 = new URL('https://x.example/p?a=1');\n\
-         q2.search = '?';\n\
-         console.log(q2.href);\n\
-         // Port setter: WHATWG leading-digit parse.\n\
-         const pu = new URL('http://example.com:81/');\n\
-         pu.port = '8080 ';\n\
-         console.log(pu.href);\n\
-         // hostname setter no-ops on ':' (host+port separator would be ambiguous).\n\
-         const hu = new URL('http://a.com:7/');\n\
-         hu.hostname = 'b.com:99';\n\
-         console.log(hu.href);\n\
-         // pathname setter no-ops on opaque paths (data: URLs).\n\
-         const du = new URL('data:text/plain,abc');\n\
-         du.pathname = 'xyz';\n\
-         console.log(du.href);\n\
-         // urlToHttpOptions: node shape.\n\
-         const o = urlToHttpOptions(new URL('http://us%65r:p%40ss@[::1]:8080/x/y?q=1#h'));\n\
-         console.log(o.hostname, typeof o.port, o.port, o.auth, o.pathname);\n\
-         const o2 = urlToHttpOptions(new URL('https://example.com/'));\n\
-         console.log('port' in o2, 'auth' in o2);",
-    );
-    let lines: Vec<&str> = stdout.lines().collect();
-    // Line 0: astral char round-trip via URLSearchParams.
-    assert_eq!(
-        lines[0], "e=%F0%9F%A6%84 true",
-        "astral char in URLSearchParams"
-    );
-    // Line 1: live-iteration delete leaves b=2 and d=4 (a and c deleted).
-    assert_eq!(lines[1], "b=2&d=4 2", "live-iteration delete during for-of");
-    // Line 2: empty-present query: search == "" but href keeps '?'.
-    assert_eq!(
-        lines[2], "\"\" https://x.example/p?",
-        "empty-present query in href"
-    );
-    // Line 3: search = '?' sets an empty-but-present query (the empty string,
-    // not null, per WHATWG), so href keeps the '?'.
-    assert_eq!(
-        lines[3], "https://x.example/p?",
-        "search='?' leaves an empty-but-present query"
-    );
-    // Line 4: port setter accepts '8080 ' (WHATWG leading-digit parse).
-    assert_eq!(
-        lines[4], "http://example.com:8080/",
-        "port setter with trailing space"
-    );
-    // Line 5: hostname setter no-ops when value contains ':'.
-    assert_eq!(
-        lines[5], "http://a.com:7/",
-        "hostname setter no-op on colon"
-    );
-    // Line 6: pathname setter no-ops on data: opaque path.
-    assert_eq!(
-        lines[6], "data:text/plain,abc",
-        "opaque pathname setter no-op"
-    );
-    // Lines 7-8: urlToHttpOptions shape.
-    assert_eq!(
-        lines[7], "::1 number 8080 user:p@ss /x/y",
-        "urlToHttpOptions: hostname, port type, port, auth, pathname"
-    );
-    assert_eq!(
-        lines[8], "false false",
-        "urlToHttpOptions: port/auth absent for plain URL"
     );
 }
 
@@ -39345,6 +39420,10 @@ fn install_missing_lockfile_fails() {
         "expected OAM-PKG0019 diagnostic; stderr: {stderr}"
     );
     assert!(
+        stderr.contains("--frozen-lockfile was given but"),
+        "the refusal is the install-specific wording; stderr: {stderr}"
+    );
+    assert!(
         !dir.join("package-lock.json").exists(),
         "a frozen install must not create a lockfile"
     );
@@ -39416,6 +39495,10 @@ fn frozen_install_without_a_lockfile_is_refused() {
         "the refusal names the code; stderr: {stderr}"
     );
     assert!(
+        stderr.contains("--frozen-lockfile was given but"),
+        "the refusal is the install-specific wording; stderr: {stderr}"
+    );
+    assert!(
         !dir.join("package-lock.json").exists(),
         "a frozen install must not create a lockfile"
     );
@@ -39459,10 +39542,396 @@ fn frozen_install_with_a_stale_lockfile_is_refused_and_writes_nothing() {
         stderr.contains("ms"),
         "the refusal names the differing dependency; stderr: {stderr}"
     );
+    assert!(
+        stderr.contains("--frozen-lockfile was given"),
+        "the refusal is the install-specific wording; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("is out of date"),
+        "the refusal states the staleness; stderr: {stderr}"
+    );
     assert_eq!(
         std::fs::read_to_string(dir.join("package-lock.json")).unwrap(),
         lock_text,
         "a frozen refusal must leave the lockfile byte-identical"
+    );
+    assert!(
+        !dir.join("node_modules").exists(),
+        "a refused frozen install must not create node_modules"
+    );
+}
+
+#[test]
+fn ci_without_a_lockfile_is_refused_without_naming_a_flag() {
+    // `oam ci` in a project with package.json and no lockfile: the refusal
+    // names `oam ci`, not `--frozen-lockfile`, which the user never typed.
+    let manifest = write_temp(
+        "ci-nolock/package.json",
+        r#"{"name":"ci-nolock","version":"1.0.0","dependencies":{"ms":"^2.1.3"}}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["ci"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "oam ci must fail: {stderr}");
+    assert!(
+        stderr.contains("OAM-PKG0019"),
+        "the refusal names the code; stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("--frozen-lockfile"),
+        "oam ci must not name a flag the user never typed; stderr: {stderr}"
+    );
+    assert!(
+        !dir.join("package-lock.json").exists(),
+        "oam ci must not create a lockfile"
+    );
+}
+
+#[test]
+fn ci_with_a_stale_lockfile_is_refused_without_naming_a_flag() {
+    // The manifest asks for ^2.2.0, the lockfile records ^2.1.3: out of date.
+    let manifest = write_temp(
+        "ci-stale/package.json",
+        r#"{"name":"ci-stale","version":"1.0.0","dependencies":{"ms":"^2.2.0"}}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    let lock_text = r#"{
+  "name": "ci-stale",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "ci-stale", "version": "1.0.0", "dependencies": { "ms": "^2.1.3" } },
+    "node_modules/ms": { "version": "2.1.3" }
+  }
+}"#;
+    write_temp("ci-stale/package-lock.json", lock_text);
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["ci"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "oam ci must fail: {stderr}");
+    assert!(
+        stderr.contains("OAM-PKG0020"),
+        "the refusal names the code; stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("--frozen-lockfile"),
+        "oam ci must not name a flag the user never typed; stderr: {stderr}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(dir.join("package-lock.json")).unwrap(),
+        lock_text,
+        "a refused oam ci must leave the lockfile byte-identical"
+    );
+    assert!(
+        !dir.join("node_modules").exists(),
+        "a refused oam ci must not create node_modules"
+    );
+}
+
+#[test]
+fn ci_in_an_empty_dir_is_refused_without_naming_a_flag() {
+    // No package.json, no lockfile: oam ci must still report its own
+    // command-correct OAM-PKG0019, not the installer's --frozen-lockfile one.
+    let anchor = write_temp("ci-empty/.anchor", "");
+    let dir = anchor.parent().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["ci"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "oam ci must fail: {stderr}");
+    assert!(
+        stderr.contains("OAM-PKG0019"),
+        "the refusal names the code; stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("--frozen-lockfile"),
+        "oam ci must not name a flag the user never typed; stderr: {stderr}"
+    );
+}
+
+#[test]
+fn ci_with_a_current_empty_lockfile_reports_the_ci_command() {
+    // A current lockfile with no packages: `oam ci` succeeds and its summary
+    // line names `oam ci`, not `oam install`.
+    let lockfile = write_temp(
+        "ci-current/package-lock.json",
+        r#"{
+  "name": "ci-current",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "ci-current", "version": "1.0.0" }
+  }
+}"#,
+    );
+    let dir = lockfile.parent().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["ci"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "oam ci should succeed: {stderr}");
+    assert!(
+        stderr.contains("oam ci:"),
+        "the summary names the ci command; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("0 package(s)"),
+        "expected 0 packages; stderr: {stderr}"
+    );
+}
+
+#[test]
+fn ci_installs_a_package_from_a_current_lockfile_and_names_itself() {
+    // A current lockfile pointing at a loopback tarball: `oam ci` installs the
+    // package, exits 0, and its summary names `oam ci`.
+    let tarball = make_fake_tarball(&[("index.js", "module.exports = 1;\n")]);
+    let integrity = sha512_integrity(&tarball);
+    let addr = serve_tarball(tarball, "content-type: application/gzip\r\n");
+    let dir = scratch_dir("ci-install-pkg");
+    // Lockfile-only shape: no package.json, so the lockfile is taken as-is.
+    std::fs::write(
+        dir.join("package-lock.json"),
+        fake_pkg_lockfile("ci-install-pkg", addr, &integrity),
+    )
+    .unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["ci"])
+        .current_dir(&dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "oam ci should install the package; stdout: {stdout}\nstderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("oam ci:"),
+        "the summary names the ci command; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("1 package(s)"),
+        "expected 1 installed package; stderr: {stderr}"
+    );
+    assert!(
+        dir.join("node_modules/fake-pkg/package.json").is_file(),
+        "the package must be extracted under node_modules; stderr: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn ci_passes_precompile_and_allow_scripts_through_to_the_installer() {
+    // `oam ci` forwards `--precompile` and `--allow-scripts` to the installer
+    // exactly as `oam install` does.
+    let ts_source = "const x: number = 42;\nconsole.log(x);\n";
+    let tarball = make_fake_tarball(&[("index.ts", ts_source)]);
+    let integrity = sha512_integrity(&tarball);
+    let addr = serve_tarball(tarball, "content-type: application/gzip\r\n");
+    let dir = scratch_dir("ci-precompile");
+    std::fs::write(
+        dir.join("package-lock.json"),
+        fake_pkg_lockfile("ci-precompile", addr, &integrity),
+    )
+    .unwrap();
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["ci", "--precompile"])
+        .current_dir(&dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "oam ci --precompile should succeed; stderr: {stderr}"
+    );
+    let cache_file = dir
+        .join("node_modules")
+        .join(".oam")
+        .join("precompile")
+        .join("fake-pkg")
+        .join("index.ts.js");
+    assert!(
+        cache_file.exists(),
+        "precompile cache file should exist at {}; stderr: {stderr}",
+        cache_file.display()
+    );
+    let js = std::fs::read_to_string(&cache_file).unwrap();
+    assert!(
+        !js.contains(": number"),
+        "type annotation should be stripped from cache; got: {js}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // --allow-scripts on a lifecycle fixture: the named package's postinstall
+    // runs and there is no untrusted-script refusal.
+    let dir = lifecycle_fixture("ci-allow-scripts", &["fake-pkg"]);
+    let out = lifecycle_install(&dir, &["ci", "--allow-scripts=fake-pkg"]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "oam ci --allow-scripts: {stderr}");
+    assert!(
+        !stderr.contains("OAM-PKG0007"),
+        "no untrusted-script diagnostic for the allowed package; stderr: {stderr}"
+    );
+    assert!(
+        dir.join("node_modules/fake-pkg/ran.txt").is_file(),
+        "the allowed package's postinstall should have run; stderr: {stderr}"
+    );
+}
+
+#[test]
+fn install_in_an_empty_dir_frozen_refuses_and_plain_succeeds() {
+    // An empty dir with no package.json: the frozen refusal names
+    // OAM-PKG0019 with the install-specific wording, and creates nothing. A
+    // plain install in a project with an empty manifest succeeds with 0
+    // packages (a dir with neither manifest nor lockfile cannot reify at all,
+    // frozen or not, so the manifest is what makes it an empty project).
+    let manifest = write_temp(
+        "install-empty-dir/package.json",
+        r#"{"name":"install-empty-dir","version":"1.0.0"}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["install", "--frozen-lockfile"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "frozen install in an empty dir must fail; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("OAM-PKG0019"),
+        "the refusal names the code; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("--frozen-lockfile was given but"),
+        "the refusal is the install-specific wording; stderr: {stderr}"
+    );
+    assert!(
+        !dir.join("package-lock.json").exists() && !dir.join("node_modules").exists(),
+        "a refused frozen install must write nothing"
+    );
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["install"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "plain install of an empty project should succeed; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("oam install:"),
+        "the summary names the install command; stderr: {stderr}"
+    );
+    assert!(
+        stderr.contains("0 package(s)"),
+        "expected 0 packages; stderr: {stderr}"
+    );
+}
+
+#[test]
+fn ci_json_mode_reports_frozen_diagnostics_as_jsonl() {
+    // `--json` renders install diagnostics as JSONL on stderr: an error line
+    // for a stale lockfile, and an info line for a successful ci run.
+    let manifest = write_temp(
+        "ci-json-stale/package.json",
+        r#"{"name":"ci-json-stale","version":"1.0.0","dependencies":{"ms":"^2.2.0"}}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    write_temp(
+        "ci-json-stale/package-lock.json",
+        r#"{
+  "name": "ci-json-stale",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "ci-json-stale", "version": "1.0.0", "dependencies": { "ms": "^2.1.3" } },
+    "node_modules/ms": { "version": "2.1.3" }
+  }
+}"#,
+    );
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["ci", "--json"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !out.status.success(),
+        "stale oam ci --json must fail: {stderr}"
+    );
+    let error_line = stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|v| v.get("code").and_then(|c| c.as_str()) == Some("OAM-PKG0020"))
+        .unwrap_or_else(|| panic!("expected an OAM-PKG0020 JSON line; stderr: {stderr}"));
+    assert_eq!(
+        error_line.get("severity").and_then(|s| s.as_str()),
+        Some("error"),
+        "the stale refusal is an error: {error_line}"
+    );
+
+    // A current empty lockfile: exit 0 with an info line OAM-PKG0000.
+    let lockfile = write_temp(
+        "ci-json-current/package-lock.json",
+        r#"{
+  "name": "ci-json-current",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "packages": {
+    "": { "name": "ci-json-current", "version": "1.0.0" }
+  }
+}"#,
+    );
+    let dir = lockfile.parent().unwrap();
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["ci", "--json"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        out.status.success(),
+        "current oam ci --json should succeed: {stderr}"
+    );
+    let info_line = stderr
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .find(|v| v.get("code").and_then(|c| c.as_str()) == Some("OAM-PKG0000"))
+        .unwrap_or_else(|| panic!("expected an OAM-PKG0000 JSON line; stderr: {stderr}"));
+    assert_eq!(
+        info_line.get("severity").and_then(|s| s.as_str()),
+        Some("info"),
+        "the success summary is info: {info_line}"
     );
 }
 

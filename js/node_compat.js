@@ -23721,7 +23721,7 @@
       // object read as a URL. A private field can only exist on an object this
       // constructor produced, and `#brand in value` asks that without throwing.
       #brand = true;
-      // What href was parsed from, for _ensure's re-parse fallback. A private
+      // What href was parsed from, for `_parsePart`'s re-parse fallback. A private
       // field, not an own property: it differs between URLs with the same href
       // ('HTTP://A/' vs 'http://a/') and must stay invisible to
       // util.isDeepStrictEqual, urlToHttpOptions and Object.keys -- Node keeps
@@ -23729,6 +23729,11 @@
       // (Object.defineProperty) this replaced was ~23% of oam's `new URL()`
       // cost in the url-parse benchmark.
       #src = null;
+      // Private for the same reason as #src: node's URL keeps its state in
+      // private fields, so own-key comparison / util.isDeepStrictEqual never
+      // sees which getters have run (`_c`) or whether searchParams was read.
+      #c = null;
+      #params = null;
       static [Symbol.for("oam.isURL")](value) {
         return value !== null && typeof value === "object" && #brand in value;
       }
@@ -23747,8 +23752,6 @@
         const href = globalThis.__oam.node.urlParseHref(input, base);
         if (href === undefined) throw invalidUrl(input, base);
         this._href = href;
-        this._c = null;
-        this._params = null;
         this.#src = base === undefined ? [input] : [input, base];
       }
       static canParse(input, base = undefined) {
@@ -23764,30 +23767,52 @@
         // Only "does not parse" is null; the argument errors above are thrown.
         return globalThis.__oam.node.urlCanParse(input, base) ? new URL(input, base) : null;
       }
-      // The components, parsed lazily from href -- or, when the serialized
-      // href does not parse back (ada serializes 'ws:xn-\u022B' as
-      // 'ws://xn--xn--5nb/', which it then rejects), from what it was
-      // parsed from, as node's URL keeps the components it parsed instead
-      // of re-parsing (test-url-format-whatwg).
-      _ensure() {
-        if (this._c) return;
-        try {
-          this._c = globalThis.__oam.node.urlParse(this._href);
-        } catch (err) {
-          if (!this.#src) throw err;
-          this._c = globalThis.__oam.node.urlParse(...this.#src);
+      // One component, parsed from the href on demand (or, when the
+      // serialized href does not parse back -- ada serializes 'ws:xn-\u022B'
+      // as 'ws://xn--xn--5nb/', which it then rejects -- from what it was
+      // parsed from, as node's URL keeps the components it parsed instead of
+      // re-parsing: test-url-format-whatwg). Cached per component in `#c`, a
+      // lazy object of own fields: `new URL(u)` + one getter builds ONE string
+      // instead of the eleven the eager `_ensure` built (measured ~80 ms/20k
+      // for the 11-string parse against ~10 ms/20k for a single component).
+      _part(name) {
+        const c = this.#c;
+        if (c !== null) {
+          const v = c[name];
+          if (v !== undefined) return v;
+          const out = this._parsePart(name);
+          c[name] = out;
+          return out;
         }
+        const out = this._parsePart(name);
+        const fresh = {};
+        fresh[name] = out;
+        this.#c = fresh;
+        return out;
+      }
+      _parsePart(name) {
+        const op = globalThis.__oam.node.urlPart;
+        if (this.#src) {
+          try {
+            return op(this._href, undefined, name);
+          } catch (err) {
+            return op(this.#src[0], this.#src[1], name);
+          }
+        }
+        return op(this._href, undefined, name);
       }
       _update(part, value) {
-        this._c = globalThis.__oam.node.urlUpdate(this._href, part, String(value));
-        this._href = this._c.href;
-        if (this._params && (part === "search" || part === "href")) {
-          this._params._parse(this._c.search);
+        const c = globalThis.__oam.node.urlUpdate(this._href, part, String(value));
+        this._href = c[0];
+        this.#c = { href: c[0], protocol: c[1], username: c[2], password: c[3], hostname: c[4], port: c[5], host: c[6], pathname: c[7], search: c[8], hash: c[9], origin: c[10] };
+        if (this.#params && (part === "search" || part === "href")) {
+          this.#params._parse(c[8]);
         }
       }
       _setSearchFromParams(serialized) {
-        this._c = globalThis.__oam.node.urlUpdate(this._href, "search", serialized);
-        this._href = this._c.href;
+        const c = globalThis.__oam.node.urlUpdate(this._href, "search", serialized);
+        this._href = c[0];
+        this.#c = { href: c[0], protocol: c[1], username: c[2], password: c[3], hostname: c[4], port: c[5], host: c[6], pathname: c[7], search: c[8], hash: c[9], origin: c[10] };
       }
       get href() {
         return this._href;
@@ -23801,87 +23826,75 @@
           throw new codes.ERR_INVALID_URL(value);
         }
         this._href = href;
-        this._c = null;
+        this.#c = null;
         this.#src = [value];
-        if (this._params) {
-          this._ensure();
-          this._params._parse(this._c.search);
+        if (this.#params) {
+          this.#params._parse(this._part("search"));
         }
       }
       get origin() {
-        this._ensure();
-        return this._c.origin;
+        return this._part("origin");
       }
       get protocol() {
-        this._ensure();
-        return this._c.protocol;
+        return this._part("protocol");
       }
       set protocol(v) {
         this._update("protocol", v);
       }
       get username() {
-        this._ensure();
-        return this._c.username;
+        return this._part("username");
       }
       set username(v) {
         this._update("username", v);
       }
       get password() {
-        this._ensure();
-        return this._c.password;
+        return this._part("password");
       }
       set password(v) {
         this._update("password", v);
       }
       get host() {
-        this._ensure();
-        return this._c.host;
+        return this._part("host");
       }
       set host(v) {
         this._update("host", v);
       }
       get hostname() {
-        this._ensure();
-        return this._c.hostname;
+        return this._part("hostname");
       }
       set hostname(v) {
         this._update("hostname", v);
       }
       get port() {
-        this._ensure();
-        return this._c.port;
+        return this._part("port");
       }
       set port(v) {
         this._update("port", v);
       }
       get pathname() {
-        this._ensure();
-        return this._c.pathname;
+        return this._part("pathname");
       }
       set pathname(v) {
         this._update("pathname", v);
       }
       get search() {
-        this._ensure();
-        return this._c.search;
+        return this._part("search");
       }
       set search(v) {
         this._update("search", v);
       }
       get hash() {
-        this._ensure();
-        return this._c.hash;
+        return this._part("hash");
       }
       set hash(v) {
         this._update("hash", v);
       }
       get searchParams() {
-        if (this._params === null) {
-          this._ensure();
-          this._params = new URLSearchParams(this._c.search);
-          this._params._url = this;
+        if (this.#params === null) {
+          this.#params = new URLSearchParams(this._part("search"));
+          this.#params._url = this;
         }
-        return this._params;
+        return this.#params;
       }
       toString() {
         return this._href;
@@ -24300,13 +24313,13 @@
       const { hostname, pathname, port, username, password, search } = url;
       // node spreads the url to carry user-added properties over; its URL
       // keeps state in private fields, so a URL itself contributes nothing.
-      // oam's URL keeps its state in ordinary own properties (`_href`, `_c`,
-      // `_params`), which are not options: leave them out for a real URL.
+      // oam's URL keeps its state in ordinary own properties (`_href`), which
+      // are not options: leave them out for a real URL. The component cache
+      // and searchParams handle are private fields (#c, #params), so a spread
+      // never sees them.
       const extras = { ...url };
       if (url instanceof globalThis.URL) {
         delete extras._href;
-        delete extras._c;
-        delete extras._params;
       }
       const options = {
         __proto__: null,
@@ -47035,7 +47048,7 @@
     // it was self-update's visible alias when this note was written).
     const OAM_SUBCOMMANDS = new Set([
       "run", "test", "repl", "check", "daemon", "mcp", "serve",
-      "install", "remove", "add", "trust", "compile", "cache", "self-update", "update",
+      "install", "ci", "remove", "add", "trust", "compile", "cache", "self-update", "update",
       "help",
       "__oamd-ts",
     ]);

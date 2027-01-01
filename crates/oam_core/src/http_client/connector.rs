@@ -31,7 +31,7 @@ use std::mem::MaybeUninit;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin as StdPin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -85,6 +85,67 @@ pub(crate) struct ConnStats {
     /// The response-byte count when this copy was made from the pool's own
     /// copy; `None` on the pool's own copy.
     read_at_checkout: Option<u64>,
+    /// A duplicate handle on a plain-TCP connection's socket, for the pool's
+    /// checkout probe ([`ConnStats::peer_probe`]). A `Weak`: the strong copy
+    /// lives in the connection's [`Counted`] stream wrapper, so the handle
+    /// closes with the connection task rather than living on in a pool-held
+    /// stats copy. `None` for TLS (the raw bytes are ciphertext, so the
+    /// socket cannot be asked about a close) and for entries a unit test
+    /// builds by hand, and upgrading it fails once the connection is gone.
+    peek: Option<Weak<socket2::Socket>>,
+}
+
+/// What the kernel says about a parked plain-TCP connection's peer right
+/// now: the answer of [`ConnStats::peer_probe`], one non-blocking
+/// `MSG_PEEK` on a duplicate handle to the connection's socket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PeerProbe {
+    /// Nothing is queued to read: no FIN has reached the socket YET. That is
+    /// not proof no close is in flight -- a server that answers and closes
+    /// in one callback leaves its FIN on the way -- so the pool keeps its
+    /// time gate for this answer.
+    Alive,
+    /// A FIN (`MSG_PEEK` returns 0) or a reset is already on the socket: the
+    /// peer has closed, and the connection must not be handed out.
+    Closed,
+    /// Unexpected unread bytes on a connection that should be idle: let the
+    /// dispatcher deal with them (the pool falls back to its time gate).
+    Pending,
+    /// The probe could not tell (no probe handle: TLS, or a hand-built
+    /// entry; or a socket error that says nothing about the peer, such as
+    /// EINTR): only the time gate is available.
+    Unknown,
+}
+
+/// Classify one `MSG_PEEK` result into a [`PeerProbe`]. Pure, so every arm
+/// is unit-testable without a socket:
+///
+/// - `Ok(0)`: EOF -- a FIN is queued, the peer has closed. `Closed`.
+/// - `Ok(n)`, `n > 0`: unread bytes on an idle connection, let the
+///   dispatcher handle them. `Pending`.
+/// - `WouldBlock`: nothing queued, the usual answer on an idle socket.
+///   `Alive` -- it says no FIN has REACHED the socket, NOT that none is
+///   coming (the pool keeps its time gate for this answer).
+/// - `ConnectionReset` / `ConnectionAborted` / `BrokenPipe` /
+///   `NotConnected`: the peer's reset is here (or the socket is gone).
+///   `Closed`.
+/// - any other error (EINTR / `Interrupted`, ENOBUFS, ...): says nothing
+///   about the peer, so `Unknown` -- the pool falls back to its time gate
+///   instead of dropping a healthy connection and marking its origin.
+fn classify_peek(result: std::io::Result<usize>) -> PeerProbe {
+    use std::io::ErrorKind;
+    match result {
+        Ok(0) => PeerProbe::Closed,
+        Ok(_) => PeerProbe::Pending,
+        Err(e) => match e.kind() {
+            ErrorKind::WouldBlock => PeerProbe::Alive,
+            ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+            | ErrorKind::NotConnected => PeerProbe::Closed,
+            _ => PeerProbe::Unknown,
+        },
+    }
 }
 
 #[derive(Debug, Default)]
@@ -106,6 +167,7 @@ impl ConnStats {
             peer_closed: None,
             closed_here: Arc::new(AtomicBool::new(false)),
             read_at_checkout: None,
+            peek: None,
         }
     }
 
@@ -117,7 +179,29 @@ impl ConnStats {
             peer_closed: self.peer_closed.clone(),
             closed_here: self.closed_here.clone(),
             read_at_checkout: None,
+            peek: self.peek.clone(),
         }
+    }
+
+    /// What the kernel says about the peer right now, for a plain-TCP
+    /// connection: one non-blocking `MSG_PEEK` on the duplicated socket
+    /// handle, the same check `EagerTcp::poll_read` makes before a read.
+    /// `Alive` means nothing is queued: no FIN has REACHED the socket yet,
+    /// which is not proof no close is in flight; `Closed` means a FIN or a
+    /// reset is already there and the dispatcher has not processed it yet.
+    /// Non-destructive either way (`MSG_PEEK` consumes nothing). The
+    /// classification is [`classify_peek`]: an error that says nothing about
+    /// the peer (EINTR, ENOBUFS, ...) is `Unknown`, never `Closed`, so a
+    /// healthy connection is not dropped and its origin not marked for a
+    /// transient syscall failure. TLS has no handle ([`PeerProbe::Unknown`]):
+    /// the socket holds ciphertext, so the time gate stays its only
+    /// evidence.
+    pub(crate) fn peer_probe(&self) -> PeerProbe {
+        let Some(socket) = self.peek.as_ref().and_then(Weak::upgrade) else {
+            return PeerProbe::Unknown;
+        };
+        let mut probe = [MaybeUninit::<u8>::uninit()];
+        classify_peek(socket.peek(&mut probe))
     }
 
     /// The peer has said it is closing: its close_notify has been read.
@@ -172,6 +256,7 @@ impl Clone for ConnStats {
             counters: self.counters.clone(),
             peer_closed: self.peer_closed.clone(),
             closed_here: self.closed_here.clone(),
+            peek: self.peek.clone(),
             read_at_checkout: Some(
                 self.read_at_checkout
                     .unwrap_or_else(|| self.counters.read.load(Ordering::Relaxed)),
@@ -342,12 +427,30 @@ impl OamConn {
             io: TokioIo::new(Counted {
                 io,
                 counters: stats.counters.clone(),
+                peek: None,
             }),
             h2,
             proxied,
             stats,
             info,
         }
+    }
+
+    /// A plain-TCP connection (no TLS): [`OamConn::new`], plus a duplicated
+    /// socket handle for the pool's checkout probe ([`ConnStats::peer_probe`]).
+    /// The strong copy rides in the connection's stream wrapper and the stats
+    /// keep only a `Weak`, so the handle closes with the connection task. TLS
+    /// gets none: its socket holds ciphertext, so a `MSG_PEEK` there cannot
+    /// tell a close from a record.
+    fn new_tcp(tcp: EagerTcp, h2: bool, proxied: bool, info: ConnInfo) -> OamConn {
+        let peek = tcp.peek_handle().map(Arc::new);
+        let mut conn = OamConn::new(Box::new(tcp), h2, proxied, info);
+        if let Some(peek) = peek {
+            conn.stats.peek = Some(Arc::downgrade(&peek));
+            let boxed: &mut TokioIo<Counted> = &mut conn.io;
+            boxed.inner_mut().peek = Some(peek);
+        }
+        conn
     }
 
     /// ALPN negotiated HTTP/2 (the owned pool picks the h1 or h2 dispatcher
@@ -383,6 +486,9 @@ impl OamConn {
 struct Counted {
     io: Box<dyn AsyncIo>,
     counters: Arc<ConnCounters>,
+    /// The probe handle ([`ConnStats::peer_probe`]); its strong copy lives
+    /// here so the duplicate socket closes with the connection task.
+    peek: Option<Arc<socket2::Socket>>,
 }
 
 impl Counted {
@@ -1052,7 +1158,7 @@ impl OamConnector {
         };
         let info = ConnInfo::of(&tcp);
         let Some(name) = name else {
-            return Ok(OamConn::new(Box::new(tcp), false, false, info));
+            return Ok(OamConn::new_tcp(tcp, false, false, info));
         };
         // The config is resolved AFTER the dial, unlike the server name: a
         // version range with nothing in it is node's
@@ -1177,7 +1283,7 @@ impl Service<Uri> for ProxyTransport {
             // and is not reported.
             let info = ConnInfo::of(&tcp);
             let Some(name) = name else {
-                return Ok(OamConn::new(Box::new(tcp), false, false, info));
+                return Ok(OamConn::new_tcp(tcp, false, false, info));
             };
             // No ALPN towards the proxy: what goes through it is an
             // http/1.1 CONNECT or an absolute-form request, which h2 cannot
@@ -1339,6 +1445,16 @@ const DIRECT_READ_MAX: usize = 16 * 1024;
 pub(crate) struct EagerTcp {
     stream: tokio::net::TcpStream,
     closer: Arc<ConnCloser>,
+}
+
+impl EagerTcp {
+    /// A duplicate handle on the socket for the pool's checkout probe
+    /// (`ConnStats::peer_probe`), or `None` when the OS refuses the dup.
+    /// Non-blocking status is a property of the file description, so the
+    /// duplicate shares it with the stream.
+    fn peek_handle(&self) -> Option<socket2::Socket> {
+        socket2::SockRef::from(&self.stream).try_clone().ok()
+    }
 }
 
 impl Drop for EagerTcp {
@@ -1587,6 +1703,197 @@ mod tests {
         let socket = socket2::SockRef::from(&stream);
         assert!(socket.tcp_nodelay().unwrap());
         assert!(socket.keepalive().unwrap());
+    }
+
+    /// The pool's checkout probe on a plain-TCP connection: `Alive` while
+    /// the peer is open, `Closed` once the peer has FIN'd, `Pending` when
+    /// unread bytes are sitting on an idle connection, and `Unknown` for a
+    /// hand-built entry with no socket handle.
+    #[tokio::test]
+    async fn a_plain_tcp_connection_probes_its_peer_and_a_closed_one_reads_closed() {
+        use tokio::io::AsyncWriteExt as _;
+        let opts = ConnectOptions {
+            attempt_timeout: Duration::from_millis(250),
+            ..ConnectOptions::default()
+        };
+        async fn connected(opts: &ConnectOptions) -> (OamConn, tokio::net::TcpStream) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
+            let tcp = dial("127.0.0.1", addr.port(), opts, &AttemptLog::default())
+                .await
+                .unwrap();
+            let (peer, _) = accept.await.unwrap();
+            (
+                OamConn::new_tcp(tcp, false, false, ConnInfo::default()),
+                peer,
+            )
+        }
+
+        // Open peer, nothing queued.
+        let (conn, peer) = connected(&opts).await;
+        let stats = conn.pool_stats();
+        assert_eq!(
+            stats.peer_probe(),
+            PeerProbe::Alive,
+            "a freshly dialled connection with an open peer has nothing queued"
+        );
+        drop(peer);
+        let mut probe = PeerProbe::Alive;
+        for _ in 0..200 {
+            probe = stats.peer_probe();
+            if probe == PeerProbe::Closed {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(probe, PeerProbe::Closed, "a FIN on the socket reads Closed");
+
+        // Unread bytes on an idle connection: neither alive nor closed, the
+        // dispatcher has something to deal with first.
+        let (conn, mut peer) = connected(&opts).await;
+        let stats = conn.pool_stats();
+        peer.write_all(b"garbage").await.unwrap();
+        let mut probe = PeerProbe::Alive;
+        for _ in 0..200 {
+            probe = stats.peer_probe();
+            if probe == PeerProbe::Pending {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(probe, PeerProbe::Pending, "bytes queued on an idle link");
+
+        // The handle is a Weak: once the connection itself is dropped, a
+        // pool-held stats copy cannot probe (or keep the socket open).
+        drop(conn);
+        assert_eq!(
+            stats.peer_probe(),
+            PeerProbe::Unknown,
+            "the probe handle closes with the connection, not the stats copy"
+        );
+
+        // Hand-built stats (a unit test's entry) carry no handle.
+        assert_eq!(
+            ConnStats::new().peer_probe(),
+            PeerProbe::Unknown,
+            "no handle means the time gate is the only evidence"
+        );
+    }
+
+    /// A real peer RESET (SO_LINGER 0, then drop) reads `Closed` on the pool
+    /// probe, the same as a FIN: the kernel hands the peeking socket a
+    /// connection-reset error, classified `Closed` by [`classify_peek`]. A
+    /// reset can take a tick to surface on Windows, so the probe is polled in
+    /// a short bounded loop; it must never read `Alive` or `Unknown` by the
+    /// end.
+    #[tokio::test]
+    async fn a_plain_tcp_connection_probes_a_peer_reset_as_closed() {
+        let opts = ConnectOptions {
+            attempt_timeout: Duration::from_millis(250),
+            ..ConnectOptions::default()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let tcp = dial("127.0.0.1", addr.port(), &opts, &AttemptLog::default())
+            .await
+            .unwrap();
+        let (peer, _) = accept.await.unwrap();
+        let conn = OamConn::new_tcp(tcp, false, false, ConnInfo::default());
+        let stats = conn.pool_stats();
+        assert_eq!(
+            stats.peer_probe(),
+            PeerProbe::Alive,
+            "a freshly dialled connection with an open peer has nothing queued"
+        );
+        // SO_LINGER 0 makes the peer's drop send a RST instead of a FIN.
+        let socket = socket2::SockRef::from(&peer);
+        socket.set_linger(Some(Duration::ZERO)).unwrap();
+        drop(peer);
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        let probe;
+        loop {
+            let now = stats.peer_probe();
+            if now == PeerProbe::Closed || std::time::Instant::now() >= deadline {
+                probe = now;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            probe,
+            PeerProbe::Closed,
+            "a reset on the socket reads Closed"
+        );
+        drop(conn);
+    }
+
+    /// The `MSG_PEEK` result classification, every arm with synthetic errors:
+    /// EOF and a peer reset are `Closed`, queued bytes are `Pending`,
+    /// `WouldBlock` is `Alive`, and any other error (EINTR, ENOBUFS, ...) is
+    /// `Unknown` -- the pool falls back to its time gate rather than dropping
+    /// a healthy connection and marking its origin for a transient syscall
+    /// failure.
+    #[test]
+    fn a_peek_result_is_classified_without_marking_transient_errors_closed() {
+        use std::io::{Error, ErrorKind};
+        // Ok(0): the peer's FIN is queued.
+        assert_eq!(classify_peek(Ok(0)), PeerProbe::Closed, "EOF is Closed");
+        // Ok(n): unread bytes on an idle connection.
+        assert_eq!(
+            classify_peek(Ok(1)),
+            PeerProbe::Pending,
+            "queued bytes are Pending"
+        );
+        assert_eq!(
+            classify_peek(Ok(4096)),
+            PeerProbe::Pending,
+            "queued bytes are Pending"
+        );
+        // WouldBlock: nothing queued -- Alive, though not proof of no close.
+        assert_eq!(
+            classify_peek(Err(Error::from(ErrorKind::WouldBlock))),
+            PeerProbe::Alive,
+            "WouldBlock is Alive"
+        );
+        // Reset-family errors: the peer's close is here.
+        for kind in [
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::BrokenPipe,
+            ErrorKind::NotConnected,
+        ] {
+            assert_eq!(
+                classify_peek(Err(Error::from(kind))),
+                PeerProbe::Closed,
+                "{kind:?} is Closed"
+            );
+        }
+        // The OS reset code (ECONNRESET / WSAECONNRESET) classifies the same.
+        #[cfg(unix)]
+        let reset = libc::ECONNRESET;
+        #[cfg(windows)]
+        let reset = 10054; // WSAECONNRESET
+        assert_eq!(
+            classify_peek(Err(Error::from_raw_os_error(reset))),
+            PeerProbe::Closed,
+            "a raw OS reset is Closed"
+        );
+        // Anything else says nothing about the peer: Unknown, so the pool
+        // keeps its time gate instead of dropping and marking.
+        for kind in [
+            ErrorKind::Interrupted,
+            ErrorKind::Other,
+            ErrorKind::OutOfMemory,
+            ErrorKind::TimedOut,
+        ] {
+            assert_eq!(
+                classify_peek(Err(Error::from(kind))),
+                PeerProbe::Unknown,
+                "{kind:?} is Unknown"
+            );
+        }
     }
 
     /// A dialled connection and a peer that reads it to the end on a thread

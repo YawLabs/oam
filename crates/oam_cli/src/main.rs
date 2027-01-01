@@ -186,6 +186,28 @@ enum Command {
         #[arg(long)]
         registry: Option<String>,
     },
+    /// Install exactly the committed lockfile (npm ci): always
+    /// `--frozen-lockfile` -- the lockfile must exist and match package.json,
+    /// never resolved or rewritten. An alias for `oam install
+    /// --frozen-lockfile` with nothing to pass.
+    Ci {
+        /// Pre-compile TypeScript files in installed packages to .js at install
+        /// time. Cached under node_modules/.oam/precompile/ for faster first run.
+        #[arg(long, default_value = "false")]
+        precompile: bool,
+        /// Allow lifecycle scripts for these packages FOR THIS INSTALL ONLY,
+        /// as a comma-separated list of package names (`esbuild`, `@scope/pkg`).
+        /// Unioned with the trust list; no trust file is written. Repeatable.
+        #[arg(long, value_name = "PKG[,PKG...]", value_delimiter = ',', action = clap::ArgAction::Append)]
+        allow_scripts: Vec<String>,
+        /// Fail the install when any package's lifecycle scripts are skipped
+        /// (every OAM-PKG0007), instead of warning and exiting 0.
+        #[arg(long)]
+        strict_scripts: bool,
+        /// Use this registry instead of the default, when resolving.
+        #[arg(long)]
+        registry: Option<String>,
+    },
     /// Remove packages from package.json and the lockfile (npm uninstall).
     ///
     /// Drops each name from every dependency section of package.json and from
@@ -1827,7 +1849,22 @@ fn dispatch(cli: Cli) -> ExitCode {
             strict_scripts,
             registry,
         } => install_command(
+            InstallCmd::Install,
             *frozen_lockfile,
+            *precompile,
+            allow_scripts,
+            *strict_scripts,
+            registry.as_deref(),
+            cli.json,
+        ),
+        Command::Ci {
+            precompile,
+            allow_scripts,
+            strict_scripts,
+            registry,
+        } => install_command(
+            InstallCmd::Ci,
+            true,
             *precompile,
             allow_scripts,
             *strict_scripts,
@@ -2739,6 +2776,25 @@ fn drain_loader_warnings_on_hard_exit(json: bool) {
     oam_engine::register_exit_hook(move || report_loader_warnings(json));
 }
 
+/// Which command the user invoked: `oam install` (may resolve and rewrite the
+/// lockfile unless `--frozen-lockfile` was given) or `oam ci` (always frozen).
+/// Diagnostics and the summary line name the command the user actually typed
+/// rather than a flag they never passed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InstallCmd {
+    Install,
+    Ci,
+}
+
+impl InstallCmd {
+    fn name(self) -> &'static str {
+        match self {
+            InstallCmd::Install => "install",
+            InstallCmd::Ci => "ci",
+        }
+    }
+}
+
 /// `oam install`: frozen-lockfile package install from package-lock.json v3.
 /// Brings `package-lock.json` up to date with `package.json`, or reports why it
 /// cannot be.
@@ -2759,12 +2815,39 @@ fn drain_loader_warnings_on_hard_exit(json: bool) {
 /// rather than the whole tree.
 fn make_lockfile_current(
     project_dir: &Path,
+    cmd: InstallCmd,
     frozen: bool,
     registry_url: Option<&str>,
     json: bool,
 ) -> Option<ExitCode> {
     let manifest_path = project_dir.join("package.json");
     let lock_path = project_dir.join("package-lock.json");
+
+    // A frozen run must not touch the lockfile, so a missing one is a failure
+    // rather than something to create. Checked before the manifest existence
+    // return below so a frozen run in an empty directory reports this
+    // command-correct refusal instead of falling through to the installer's
+    // wording.
+    if frozen && !lock_path.is_file() {
+        let message = if cmd == InstallCmd::Ci {
+            format!(
+                "oam ci needs a committed lockfile, but {} does not exist; run `oam install` \
+                 once to create it, or commit package-lock.json",
+                lock_path.display()
+            )
+        } else {
+            format!(
+                "--frozen-lockfile was given but {} does not exist; run `oam install` \
+                 without it once, or commit a lockfile",
+                lock_path.display()
+            )
+        };
+        render(
+            &Diagnostic::new("OAM-PKG0019", Severity::Error, Origin::Install, message),
+            json,
+        );
+        return Some(ExitCode::FAILURE);
+    }
 
     // No package.json: there is nothing to be out of date with, so the
     // lockfile is taken as-is and the reify path below handles it. A project
@@ -2791,25 +2874,6 @@ fn make_lockfile_current(
             return Some(ExitCode::FAILURE);
         }
     };
-
-    // A frozen run must not touch the lockfile, so a missing one is a failure
-    // rather than something to create.
-    if frozen && !lock_path.is_file() {
-        render(
-            &Diagnostic::new(
-                "OAM-PKG0019",
-                Severity::Error,
-                Origin::Install,
-                format!(
-                    "--frozen-lockfile was given but {} does not exist; run `oam install` \
-                     without it once, or commit a lockfile",
-                    lock_path.display()
-                ),
-            ),
-            json,
-        );
-        return Some(ExitCode::FAILURE);
-    }
 
     let mut lock = if lock_path.is_file() {
         match oam_pkg::lockdoc::LockDoc::read(&lock_path) {
@@ -2840,17 +2904,21 @@ fn make_lockfile_current(
     };
 
     if frozen {
+        let message = if cmd == InstallCmd::Ci {
+            format!(
+                "oam ci needs the lockfile to match package.json, but it is out of date: \
+                 {}. Run `oam install` to update it, then commit it.",
+                stale.message()
+            )
+        } else {
+            format!(
+                "--frozen-lockfile was given but the lockfile is out of date: {}. Run \
+                 `oam install` without it to update the lockfile, then commit it.",
+                stale.message()
+            )
+        };
         render(
-            &Diagnostic::new(
-                "OAM-PKG0020",
-                Severity::Error,
-                Origin::Install,
-                format!(
-                    "--frozen-lockfile was given but the lockfile is out of date: {}. Run \
-                     `oam install` without it to update the lockfile, then commit it.",
-                    stale.message()
-                ),
-            ),
+            &Diagnostic::new("OAM-PKG0020", Severity::Error, Origin::Install, message),
             json,
         );
         return Some(ExitCode::FAILURE);
@@ -3177,6 +3245,7 @@ fn report_skipped_resolve(tree: &oam_pkg::resolve::Tree, json: bool) {
 
 /// `oam install`: reify the lockfile, resolving it first when it is stale.
 fn install_command(
+    cmd: InstallCmd,
     frozen_lockfile: bool,
     precompile: bool,
     allow_scripts: &[String],
@@ -3201,7 +3270,7 @@ fn install_command(
     // refuse unless it is already current, which is the CI contract -- a lock
     // that does not describe package.json must fail the build, not be quietly
     // rewritten.
-    if let Some(code) = make_lockfile_current(&project_dir, frozen_lockfile, registry, json) {
+    if let Some(code) = make_lockfile_current(&project_dir, cmd, frozen_lockfile, registry, json) {
         return code;
     }
 
@@ -3255,7 +3324,8 @@ fn install_command(
                 render(&d, true);
             } else {
                 eprintln!(
-                    "oam install: {} package(s) in {:.1}s",
+                    "oam {}: {} package(s) in {:.1}s",
+                    cmd.name(),
                     installed,
                     elapsed.as_secs_f64()
                 );
@@ -5769,6 +5839,7 @@ const SUBCOMMANDS: &[&str] = &[
     "mcp",
     "serve",
     "install",
+    "ci",
     "remove",
     "add",
     "trust",
@@ -7875,6 +7946,55 @@ mod tests {
                  script file named that would stop being rewritten to `run`"
             );
         }
+    }
+
+    /// `oam ci` parses as its own subcommand (not a clap alias of `install`,
+    /// which would leave `frozen_lockfile` false), and takes the frozen
+    /// install's flags.
+    #[test]
+    fn ci_is_a_subcommand_that_means_frozen_install() {
+        use clap::Parser as _;
+        let cli = super::Cli::try_parse_from(["oam", "ci"]).expect("oam ci parses");
+        match cli.command {
+            Some(super::Command::Ci { .. }) => {}
+            _ => panic!("oam ci must parse as Command::Ci"),
+        }
+        let cli = super::Cli::try_parse_from([
+            "oam",
+            "ci",
+            "--precompile",
+            "--registry",
+            "https://r.test",
+        ])
+        .expect("ci takes the install flags");
+        match cli.command {
+            Some(super::Command::Ci {
+                precompile,
+                registry,
+                ..
+            }) => {
+                assert!(precompile);
+                assert_eq!(registry.as_deref(), Some("https://r.test"));
+            }
+            _ => panic!("oam ci with flags must parse as Command::Ci"),
+        }
+    }
+
+    /// `oam ci` is already frozen: `--frozen-lockfile` is an `install` flag and
+    /// must be rejected as an unexpected argument rather than silently accepted
+    /// (or mistaken for a duplicate of what `ci` already does).
+    #[test]
+    fn ci_rejects_the_install_only_frozen_lockfile_flag() {
+        use clap::Parser as _;
+        let err = match super::Cli::try_parse_from(["oam", "ci", "--frozen-lockfile"]) {
+            Ok(_) => panic!("oam ci must not accept --frozen-lockfile"),
+            Err(err) => err,
+        };
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("--frozen-lockfile"),
+            "the error should name the unexpected argument; got: {rendered}"
+        );
     }
 
     #[test]

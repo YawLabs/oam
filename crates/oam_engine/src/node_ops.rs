@@ -225,10 +225,10 @@ pub(crate) fn install(scope: &mut v8::PinScope<'_, '_>, context: v8::Local<v8::C
         ("requireCache", op_require_cache),
         // WHATWG URL (ada parser, same as Node.js): parse + mutation.
         // urlParseHref: validate + return canonical href (no component extraction).
-        // urlParse: full extraction (called lazily on first property access).
+        // urlPart: one component parsed on demand (the lazy URL getters).
         ("urlParseHref", op_url_parse_href),
         ("urlCanParse", op_url_can_parse),
-        ("urlParse", op_url_parse),
+        ("urlPart", op_url_part),
         ("urlUpdate", op_url_update),
         // UTS #46 IDNA, straight off the same ada_idna the URL parser uses --
         // so `url.domainToASCII` / `domainToUnicode` and the legacy
@@ -1254,32 +1254,52 @@ pub(crate) fn listing_value<'s>(
     Some(v8::Array::new_with_elements(scope, &[names.into(), kinds.into()]).into())
 }
 
-fn return_url_obj(
+/// The URL component order this helper emits, and the JS `URL` class indexes
+/// (`_c` in `js/node_compat.js`): href, protocol, username, password,
+/// hostname, port, host, pathname, search, hash, origin. Used by
+/// [`op_url_update`], whose answer replaces every component at once (a
+/// mutation may move the host, the path and the origin together).
+///
+/// A flat array of 11 strings, not an object with 11 named properties: the
+/// object form spent one `v8::String::new` per key plus one `obj.set` call
+/// per property inside the op, which measured ~55 ms per 20k parses against
+/// ~5 ms for the parse itself. The read path (`URL` getters) does not come
+/// through here at all any more: it asks [`op_url_part`] for one component
+/// at a time.
+fn return_url_array(
     scope: &mut v8::PinScope<'_, '_>,
     rv: &mut v8::ReturnValue<'_, v8::Value>,
     parsed: &ada_url::Url,
 ) {
-    let obj = v8::Object::new(scope);
     let origin = parsed.origin();
-    let props: [(&str, &str); 11] = [
-        ("href", parsed.href()),
-        ("protocol", parsed.protocol()),
-        ("username", parsed.username()),
-        ("password", parsed.password()),
-        ("hostname", parsed.hostname()),
-        ("port", parsed.port()),
-        ("host", parsed.host()),
-        ("pathname", parsed.pathname()),
-        ("search", parsed.search()),
-        ("hash", parsed.hash()),
-        ("origin", &origin),
+    let values: [&str; 11] = [
+        parsed.href(),
+        parsed.protocol(),
+        parsed.username(),
+        parsed.password(),
+        parsed.hostname(),
+        parsed.port(),
+        parsed.host(),
+        parsed.pathname(),
+        parsed.search(),
+        parsed.hash(),
+        &origin,
     ];
-    for (key, val) in &props {
-        if let (Some(k), Some(v)) = (v8::String::new(scope, key), v8::String::new(scope, val)) {
-            obj.set(scope, k.into(), v.into());
+    let mut items: [v8::Local<v8::Value>; 11] = [v8::undefined(scope).into(); 11];
+    let mut filled = 0usize;
+    for (slot, val) in items.iter_mut().zip(values) {
+        match v8::String::new(scope, val) {
+            Some(v) => {
+                *slot = v.into();
+                filled += 1;
+            }
+            None => break,
         }
     }
-    rv.set(obj.into());
+    if filled == 11 {
+        let array = v8::Array::new_with_elements(scope, &items);
+        rv.set(array.into());
+    }
 }
 
 // ----------------------------------------------------- process / os natives
@@ -8128,13 +8148,22 @@ fn op_url_can_parse(
     rv.set(v8::Boolean::new(scope, ok).into());
 }
 
-fn op_url_parse(
+/// One URL component parsed straight from href (or from input + base, for
+/// the fallback when a serialized href does not parse back), for the lazy
+/// per-property accessor (`URL.prototype._part` in `js/node_compat.js`).
+/// `part` is the component name the getter passes; an unknown name throws.
+/// Keeps a single getter (`url.hostname`) to ONE string allocated by V8
+/// instead of all eleven, at the price of a re-parse of the href (ada is
+/// ~0.4 us per short URL): measured ~130 ms/20k for `new URL(u).hostname`
+/// through the eager 11-string parse against ~32 ms/20k through this op.
+fn op_url_part(
     scope: &mut v8::PinScope<'_, '_>,
     args: v8::FunctionCallbackArguments<'_>,
     mut rv: v8::ReturnValue<'_, v8::Value>,
 ) {
-    let Some(input) = arg_string(scope, &args, 0) else {
-        throw_type_error(scope, "Invalid URL");
+    let (Some(href), Some(part)) = (arg_string(scope, &args, 0), arg_string(scope, &args, 2))
+    else {
+        throw_type_error(scope, "urlPart requires href, base and part");
         return;
     };
     let base = args.get(1);
@@ -8149,9 +8178,33 @@ fn op_url_parse(
             }
         }
     };
-    match ada_url::Url::parse(&input, base.as_deref()) {
-        Ok(parsed) => return_url_obj(scope, &mut rv, &parsed),
-        Err(_) => throw_type_error(scope, &format!("Invalid URL: {input}")),
+    let Ok(parsed) = ada_url::Url::parse(&href, base.as_deref()) else {
+        throw_type_error(scope, &format!("Invalid URL: {href}"));
+        return;
+    };
+    let origin;
+    let value: &str = match part.as_str() {
+        "href" => parsed.href(),
+        "protocol" => parsed.protocol(),
+        "username" => parsed.username(),
+        "password" => parsed.password(),
+        "hostname" => parsed.hostname(),
+        "port" => parsed.port(),
+        "host" => parsed.host(),
+        "pathname" => parsed.pathname(),
+        "search" => parsed.search(),
+        "hash" => parsed.hash(),
+        "origin" => {
+            origin = parsed.origin();
+            &origin
+        }
+        other => {
+            throw_type_error(scope, &format!("urlPart: unknown part '{other}'"));
+            return;
+        }
+    };
+    if let Some(s) = v8::String::new(scope, value) {
+        rv.set(s.into());
     }
 }
 
@@ -8169,7 +8222,7 @@ fn op_url_update(
         return;
     };
     match update_url(&href, &part, &value) {
-        Ok(parsed) => return_url_obj(scope, &mut rv, &parsed),
+        Ok(parsed) => return_url_array(scope, &mut rv, &parsed),
         Err(msg) => throw_type_error(scope, &msg),
     }
 }

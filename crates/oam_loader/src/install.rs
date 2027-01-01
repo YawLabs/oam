@@ -35,11 +35,14 @@
 //! A downloaded tarball is kept in the content-addressed cache
 //! ([`crate::tarball_cache`], keyed by the integrity the lockfile records and
 //! re-hashed against that integrity string on every read), so a second
-//! install of the same version across projects downloads nothing. The fetch
-//! loop is still SERIAL: bounded concurrency is a named gap, not an
-//! approximation.
+//! install of the same version across projects downloads nothing. Tarballs are
+//! prefetched with bounded concurrency: `Prefetch` keeps a bounded lookahead
+//! window of `PREFETCH_CONCURRENCY` downloads outstanding (in flight plus
+//! completed-but-unconsumed) that the serial extract loop consumes in plan
+//! order, so network round trips overlap while buffered bytes stay bounded by
+//! the window.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -636,7 +639,22 @@ pub fn install_with_options(
         ));
     }
 
-    for &(key, pkg_name, entry) in &plan {
+    // Bounded-concurrent tarball prefetch: without it the loop below fetches
+    // one tarball at a time (a `block_on` per cache miss), so a fresh install
+    // of a large tree pays one network round trip after another. `Prefetch`
+    // keeps a bounded lookahead window of [`PREFETCH_CONCURRENCY`] downloads
+    // outstanding (in flight plus completed-but-unconsumed) through the one
+    // shared client; the serial loop asks for each plan index in order
+    // (`take`) and extracts the bytes it gets back, in lockfile order and with
+    // the same diagnostics. Peak memory is bounded by the window rather than
+    // the sum of the whole tree's tarballs. Cache hits are left to the serial
+    // path (a local read is cheap), only network misses are prefetched. Any
+    // prefetch failure is carried to its entry and reported there, so error
+    // order and wording do not change.
+    let cache_dir = crate::tarball_cache::active_dir();
+    let mut prefetch = Prefetch::new(&client, cache_dir.as_deref(), &plan, project_dir);
+
+    for (plan_index, &(key, pkg_name, entry)) in plan.iter().enumerate() {
         let Some(resolved) = entry.resolved.as_deref() else {
             continue;
         };
@@ -695,15 +713,20 @@ pub fn install_with_options(
         }
 
         let mut notes: Vec<String> = Vec::new();
-        match fetch_and_extract(
-            &rt,
-            &client,
-            resolved,
-            entry.integrity.as_deref(),
-            &dest,
-            stale,
-            &mut notes,
-        ) {
+        let outcome = match prefetch.take(&rt, plan_index) {
+            Some(Ok(data)) => extract_tarball_with(&data, &dest, stale, &mut notes),
+            Some(Err(e)) => Err(e),
+            None => fetch_and_extract(
+                &rt,
+                &client,
+                resolved,
+                entry.integrity.as_deref(),
+                &dest,
+                stale,
+                &mut notes,
+            ),
+        };
+        match outcome {
             Ok(()) => {
                 installed += 1;
                 if entry.integrity.is_none() {
@@ -1087,6 +1110,262 @@ pub fn http_client_builder() -> reqwest::ClientBuilder {
 }
 
 // ── Fetch + extract ─────────────────────────────────────────────────────
+
+/// How many tarball downloads the bounded-lookahead prefetch (`Prefetch`)
+/// keeps outstanding at once -- in flight plus completed-but-unconsumed.
+/// Small enough not to open a socket storm against a single registry and to
+/// bound peak memory to this many tarballs, large enough that a tree of
+/// dozens of packages is limited by the slowest round trip rather than the
+/// sum of all of them.
+const PREFETCH_CONCURRENCY: usize = 8;
+
+/// Bounded-lookahead tarball prefetch consumed by the serial install loop in
+/// plan order.
+///
+/// An entry that is already installed (a warm tree), unsupported (non-http(s)
+/// `resolved`), or whose tarball is already in the cache is left to the serial
+/// path -- a local read is cheap, only network misses are worth overlapping.
+/// The candidates are queued in plan order; [`Prefetch::take`] spawns downloads
+/// from the queue until [`PREFETCH_CONCURRENCY`] are outstanding, then awaits
+/// until the requested index is ready. So peak memory is bounded by the window,
+/// not the sum of the whole tree's tarballs.
+///
+/// Every failure is carried as `Err`, not returned as a function error: the
+/// serial loop reports it for that entry, with the same diagnostic and the
+/// same optional-package rule it always applied. Nothing here fails the
+/// install on its own. A download task that panics or is cancelled (a
+/// `JoinError`) leaves its index unknown, so [`Prefetch::take`] returns `None`
+/// for it and the serial loop falls back to fetching it itself.
+struct Prefetch {
+    client: reqwest::Client,
+    cache: Option<PathBuf>,
+    /// Wanted plan indices not yet spawned, in plan order (front = next to
+    /// spawn).
+    queue: VecDeque<(usize, String, Option<String>)>,
+    /// In-flight downloads, keyed by tokio task id so a `JoinError` (which
+    /// carries its id) can be attributed back to a plan index.
+    joins: tokio::task::JoinSet<(usize, Result<Vec<u8>, String>)>,
+    task_ids: HashMap<tokio::task::Id, usize>,
+    /// Results awaited out of order, keyed by plan index, waiting for the
+    /// serial loop to reach them. The outstanding window is
+    /// `joins.len() + ready.len() <= PREFETCH_CONCURRENCY`.
+    ready: HashMap<usize, Result<Vec<u8>, String>>,
+    /// Plan indices whose task panicked, was cancelled, or was aborted: never
+    /// wanted again, so the serial loop falls back to fetching them.
+    failed_joins: HashSet<usize>,
+}
+
+impl Prefetch {
+    /// Selects the candidates from `plan` (the same synchronous checks the
+    /// serial loop makes: present-and-not-stale skip, http(s) only, and
+    /// `tarball_cache::has_in` skip) and returns a prefetch that has spawned
+    /// nothing yet. A cheap synchronous check, before any task is spawned.
+    fn new(
+        client: &reqwest::Client,
+        cache: Option<&Path>,
+        plan: &[(&str, &str, &LockfileEntry)],
+        project_dir: &Path,
+    ) -> Self {
+        let mut queue: VecDeque<(usize, String, Option<String>)> = VecDeque::new();
+        for (index, &(key, _, entry)) in plan.iter().enumerate() {
+            let Some(resolved) = entry.resolved.as_deref() else {
+                continue;
+            };
+            if !(resolved.starts_with("https://") || resolved.starts_with("http://")) {
+                continue;
+            }
+            let dest = project_dir.join(key);
+            let manifest_path = dest.join("package.json");
+            let present = manifest_path.is_file();
+            let stale =
+                present && installed_version_differs(&manifest_path, entry.version.as_deref());
+            if present && !stale {
+                continue;
+            }
+            if let (Some(sri), Some(dir)) = (entry.integrity.as_deref(), cache)
+                && crate::tarball_cache::has_in(dir, sri)
+            {
+                continue;
+            }
+            queue.push_back((index, resolved.to_string(), entry.integrity.clone()));
+        }
+        Self {
+            client: client.clone(),
+            cache: cache.map(Path::to_path_buf),
+            queue,
+            joins: tokio::task::JoinSet::new(),
+            task_ids: HashMap::new(),
+            ready: HashMap::new(),
+            failed_joins: HashSet::new(),
+        }
+    }
+
+    /// Spawns queued downloads until the outstanding window
+    /// (`in flight + completed-but-unconsumed`) reaches
+    /// [`PREFETCH_CONCURRENCY`]. Each spawned task drives its own download on
+    /// the install runtime; the window is bounded so buffered bytes never
+    /// exceed it.
+    fn fill(&mut self) {
+        while self.joins.len() + self.ready.len() < PREFETCH_CONCURRENCY {
+            let Some((index, url, integrity)) = self.queue.pop_front() else {
+                break;
+            };
+            let client = self.client.clone();
+            let cache = self.cache.clone();
+            let abort = self.joins.spawn(async move {
+                let result =
+                    prefetch_one(&client, cache.as_deref(), &url, integrity.as_deref()).await;
+                (index, result)
+            });
+            self.task_ids.insert(abort.id(), index);
+        }
+    }
+
+    /// Drives the window for the requested `plan_index` and returns its
+    /// prefetched result when the plan wanted it: `Some(Ok(bytes))` or
+    /// `Some(Err(message))`. Returns `None` when the index was never wanted
+    /// (skip/cache hit/non-http(s)) or its task panicked or was cancelled, so
+    /// the serial loop falls back to `fetch_and_extract` exactly as before.
+    ///
+    /// The install runtime is `current_thread`: spawned tasks only progress
+    /// while `block_on` polls them. Spawn order == plan order == consumption
+    /// order, and the window is filled with the earliest queued indices, so
+    /// the requested index is always either already ready, already in flight,
+    /// or the head of the spawnable window: either way awaiting join results
+    /// makes progress because the current-thread scheduler runs the spawned
+    /// tasks while `block_on` waits for them. No deadlock.
+    fn take(
+        &mut self,
+        rt: &tokio::runtime::Runtime,
+        plan_index: usize,
+    ) -> Option<Result<Vec<u8>, String>> {
+        // The serial loop asks in plan order; drop any queued index below the
+        // requested one that the loop never asked for (it cannot be wanted
+        // any more) so it cannot occupy the window.
+        while self.queue.front().is_some_and(|(i, _, _)| *i < plan_index) {
+            self.queue.pop_front();
+        }
+        if self.failed_joins.remove(&plan_index) {
+            return None;
+        }
+        // Nothing prefetched at all (a warm tree, or every candidate a cache
+        // hit): skip entering the runtime for each plan index the loop asks
+        // about.
+        if self.queue.is_empty() && self.joins.is_empty() && self.ready.is_empty() {
+            return None;
+        }
+        // Everything that spawns runs INSIDE `block_on`: `fill` calls
+        // `JoinSet::spawn` (`tokio::spawn`), which panics outside a runtime
+        // context. A ready hit still refills the window for the next index.
+        rt.block_on(async {
+            if let Some(result) = self.ready.remove(&plan_index) {
+                self.fill();
+                return Some(result);
+            }
+            self.fill();
+            loop {
+                // Checked each iteration because a `JoinError` may have
+                // marked the requested index failed while other results are
+                // still coming in.
+                if self.failed_joins.remove(&plan_index) {
+                    return None;
+                }
+                if let Some(result) = self.ready.remove(&plan_index) {
+                    return Some(result);
+                }
+                match self.joins.join_next_with_id().await {
+                    Some(Ok((id, (index, result)))) => {
+                        self.task_ids.remove(&id);
+                        if index == plan_index {
+                            return Some(result);
+                        }
+                        self.ready.insert(index, result);
+                        self.fill();
+                    }
+                    Some(Err(join_err)) => {
+                        // Task panicked or was cancelled (JoinError): mark its
+                        // plan index failed so take() returns None for it
+                        // instead of hanging or awaiting a task that is gone.
+                        let id = join_err.id();
+                        if let Some(index) = self.task_ids.remove(&id) {
+                            self.failed_joins.insert(index);
+                        }
+                        self.fill();
+                    }
+                    None => {
+                        // Nothing in flight and the requested index is neither
+                        // ready nor failed: it was never wanted (not queued:
+                        // skipped/cache hit/non-http(s)).
+                        return None;
+                    }
+                }
+            }
+        })
+    }
+}
+
+/// One prefetched tarball: the same cache-or-download-then-verify order
+/// [`tarball_bytes_with`] uses, async over the shared client (no nested
+/// `block_on`: this runs on the install runtime's own reactor).
+async fn prefetch_one(
+    client: &reqwest::Client,
+    cache: Option<&Path>,
+    url: &str,
+    integrity: Option<&str>,
+) -> Result<Vec<u8>, String> {
+    if let (Some(sri), Some(dir)) = (integrity, cache)
+        && let Some(hit) = crate::tarball_cache::get_in(dir, sri, verify_integrity)
+    {
+        return verify_integrity(&hit, sri).map(|()| hit);
+    }
+    let data = download_async_with_retry(client, url, 3).await?;
+    if let (Some(sri), Some(dir)) = (integrity, cache) {
+        crate::tarball_cache::put_in(dir, sri, &data, verify_integrity);
+    }
+    if let Some(sri) = integrity {
+        verify_integrity(&data, sri)?;
+    }
+    Ok(data)
+}
+
+/// [`download_with_retry`] as a future, for the prefetch tasks (which already
+/// run inside the runtime and must not call `Runtime::block_on`).
+async fn download_async_with_retry(
+    client: &reqwest::Client,
+    url: &str,
+    retries: usize,
+) -> Result<Vec<u8>, String> {
+    let mut last_err = String::new();
+    for attempt in 0..=retries {
+        if attempt > 0 {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+        let resp = match client.get(url).send().await {
+            Ok(resp) => resp,
+            Err(e) => {
+                last_err = format!("request to {url}: {e}");
+                continue;
+            }
+        };
+        let status = resp.status();
+        if !status.is_success() {
+            let msg = format!("HTTP {status} for {url}");
+            if !status_is_transient(status) {
+                return Err(msg);
+            }
+            last_err = msg;
+            continue;
+        }
+        match resp.bytes().await {
+            Ok(bytes) => return Ok(bytes.to_vec()),
+            Err(e) => {
+                last_err = format!("reading body from {url}: {e}");
+                continue;
+            }
+        }
+    }
+    Err(last_err)
+}
 
 fn fetch_and_extract(
     rt: &tokio::runtime::Runtime,
@@ -4975,5 +5254,623 @@ mod tests {
         server.join().unwrap();
         assert!(err.contains("404"), "{err}");
         assert_eq!(served.load(Ordering::SeqCst), 1);
+    }
+
+    /// More wanted tarballs than [`PREFETCH_CONCURRENCY`]: the window refills
+    /// as `take` consumes results, including the path where the requested
+    /// index is ALREADY in `ready` (the refill that spawns must still run on
+    /// the runtime -- `JoinSet::spawn` outside `block_on` panics).
+    ///
+    /// Determinism comes from a latch rather than a sleep: the server holds
+    /// p0's response until it has written the responses for p1..p7 (the rest
+    /// of the first window), so p0 necessarily lands last and `take(0)`
+    /// leaves the others in `ready`; `take(1)` then takes the refill branch.
+    /// The overlap is proven by the server seeing the whole window in flight
+    /// at once (8 requests, p0 blocked on the latch), and the bound is
+    /// asserted CLIENT-side after every take -- the server-side peak includes
+    /// the wake-up connection and is not the thing the window promises.
+    #[test]
+    fn prefetch_refills_the_window_deterministically_and_stays_bounded() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let count = PREFETCH_CONCURRENCY + 4;
+        let body = tarball_of(&[
+            ("package/package.json", r#"{"name":"p","version":"1.0.0"}"#),
+            ("package/index.js", "exports.p = true;\n"),
+        ]);
+        let integrity = sri_of(&body);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let peak = Arc::new(AtomicUsize::new(0));
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        // (number of non-p0 responses written, condvar waking p0's handler)
+        let answered: Arc<(Mutex<usize>, Condvar)> = Arc::new((Mutex::new(0), Condvar::new()));
+        let (inflight_srv, peak_srv) = (Arc::clone(&in_flight), Arc::clone(&peak));
+        let answered_srv = Arc::clone(&answered);
+        let body_srv = body.clone();
+        let server = std::thread::spawn(move || {
+            for conn in listener.incoming().take(count + 1) {
+                let Ok(mut conn) = conn else { break };
+                let current = inflight_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                peak_srv.fetch_max(current, Ordering::SeqCst);
+                let inf = Arc::clone(&inflight_srv);
+                let body_srv = body_srv.clone();
+                let answered = Arc::clone(&answered_srv);
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match conn.read(&mut byte) {
+                            Ok(1) => head.push(byte[0]),
+                            _ => break,
+                        }
+                    }
+                    if head.is_empty() {
+                        // The wake-up connection that ends the accept loop.
+                        inf.fetch_sub(1, Ordering::SeqCst);
+                        return;
+                    }
+                    let is_p0 = head.starts_with(b"GET /p0 ");
+                    if is_p0 {
+                        // Hold p0 until the rest of the first window has been
+                        // answered, so its result arrives last.
+                        let (lock, cvar) = &*answered;
+                        let mut done = lock.lock().unwrap();
+                        while *done < PREFETCH_CONCURRENCY - 1 {
+                            done = cvar.wait(done).unwrap();
+                        }
+                    }
+                    let _ = write!(
+                        conn,
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                        body_srv.len()
+                    );
+                    let _ = conn.write_all(&body_srv);
+                    if !is_p0 {
+                        let (lock, cvar) = &*answered;
+                        let mut done = lock.lock().unwrap();
+                        *done += 1;
+                        cvar.notify_all();
+                    }
+                    inf.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+        });
+
+        let project = fresh_dir("prefetch-window");
+        let entries: Vec<LockfileEntry> = (0..count)
+            .map(|i| LockfileEntry {
+                name: None,
+                version: Some("1.0.0".to_string()),
+                resolved: Some(format!("http://127.0.0.1:{port}/p{i}")),
+                integrity: Some(integrity.clone()),
+                bin: None,
+                link: false,
+                optional: false,
+                extraneous: false,
+                os: None,
+                cpu: None,
+                libc: None,
+            })
+            .collect();
+        let keys: Vec<String> = (0..count).map(|i| format!("node_modules/p{i}")).collect();
+        let names: Vec<String> = (0..count).map(|i| format!("p{i}")).collect();
+        let plan: Vec<(&str, &str, &LockfileEntry)> = (0..count)
+            .map(|i| (keys[i].as_str(), names[i].as_str(), &entries[i]))
+            .collect();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = http_client_builder().no_proxy().build().unwrap();
+        let mut prefetch = Prefetch::new(&client, None, &plan, &project);
+        let mut got: Vec<Option<Result<Vec<u8>, String>>> = Vec::with_capacity(count);
+        for i in 0..count {
+            got.push(prefetch.take(&rt, i));
+            assert!(
+                prefetch.joins.len() + prefetch.ready.len() <= PREFETCH_CONCURRENCY,
+                "after take({i}) the window is bounded: joins {} + ready {} <= {PREFETCH_CONCURRENCY}",
+                prefetch.joins.len(),
+                prefetch.ready.len()
+            );
+        }
+        // Wake the accept loop (its `.take(count + 1)` ends on this) and join.
+        let _ = std::net::TcpStream::connect(("127.0.0.1", port));
+        let _ = server.join();
+
+        for (i, slot) in got.iter().enumerate() {
+            assert!(
+                matches!(slot.as_ref(), Some(Ok(v)) if v == &body),
+                "entry {i} carries the tarball bytes: {:?}",
+                slot.as_ref().map(|r| r.as_ref().map(|v| v.len()))
+            );
+        }
+        assert!(
+            peak.load(Ordering::SeqCst) >= 2,
+            "the window overlapped downloads (peak in flight {})",
+            peak.load(Ordering::SeqCst)
+        );
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    // ── Prefetch / download tests against a loopback server ─────────────
+
+    /// A lockfile entry pointing at `resolved` with `integrity` -- the shape
+    /// every test in this block builds its plan from.
+    fn test_entry(resolved: String, integrity: Option<String>) -> LockfileEntry {
+        LockfileEntry {
+            name: None,
+            version: Some("1.0.0".to_string()),
+            resolved: Some(resolved),
+            integrity,
+            bin: None,
+            link: false,
+            optional: false,
+            extraneous: false,
+            os: None,
+            cpu: None,
+            libc: None,
+        }
+    }
+
+    /// A loopback HTTP server for the prefetch/download tests.
+    ///
+    /// Each request is answered on its own thread by `answer(path, n)`,
+    /// where `n` is the 1-based count of requests to that path; the returned
+    /// `(status, body)` becomes the response. The accept loop ends on a
+    /// connection that sends nothing -- what [`Loopback::stop`] does.
+    struct Loopback {
+        port: u16,
+        requests: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, usize>>>,
+        join: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl Loopback {
+        fn start(answer: impl Fn(&str, usize) -> (u16, Vec<u8>) + Send + Sync + 'static) -> Self {
+            use std::io::{Read, Write};
+            use std::sync::{Arc, Mutex};
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let requests: Arc<Mutex<std::collections::HashMap<String, usize>>> =
+                Arc::new(Mutex::new(std::collections::HashMap::new()));
+            let requests_srv = Arc::clone(&requests);
+            let answer = Arc::new(answer);
+            let join = std::thread::spawn(move || {
+                for conn in listener.incoming() {
+                    let Ok(mut conn) = conn else { break };
+                    let mut head = Vec::new();
+                    let mut byte = [0u8; 1];
+                    while !head.ends_with(b"\r\n\r\n") {
+                        match conn.read(&mut byte) {
+                            Ok(1) => head.push(byte[0]),
+                            _ => break,
+                        }
+                    }
+                    if head.is_empty() {
+                        // The wake-up connection.
+                        break;
+                    }
+                    let path = String::from_utf8_lossy(&head)
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("/")
+                        .to_string();
+                    let n = {
+                        let mut counts = requests_srv.lock().unwrap();
+                        let c = counts.entry(path.clone()).or_insert(0);
+                        *c += 1;
+                        *c
+                    };
+                    let answer = Arc::clone(&answer);
+                    std::thread::spawn(move || {
+                        let (status, body) = answer(&path, n);
+                        let reason = match status {
+                            200 => "OK",
+                            404 => "Not Found",
+                            503 => "Service Unavailable",
+                            _ => "Status",
+                        };
+                        let _ = write!(
+                            conn,
+                            "HTTP/1.1 {status} {reason}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = conn.write_all(&body);
+                    });
+                }
+            });
+            Self {
+                port,
+                requests,
+                join: Some(join),
+            }
+        }
+
+        fn url(&self, path: &str) -> String {
+            format!("http://127.0.0.1:{}{path}", self.port)
+        }
+
+        fn count(&self, path: &str) -> usize {
+            self.requests
+                .lock()
+                .unwrap()
+                .get(path)
+                .copied()
+                .unwrap_or(0)
+        }
+
+        fn total(&self) -> usize {
+            self.requests.lock().unwrap().values().sum()
+        }
+
+        /// Never-returning `start` for a test that only needs
+        /// `has_in`/`take` answers: kept unused-free by `stop`.
+        fn stop(&mut self) {
+            let _ = std::net::TcpStream::connect(("127.0.0.1", self.port));
+            if let Some(join) = self.join.take() {
+                let _ = join.join();
+            }
+        }
+    }
+
+    #[test]
+    fn prefetch_skips_a_cache_hit_index_mid_plan_and_keeps_later_results() {
+        let body = tarball_of(&[
+            ("package/package.json", r#"{"name":"p","version":"1.0.0"}"#),
+            ("package/index.js", "exports.p = true;\n"),
+        ]);
+        let integrity = sri_of(&body);
+        // Index 1 is a different package (its own bytes and integrity), so
+        // its cache hit does not also cover 0 and 2.
+        let cached_body = tarball_of(&[
+            (
+                "package/package.json",
+                r#"{"name":"cached","version":"1.0.0"}"#,
+            ),
+            ("package/index.js", "exports.cached = true;\n"),
+        ]);
+        let cached_integrity = sri_of(&cached_body);
+        let body_srv = body.clone();
+        let mut server = Loopback::start(move |_path, _n| (200, body_srv.clone()));
+
+        let cache_dir = fresh_dir("prefetch-cache-hit").join("tarballs");
+        crate::tarball_cache::put_in(
+            &cache_dir,
+            &cached_integrity,
+            &cached_body,
+            verify_integrity,
+        );
+
+        let project = fresh_dir("prefetch-cache-hit-project");
+        let entries: Vec<LockfileEntry> = (0..3)
+            .map(|i| {
+                let sri = if i == 1 {
+                    cached_integrity.clone()
+                } else {
+                    integrity.clone()
+                };
+                test_entry(server.url(&format!("/p{i}")), Some(sri))
+            })
+            .collect();
+        let plan: Vec<(&str, &str, &LockfileEntry)> = vec![
+            ("node_modules/p0", "p0", &entries[0]),
+            ("node_modules/p1", "p1", &entries[1]),
+            ("node_modules/p2", "p2", &entries[2]),
+        ];
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = http_client_builder().no_proxy().build().unwrap();
+        let mut prefetch = Prefetch::new(&client, Some(&cache_dir), &plan, &project);
+        let got: Vec<_> = (0..3).map(|i| prefetch.take(&rt, i)).collect();
+        server.stop();
+
+        assert!(
+            matches!(got[0].as_ref(), Some(Ok(v)) if v == &body),
+            "index 0 carries the tarball bytes: {:?}",
+            got[0]
+        );
+        assert!(
+            got[1].is_none(),
+            "index 1 is a cache hit, left to the serial path: {:?}",
+            got[1]
+        );
+        assert!(
+            matches!(got[2].as_ref(), Some(Ok(v)) if v == &body),
+            "index 2 still carries the tarball bytes: {:?}",
+            got[2]
+        );
+        assert_eq!(server.count("/p0"), 1, "index 0 was fetched");
+        assert_eq!(server.count("/p1"), 0, "the cached index was never fetched");
+        assert_eq!(server.count("/p2"), 1, "index 2 was fetched");
+        assert_eq!(server.total(), 2, "the server saw exactly two requests");
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn prefetch_integrity_mismatch_is_an_error_and_stores_nothing() {
+        let genuine = tarball_of(&[
+            ("package/package.json", r#"{"name":"p","version":"1.0.0"}"#),
+            ("package/index.js", "exports.genuine = true;\n"),
+        ]);
+        let served = tarball_of(&[
+            ("package/package.json", r#"{"name":"p","version":"9.9.9"}"#),
+            ("package/index.js", "exports.tampered = true;\n"),
+        ]);
+        let integrity = sri_of(&genuine);
+        let served_srv = served.clone();
+        let mut server = Loopback::start(move |_path, _n| (200, served_srv.clone()));
+
+        let cache_dir = fresh_dir("prefetch-mismatch").join("tarballs");
+        let project = fresh_dir("prefetch-mismatch-project");
+        let entry = test_entry(server.url("/p0"), Some(integrity.clone()));
+        let plan = [("node_modules/p0", "p0", &entry)];
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = http_client_builder().no_proxy().build().unwrap();
+        let mut prefetch = Prefetch::new(&client, Some(&cache_dir), &plan, &project);
+        let got = prefetch.take(&rt, 0);
+        server.stop();
+
+        let msg = match got {
+            Some(Err(msg)) => msg,
+            other => panic!("expected Some(Err(...)) for a mismatched tarball, got {other:?}"),
+        };
+        assert!(
+            msg.contains("integrity"),
+            "the error names the integrity check: {msg}"
+        );
+        assert!(
+            !crate::tarball_cache::has_in(&cache_dir, &integrity),
+            "a tarball that fails verification must not land in the cache"
+        );
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn prefetch_isolates_a_failure_before_the_last_index() {
+        let body = tarball_of(&[
+            ("package/package.json", r#"{"name":"p","version":"1.0.0"}"#),
+            ("package/index.js", "exports.p = true;\n"),
+        ]);
+        let integrity = sri_of(&body);
+        let body_srv = body.clone();
+        let mut server = Loopback::start(move |path, _n| {
+            if path == "/p1" {
+                (404, Vec::new())
+            } else {
+                (200, body_srv.clone())
+            }
+        });
+        let project = fresh_dir("prefetch-mid-failure");
+        let entries: Vec<LockfileEntry> = (0..3)
+            .map(|i| test_entry(server.url(&format!("/p{i}")), Some(integrity.clone())))
+            .collect();
+        let plan: Vec<(&str, &str, &LockfileEntry)> = vec![
+            ("node_modules/p0", "p0", &entries[0]),
+            ("node_modules/p1", "p1", &entries[1]),
+            ("node_modules/p2", "p2", &entries[2]),
+        ];
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = http_client_builder().no_proxy().build().unwrap();
+        let mut prefetch = Prefetch::new(&client, None, &plan, &project);
+        let got: Vec<_> = (0..3).map(|i| prefetch.take(&rt, i)).collect();
+        server.stop();
+
+        assert!(
+            matches!(got[0].as_ref(), Some(Ok(v)) if v == &body),
+            "index 0 succeeds: {:?}",
+            got[0]
+        );
+        assert!(
+            got[1]
+                .as_ref()
+                .is_some_and(|r| r.as_ref().is_err_and(|e| e.contains("404"))),
+            "index 1 carries its own 404 error: {:?}",
+            got[1]
+        );
+        assert!(
+            matches!(got[2].as_ref(), Some(Ok(v)) if v == &body),
+            "index 2 succeeds after the failure: {:?}",
+            got[2]
+        );
+        let _ = std::fs::remove_dir_all(&project);
+    }
+
+    #[test]
+    fn download_async_with_retry_retries_transient_status_and_stops_on_404() {
+        let body = b"the flaky tarball bytes".to_vec();
+        let body_srv = body.clone();
+        let mut server = Loopback::start(move |path, n| match path {
+            "/flaky" => {
+                if n <= 2 {
+                    (503, Vec::new())
+                } else {
+                    (200, body_srv.clone())
+                }
+            }
+            "/missing" => (404, Vec::new()),
+            "/always503" => (503, Vec::new()),
+            _ => (404, Vec::new()),
+        });
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = http_client_builder().no_proxy().build().unwrap();
+
+        // The retry sleep is real time here (tokio's `test-util` is off), so
+        // this test pays ~1 s for /flaky's two retries and ~1.5 s for
+        // /always503's three.
+        let got = rt
+            .block_on(download_async_with_retry(&client, &server.url("/flaky"), 3))
+            .expect("two 503s are retried into a 200");
+        assert_eq!(got, body);
+        assert_eq!(server.count("/flaky"), 3, "two retries, then success");
+
+        let err = rt
+            .block_on(download_async_with_retry(
+                &client,
+                &server.url("/missing"),
+                3,
+            ))
+            .unwrap_err();
+        assert!(err.contains("404"), "{err}");
+        assert_eq!(server.count("/missing"), 1, "a 404 is final: no retry");
+
+        let err = rt
+            .block_on(download_async_with_retry(
+                &client,
+                &server.url("/always503"),
+                3,
+            ))
+            .unwrap_err();
+        assert!(err.contains("503"), "{err}");
+        assert_eq!(
+            server.count("/always503"),
+            4,
+            "the first attempt plus three retries"
+        );
+        server.stop();
+    }
+
+    #[test]
+    fn sync_and_async_download_errors_for_404_are_identical() {
+        let mut server = Loopback::start(|_path, _n| (404, Vec::new()));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = http_client_builder().no_proxy().build().unwrap();
+        let url = server.url("/pkg/-/pkg-1.0.0.tgz");
+
+        let sync_err = download_with_retry(&rt, &client, &url, 3).unwrap_err();
+        let after_sync = server.count("/pkg/-/pkg-1.0.0.tgz");
+        let async_err = rt
+            .block_on(download_async_with_retry(&client, &url, 3))
+            .unwrap_err();
+        let after_async = server.count("/pkg/-/pkg-1.0.0.tgz");
+        server.stop();
+
+        assert_eq!(sync_err, async_err, "both paths word the error alike");
+        assert!(sync_err.contains("404"), "{sync_err}");
+        assert_eq!(after_sync, 1, "the sync path asked exactly once");
+        assert_eq!(
+            after_async, 2,
+            "the async path added exactly one request of its own"
+        );
+    }
+
+    #[test]
+    fn a_failed_prefetched_optional_entry_is_a_warning_not_an_error() {
+        let mut server = Loopback::start(|_path, _n| (404, Vec::new()));
+        let url = server.url("/opt/-/opt-1.0.0.tgz");
+        let tmp = fresh_dir("optional-prefetch-404");
+        let lockfile = serde_json::json!({
+            "name": "opt-project",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "packages": {
+                "": {"name": "opt-project", "version": "1.0.0"},
+                "node_modules/opt": {
+                    "version": "1.0.0",
+                    "resolved": url,
+                    "integrity": "sha512-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==",
+                    "optional": true
+                }
+            }
+        });
+        std::fs::write(tmp.join("package-lock.json"), format!("{lockfile:#}\n")).unwrap();
+
+        let outcome = install(&tmp, true, false);
+        server.stop();
+
+        let errors = match outcome {
+            Ok(InstallOutcome::Partial {
+                installed, errors, ..
+            }) => {
+                assert_eq!(installed, 0, "nothing was installed");
+                errors
+            }
+            other => panic!("a warning must not fail the install; got {other:?}"),
+        };
+        assert!(
+            errors.iter().all(|d| d.severity != Severity::Error),
+            "no Error diagnostic: {errors:?}"
+        );
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0].code, "OAM-PKG0004");
+        assert_eq!(
+            errors[0].severity,
+            Severity::Warning,
+            "an optional package's failed fetch is a warning"
+        );
+        assert!(
+            errors[0]
+                .message
+                .contains("optional package node_modules/opt was not installed"),
+            "{}",
+            errors[0].message
+        );
+        assert_eq!(
+            server.count("/opt/-/opt-1.0.0.tgz"),
+            1,
+            "the 404 came from the prefetched attempt, and was not retried"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn prefetch_new_skips_a_cached_tarball_and_serial_path_serves_it_with_no_network() {
+        let body = tarball_of(&[
+            (
+                "package/package.json",
+                r#"{"name":"cached","version":"1.0.0"}"#,
+            ),
+            ("package/index.js", "exports.cached = true;\n"),
+        ]);
+        let integrity = sri_of(&body);
+        let tmp = fresh_dir("prefetch-cache-wiring");
+        let cache_dir = tmp.join("tarballs");
+        crate::tarball_cache::put_in(&cache_dir, &integrity, &body, verify_integrity);
+        let project = tmp.join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        // Nothing listens on port 1: any network attempt would fail loudly.
+        let dead = "http://127.0.0.1:1/never".to_string();
+        let entry = test_entry(dead.clone(), Some(integrity.clone()));
+        let plan = [("node_modules/p", "p", &entry)];
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = http_client_builder().no_proxy().build().unwrap();
+
+        let mut prefetch = Prefetch::new(&client, Some(&cache_dir), &plan, &project);
+        assert!(
+            prefetch.take(&rt, 0).is_none(),
+            "a cache hit is left to the serial path, so the prefetch queues nothing"
+        );
+
+        // The serial path's lookup is `tarball_bytes_with` (the explicit-cache
+        // form `tarball_bytes` -> `fetch_and_extract` uses): the cached bytes
+        // are served without touching the dead URL, and they extract.
+        let got = tarball_bytes_with(Some(&cache_dir), &rt, &client, &dead, Some(&integrity))
+            .expect("the cached tarball is served with no network");
+        assert_eq!(got, body);
+        let dest = project.join("node_modules/p");
+        extract_tarball_with(&got, &dest, false, &mut Vec::new()).unwrap();
+        assert!(dest.join("index.js").is_file());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
