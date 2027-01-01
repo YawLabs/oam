@@ -835,7 +835,7 @@ pub fn install_with_options(
 
     // A4: now that the tree and .bin shims are in place, run the lifecycle
     // scripts collected from trusted packages.
-    run_lifecycle_scripts(&pending_scripts, &node_modules, strict_scripts, &mut errors);
+    run_lifecycle_scripts(&pending_scripts, strict_scripts, &mut errors);
 
     // --precompile walks EVERY package in the lockfile, not just the ones
     // extracted by THIS call: a warm tree (a prior `oam install` without the
@@ -2111,15 +2111,25 @@ pub(crate) fn prune_stale_bin_shims(
 /// `node_modules`: the root `node_modules/.bin` and
 /// `<pkg>/node_modules/.bin` at every nesting level, found by walking the
 /// tree on disk (so a nested `.bin` whose owning package has left the
-/// lockfile is still swept). Dot-entries (`.bin`, `.oam`, ...) and symlinked
-/// directories (workspace links, which may point anywhere or loop) are not
-/// descended, and unreadable directories are skipped. Sorted, so the walk
-/// order -- and the order of the returned removed names -- is deterministic.
+/// lockfile is still swept).
+///
+/// The walk descends ONLY the `node_modules` structure: from a
+/// `node_modules` directory it visits package directories (a plain name, or
+/// a `@scope/name` pair), and from a package directory it looks ONLY at its
+/// `node_modules` child. A package's own source tree (`lib/`, `dist/`,
+/// `test/fixtures/...`) can hold anything -- a `node_modules/.bin` under a
+/// fixture is NOT one oam wrote -- and walking it would be an unbounded
+/// readdir over every installed package. Dot-entries (`.bin`, `.oam`, ...),
+/// symlinked directories (workspace links, which may point anywhere or
+/// loop) and unreadable directories are skipped. Sorted, so the walk order
+/// -- and the order of the returned removed names -- is deterministic.
 fn nested_bin_dirs(node_modules: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     if node_modules.join(".bin").is_dir() {
         out.push(node_modules.join(".bin"));
     }
+    // A `node_modules` directory to scan: each non-dot, non-link child dir is a
+    // package (a `@scope` dir is descended one level into its members).
     let mut stack: Vec<PathBuf> = vec![node_modules.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Ok(read) = std::fs::read_dir(&dir) else {
@@ -2138,15 +2148,44 @@ fn nested_bin_dirs(node_modules: &Path) -> Vec<PathBuf> {
                 continue;
             }
             let path = item.path();
-            let nested_bin = path.join("node_modules").join(".bin");
-            if nested_bin.is_dir() {
-                out.push(nested_bin);
+            if name.starts_with('@') {
+                // A scope directory: its children are the packages. Descend
+                // once (never infinite: the children are treated as packages).
+                if let Ok(members) = std::fs::read_dir(&path) {
+                    for member in members.flatten() {
+                        let mname = member.file_name().into_string().unwrap_or_default();
+                        if mname.is_empty() || mname.starts_with('.') {
+                            continue;
+                        }
+                        if !member.file_type().is_ok_and(|t| t.is_dir()) {
+                            continue;
+                        }
+                        visit_package_dir(&member.path(), &mut out, &mut stack);
+                    }
+                }
+            } else {
+                visit_package_dir(&path, &mut out, &mut stack);
             }
-            stack.push(path);
         }
     }
     out.sort();
     out
+}
+
+/// For one package directory found under a `node_modules`: record its own
+/// `node_modules/.bin` if that exists, and queue its `node_modules` (when it
+/// is a directory) to be scanned for further nesting. Nothing else inside the
+/// package (its source tree) is ever read.
+fn visit_package_dir(pkg_dir: &Path, out: &mut Vec<PathBuf>, stack: &mut Vec<PathBuf>) {
+    let nested = pkg_dir.join("node_modules");
+    if !nested.is_dir() || nested.is_symlink() {
+        return;
+    }
+    let nested_bin = nested.join(".bin");
+    if nested_bin.is_dir() {
+        out.push(nested_bin);
+    }
+    stack.push(nested);
 }
 
 /// Removes the `.bin` shims a lockfile no longer justifies -- from the root
@@ -2209,9 +2248,9 @@ pub(crate) fn link_bins(
     let mut sorted: Vec<(&str, &LockfileEntry)> = packages.to_vec();
     sorted.sort_by_key(|(key, _)| *key);
 
-    // bin_dir -> (command name -> target inside its package), the inner map
-    // insertion-ordered by package key and then by declared name; a repeated
-    // name keeps the first target.
+    // bin_dir -> (command name -> target inside its package); keys are the
+    // command names, and a repeated name keeps the first target seen in
+    // lockfile-key order (insertion, then `or_insert` never overwrites).
     let mut groups: BTreeMap<PathBuf, BTreeMap<String, PathBuf>> = BTreeMap::new();
 
     for (key, entry) in &sorted {
@@ -2646,7 +2685,6 @@ fn resolved_url_names(url: &str, name: &str) -> bool {
 /// environments.
 fn run_lifecycle_scripts(
     pending: &[PendingScripts],
-    node_modules: &Path,
     strict_scripts: bool,
     errors: &mut Vec<Diagnostic>,
 ) {
@@ -2669,13 +2707,12 @@ fn run_lifecycle_scripts(
         return;
     }
 
-    let project_root = node_modules.parent().unwrap_or(node_modules);
     for pkg in pending {
         // npm's PATH rule: the `node_modules/.bin` of the script's own
-        // directory, then of each ancestor up to the project root, nearest
+        // directory, then of each ancestor up to the filesystem root, nearest
         // first -- so a nested package finds its nested deps' bins BEFORE
         // the root ones of the same name.
-        let bin_dirs = script_bin_dirs(&pkg.pkg_dir, project_root);
+        let bin_dirs = script_bin_dirs(&pkg.pkg_dir);
         let mut all_ok = true;
         for (phase, cmd) in &pkg.scripts {
             if let Err(e) = run_one_script(cmd, phase, &pkg.pkg_dir, &bin_dirs) {
@@ -2761,20 +2798,19 @@ fn strict_scripts_env() -> bool {
 }
 
 /// The `node_modules/.bin` directories on a lifecycle script's PATH, npm's
-/// rule: `<dir>/node_modules/.bin` for `pkg_dir` and every ancestor up to and
-/// including `project_root`, nearest first. Only directories that exist are
-/// included, and a directory is listed once (the first, nearest occurrence
-/// wins).
-fn script_bin_dirs(pkg_dir: &Path, project_root: &Path) -> Vec<PathBuf> {
+/// rule (`run-script/lib/set-path.js`): `<dir>/node_modules/.bin` for
+/// `pkg_dir` and every ancestor up to the filesystem root, nearest first.
+/// Only directories that exist are included, and a directory is listed once
+/// (the first, nearest occurrence wins). The walk does not stop at the
+/// project root -- npm keeps going above it, so an outer
+/// `node_modules/.bin` lands on a script's PATH there too.
+fn script_bin_dirs(pkg_dir: &Path) -> Vec<PathBuf> {
     let mut dirs: Vec<PathBuf> = Vec::new();
     let mut cur = Some(pkg_dir);
     while let Some(dir) = cur {
         let bin = dir.join("node_modules").join(".bin");
         if bin.is_dir() && !dirs.contains(&bin) {
             dirs.push(bin);
-        }
-        if dir == project_root {
-            break;
         }
         cur = dir.parent();
     }
@@ -3501,7 +3537,7 @@ mod tests {
             is_optional: false,
         }];
         let mut errors = Vec::new();
-        run_lifecycle_scripts(&pending, &nm, false, &mut errors);
+        run_lifecycle_scripts(&pending, false, &mut errors);
 
         assert!(errors.is_empty(), "script should succeed; got {errors:?}");
         assert!(
@@ -5350,10 +5386,12 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    /// `script_bin_dirs` walks from the package directory up to the project
-    /// root, nearest first, and includes only directories that exist.
+    /// `script_bin_dirs` walks from the package directory up to the
+    /// filesystem root, nearest first, and includes only directories that
+    /// exist -- the project root is not a stop (npm's set-path.js does not
+    /// stop there either).
     #[test]
-    fn script_bin_dirs_walks_up_to_the_project_root_nearest_first() {
+    fn script_bin_dirs_walks_up_from_the_package_nearest_first() {
         let tmp = fresh_dir("script-bin-dirs");
         let nm = tmp.join("node_modules");
         let pkg = nm.join("zeta/node_modules/tool");
@@ -5363,12 +5401,15 @@ mod tests {
         std::fs::create_dir_all(&nested_bin).unwrap();
         // No `.bin` at the pkg level or under zeta.
 
-        let dirs = script_bin_dirs(&pkg, &tmp);
-        assert_eq!(dirs, vec![nested_bin, nm.join(".bin")]);
-        // A top-level package sees only the root .bin.
+        let dirs = script_bin_dirs(&pkg);
+        assert_eq!(dirs, vec![nested_bin.clone(), nm.join(".bin")]);
+        // A top-level package starts at the root .bin.
         let top = nm.join("alpha");
         std::fs::create_dir_all(&top).unwrap();
-        assert_eq!(script_bin_dirs(&top, &tmp), vec![nm.join(".bin")]);
+        let top_dirs = script_bin_dirs(&top);
+        assert_eq!(top_dirs[0], nm.join(".bin"));
+        // No `.bin` exists above the temp dir, so nothing else is added.
+        assert_eq!(top_dirs, vec![nm.join(".bin")]);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -5442,7 +5483,7 @@ mod tests {
             is_optional: false,
         }];
         let mut errors = Vec::new();
-        run_lifecycle_scripts(&pending, &nm, false, &mut errors);
+        run_lifecycle_scripts(&pending, false, &mut errors);
         // The shim runs the script with `node`; if node is missing from this
         // host's PATH that is an environment issue, not a PATH-wiring one --
         // assert the wiring through the error message in that case.
@@ -5473,7 +5514,7 @@ mod tests {
         std::fs::create_dir_all(&nested_bin).unwrap();
         std::fs::create_dir_all(nm.join(".bin")).unwrap();
         std::fs::create_dir_all(&pkg).unwrap();
-        let dirs = script_bin_dirs(&pkg, &tmp);
+        let dirs = script_bin_dirs(&pkg);
         assert_eq!(dirs, vec![nested_bin, nm.join(".bin")]);
         // Prepending via join_paths keeps the order (the first entry wins).
         let mut paths = dirs.clone();
@@ -5625,7 +5666,7 @@ mod tests {
             is_optional: false,
         }];
         let mut errors = Vec::new();
-        run_lifecycle_scripts(&pending, &nm, false, &mut errors);
+        run_lifecycle_scripts(&pending, false, &mut errors);
 
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert_eq!(errors[0].code, "OAM-PKG0009");
@@ -5662,7 +5703,7 @@ mod tests {
             is_optional: true,
         }];
         let mut errors = Vec::new();
-        run_lifecycle_scripts(&pending, &nm, false, &mut errors);
+        run_lifecycle_scripts(&pending, false, &mut errors);
 
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert_eq!(errors[0].code, "OAM-PKG0009");
@@ -5724,7 +5765,7 @@ mod tests {
             },
         ];
         let mut errors = Vec::new();
-        run_lifecycle_scripts(&pending, &nm, false, &mut errors);
+        run_lifecycle_scripts(&pending, false, &mut errors);
 
         assert_eq!(errors.len(), 1, "{errors:?}");
         assert_eq!(errors[0].code, "OAM-PKG0009");
@@ -5763,7 +5804,6 @@ mod tests {
                 marker_path: script_marker_path(&scripts_ran_dir, "node_modules/required"),
                 is_optional: false,
             }],
-            &nm,
             false,
             &mut errors,
         );

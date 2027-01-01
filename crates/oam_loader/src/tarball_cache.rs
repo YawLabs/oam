@@ -501,8 +501,12 @@ mod tests {
         assert_eq!(calls.get(), 0, "put_verified stores without verifying");
 
         // A failing verify on get_in still counts once and is a miss.
-        assert!(get_in(&dir, &integrity, |_, _| Err("no".to_owned())).is_none());
-        assert_eq!(calls.get(), 0);
+        let got = get_in(&dir, &integrity, |data, integrity| {
+            counting(data, integrity)?;
+            Err("no".to_owned())
+        });
+        assert!(got.is_none());
+        assert_eq!(calls.get(), 1, "a failing get_in still verifies once");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

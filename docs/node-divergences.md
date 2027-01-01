@@ -1642,7 +1642,7 @@ succeeds. npm runs them. Packages that compile a native addon or download a bina
 
 **`oam trust add <package>` makes `oam install` run that package's scripts** — through the
 platform shell (`sh -c` / `cmd /d /s /c`, the script passed verbatim as npm does), in the package's directory, with the
-package's `node_modules/.bin` directories on `PATH` -- its own directory's and each ancestor's up to the project root,
+package's `node_modules/.bin` directories on `PATH` -- its own directory's and each ancestor's up to the filesystem root,
 nearest first, as npm does -- and with your privileges, after the tree and the bin shims exist. It is not a
 way to quiet the warning: trust a package only if you would run its install script by
 hand. The list is per project (`.oam/trust.json`) or global (`--global`). A script that
