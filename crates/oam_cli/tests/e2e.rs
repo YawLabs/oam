@@ -40283,6 +40283,156 @@ fn remove_drops_the_package_from_the_manifest_and_the_lockfile() {
     );
 }
 
+/// `oam remove` sweeps NESTED `.bin` shims: the removed package's nested
+/// `node_modules/.bin` goes with its directory, and a dangling shim left in a
+/// SURVIVING package's nested `.bin` (here `keep/node_modules/.bin/gone`, no
+/// package behind it) is swept, while a nested command a surviving nested
+/// package still declares (`keep/node_modules/subtool`'s `subtool-cli`) keeps
+/// its shim.
+#[test]
+fn remove_sweeps_nested_bin_shims_of_a_removed_nested_package() {
+    let manifest = write_temp(
+        "remove-nested-bins/package.json",
+        r#"{
+  "name": "remove-nested-bins",
+  "version": "1.0.0",
+  "dependencies": {
+    "keep": "1.0.0",
+    "zeta": "1.0.0"
+  }
+}"#,
+    );
+    let dir = manifest.parent().unwrap();
+    write_temp(
+        "remove-nested-bins/package-lock.json",
+        r#"{
+  "name": "remove-nested-bins",
+  "version": "1.0.0",
+  "lockfileVersion": 3,
+  "requires": true,
+  "packages": {
+    "": {
+      "name": "remove-nested-bins",
+      "version": "1.0.0",
+      "dependencies": { "keep": "1.0.0", "zeta": "1.0.0" }
+    },
+    "node_modules/keep": {
+      "version": "1.0.0",
+      "dependencies": { "subtool": "1.0.0" }
+    },
+    "node_modules/keep/node_modules/subtool": {
+      "version": "1.0.0",
+      "bin": { "subtool-cli": "bin/subtool.js" }
+    },
+    "node_modules/zeta": {
+      "version": "1.0.0",
+      "dependencies": { "semver": "1.0.0" }
+    },
+    "node_modules/zeta/node_modules/semver": {
+      "version": "1.0.0",
+      "bin": { "semver-cli": "bin/semver.js" }
+    },
+    "node_modules/zeta/node_modules/other": {
+      "version": "1.0.0",
+      "bin": { "other-cli": "bin/other.js" }
+    }
+  }
+}"#,
+    );
+
+    // The on-disk tree, already installed at the lockfile's versions (so the
+    // reconcile step after the removal fetches nothing).
+    let nm = dir.join("node_modules");
+    let write_pkg = |rel: &str, manifest_json: &str, bin_rel: Option<&str>| {
+        let pkg = nm.join(rel);
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::write(pkg.join("package.json"), manifest_json).unwrap();
+        if let Some(bin) = bin_rel {
+            let bin_path = pkg.join(bin);
+            std::fs::create_dir_all(bin_path.parent().unwrap()).unwrap();
+            std::fs::write(&bin_path, "#!/usr/bin/env node\n").unwrap();
+        }
+    };
+    write_pkg("keep", r#"{"name":"keep","version":"1.0.0"}"#, None);
+    write_pkg(
+        "keep/node_modules/subtool",
+        r#"{"name":"subtool","version":"1.0.0","bin":{"subtool-cli":"bin/subtool.js"}}"#,
+        Some("bin/subtool.js"),
+    );
+    write_pkg("zeta", r#"{"name":"zeta","version":"1.0.0"}"#, None);
+    write_pkg(
+        "zeta/node_modules/semver",
+        r#"{"name":"semver","version":"1.0.0","bin":{"semver-cli":"bin/semver.js"}}"#,
+        Some("bin/semver.js"),
+    );
+    write_pkg(
+        "zeta/node_modules/other",
+        r#"{"name":"other","version":"1.0.0","bin":{"other-cli":"bin/other.js"}}"#,
+        Some("bin/other.js"),
+    );
+
+    // A shim named `name` in `bin_dir`, pointing at the relative `target`.
+    // Unix: a symlink (dangling when `target` does not exist). Windows: a
+    // `.cmd` file, which the sweep treats as oam-shaped.
+    let write_shim = |bin_dir: &std::path::Path, name: &str, target: &str| {
+        std::fs::create_dir_all(bin_dir).unwrap();
+        #[cfg(unix)]
+        {
+            let _ = target;
+            std::os::unix::fs::symlink(target, bin_dir.join(name)).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let _ = target;
+            std::fs::write(bin_dir.join(format!("{name}.cmd")), "@ECHO off\r\n").unwrap();
+        }
+    };
+    let nested_keep_bin = nm.join("keep/node_modules/.bin");
+    write_shim(&nested_keep_bin, "subtool-cli", "../subtool/bin/subtool.js");
+    // Nothing exists at keep/node_modules/gone: a dangling shim the sweep must
+    // take (unix) / an undeclared `.cmd` (Windows).
+    write_shim(&nested_keep_bin, "gone", "../gone/bin/gone.js");
+    let nested_zeta_bin = nm.join("zeta/node_modules/.bin");
+    write_shim(&nested_zeta_bin, "semver-cli", "../semver/bin/semver.js");
+    write_shim(&nested_zeta_bin, "other-cli", "../other/bin/other.js");
+
+    let out = std::process::Command::new(env!("CARGO_BIN_EXE_oam"))
+        .suite_env()
+        .args(["remove", "zeta"])
+        .current_dir(dir)
+        .env("OAM_CACHE_DIR", dir.join("oam-cache"))
+        .output_within_deadline();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+
+    // The removed package's directory -- and its nested `.bin` -- is gone.
+    assert!(
+        !nm.join("zeta").exists(),
+        "zeta and its nested node_modules (and .bin) are pruned: {stderr}"
+    );
+    // The surviving nested package's declared shim stays.
+    let shim_name = |n: &str| {
+        if cfg!(windows) {
+            format!("{n}.cmd")
+        } else {
+            n.to_string()
+        }
+    };
+    assert!(
+        nested_keep_bin.join(shim_name("subtool-cli")).is_file(),
+        "a surviving nested package's declared shim is kept: {stderr}"
+    );
+    // The dangling/undeclared nested shim is swept by `oam remove`.
+    assert!(
+        std::fs::symlink_metadata(nested_keep_bin.join(shim_name("gone"))).is_err(),
+        "the stale nested shim is swept: {stderr}"
+    );
+    assert!(
+        stderr.contains("stale .bin shim") && stderr.contains("gone"),
+        "the sweep reports the removed shim; stderr: {stderr}"
+    );
+}
+
 #[test]
 fn remove_reports_an_absent_name_and_changes_nothing() {
     let manifest = write_temp(

@@ -1641,8 +1641,9 @@ succeeds. npm runs them. Packages that compile a native addon or download a bina
 `postinstall` will install but not work until they are trusted.
 
 **`oam trust add <package>` makes `oam install` run that package's scripts** — through the
-platform shell (`sh -c` / `cmd /d /s /c`, the script passed verbatim as npm does), in the package's directory, with `node_modules/.bin`
-on `PATH` and with your privileges, after the tree and the bin shims exist. It is not a
+platform shell (`sh -c` / `cmd /d /s /c`, the script passed verbatim as npm does), in the package's directory, with the
+package's `node_modules/.bin` directories on `PATH` -- its own directory's and each ancestor's up to the filesystem root,
+nearest first, as npm does -- and with your privileges, after the tree and the bin shims exist. It is not a
 way to quiet the warning: trust a package only if you would run its install script by
 hand. The list is per project (`.oam/trust.json`) or global (`--global`). A script that
 fails is an `OAM-PKG0009` error and the install is partial; the other packages' scripts
@@ -1678,11 +1679,15 @@ this platform is skipped (a required one is an `OAM-PKG0004` error, npm's `EBADP
 and an optional package that fails to download is a warning. Not done yet: workspace and
 `file:` directory links are not created (one `OAM-PKG0004` warning lists them), only
 `http(s)` tarball URLs are fetched (`git+` and `file:` tarballs are an `OAM-PKG0004`
-error), `libc` is not filtered on, only top-level packages get commands in
-`node_modules/.bin` (npm also gives a nested package a `.bin` beside it), and a command in
+error), `libc` is not filtered on, and a command in
 `node_modules/.bin` runs under `node`, not oam -- the Windows `.cmd` shim calls `node`
 directly and the POSIX one is a link to a script whose `#!` line usually names it -- so
-running one needs a `node` on `PATH`.
+running one needs a `node` on `PATH`. Bin shims follow npm's layout: every package with a
+`bin` field gets its shims in the `.bin` of its nearest enclosing `node_modules` directory
+(the root `node_modules/.bin` for a top-level package, `node_modules/zeta/node_modules/.bin`
+for a package nested under `zeta`), and within one `.bin` the first package in lockfile-key
+order wins a command-name collision. `oam install` does not remove stale bin shims as it
+runs; `oam remove` sweeps them from the root `.bin` and every nested `.bin`.
 
 ### 12. JSX runtime retargeting (no longer a divergence)
 
