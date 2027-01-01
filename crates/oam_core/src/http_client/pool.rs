@@ -52,7 +52,7 @@ use hyper::client::conn::{http1, http2};
 use hyper_util::rt::TokioExecutor;
 
 use super::connector::{
-    ConnCloser, ConnInfo, ConnStats, DialParams, HookPin, NeedsLookup, OamConnector,
+    ConnCloser, ConnInfo, ConnStats, DialParams, HookPin, NeedsLookup, OamConnector, PeerProbe,
 };
 use super::redirect::{self, Rules};
 use super::sent::Dispatched;
@@ -141,6 +141,14 @@ type H2Sender = http2::SendRequest<ReqBody>;
 /// [`SETTLE`] after parking is what proves it, never a response head (an
 /// origin that answers and closes still answers a reuse that beats its FIN),
 /// and a `POST` pays the gate whatever its origin has proven.
+///
+/// 2026-12-31: the wait is now skipped for a plain-TCP idempotent request
+/// when a non-destructive `MSG_PEEK` on the connection's socket finds
+/// nothing queued (see `ConnStats::peer_probe` and `EagerTcp::peek_handle`):
+/// no FIN has reached the socket, so there is no close in flight to wait
+/// out. A peek that finds a FIN or reset drops the entry and marks the
+/// origin; unread bytes, every POST and every TLS connection (no probe
+/// handle: the socket holds ciphertext) still take the gate below.
 const FRESH_GATE: Duration = Duration::from_micros(250);
 
 /// How many parked h1 connections an unmarked origin must have kept open
@@ -793,21 +801,40 @@ impl Pool {
             if parked_for >= SETTLE {
                 self.inner.note_reuse_success(key);
             }
-            // Proven origins skip the wait (see [`FRESH_PROOFS`]) -- but only
-            // for a request that may be sent twice; a never-proven origin and
-            // a marked one (whose proof an early close clears) pay it too.
-            // The proof is only consulted when there is a wait to skip, and
-            // only for a method that could go out again.
+            // A plain-TCP connection's socket gets a direct answer: one
+            // non-destructive MSG_PEEK says whether a FIN or reset is
+            // already queued (`ConnStats::peer_probe`). `Closed` drops the
+            // entry at once -- the dispatcher had not processed the close
+            // yet -- and marks the origin like any other early close.
+            // `Alive` means no close is on the socket, so a request that
+            // may be resent can go out without waiting the window; a POST
+            // still pays the gate whatever the socket says, since a close
+            // still in flight would lose it for good, and a proven origin
+            // is already skipping for idempotent methods (see
+            // [`FRESH_PROOFS`]). TLS has no probe handle and keeps the
+            // time gate unchanged.
             if let Some(delay) = fresh_delay(entry.parked_at, now, FRESH_GATE)
                 && !(may_resend && self.inner.fresh_proven(key))
             {
-                yield_until(now + delay, || entry.is_dead()).await;
-                if entry.is_dead() {
-                    // The close landed during the wait -> drop.
-                    if !entry.stats.closed_here() {
-                        self.inner.saw_an_early_close(key);
+                let skip = match entry.stats.peer_probe() {
+                    PeerProbe::Alive if may_resend => true,
+                    PeerProbe::Closed => {
+                        if !entry.stats.closed_here() {
+                            self.inner.saw_an_early_close(key);
+                        }
+                        continue;
                     }
-                    continue;
+                    _ => false,
+                };
+                if !skip {
+                    yield_until(now + delay, || entry.is_dead()).await;
+                    if entry.is_dead() {
+                        // The close landed during the wait -> drop.
+                        if !entry.stats.closed_here() {
+                            self.inner.saw_an_early_close(key);
+                        }
+                        continue;
+                    }
                 }
             }
             let stats = entry.stats.clone();
@@ -1601,16 +1628,25 @@ mod tests {
     }
 
     /// #155: the checkout waits out [`FRESH_GATE`] before handing a
-    /// just-parked entry to a request. Three guards: the constant must stay
-    /// at a swept window (zeroed, it pins nothing); the measured wait must
-    /// cover the window's half, which a checkout that stopped sleeping
-    /// misses by hundreds of microseconds; and the wait is asserted only
-    /// when the pop's own age measurement ([`Conn::parked_for`]) says the
-    /// entry was young enough for the armed wait to cover the floor -- a
-    /// host that descheduled the test past the window expires the gate
-    /// before the checkout runs, the measurement is inadmissible, and a
-    /// fresh entry is parked for a retry (twice; past that the run is
+    /// just-parked entry to a request that must pay it. Three guards: the
+    /// constant must stay at a swept window (zeroed, it pins nothing); the
+    /// measured wait must cover the window's half, which a checkout that
+    /// stopped sleeping misses by hundreds of microseconds; and the wait is
+    /// asserted only when the pop's own age measurement ([`Conn::parked_for`])
+    /// says the entry was young enough for the armed wait to cover the floor
+    /// -- a host that descheduled the test past the window expires the gate
+    /// before the checkout runs, the measurement is inadmissible, and a fresh
+    /// entry is parked for a retry (twice; past that the run is
     /// inconclusive, noted, not failing).
+    ///
+    /// The entry measured here is the PROBE-LESS kind a unit test pushes
+    /// (`ConnStats::new()`, no `peek` handle) -- TLS connections and
+    /// hand-built entries are the pool's `PeerProbe::Unknown` case, which
+    /// keeps the time gate exactly as before. A dialled plain-TCP
+    /// connection is covered by
+    /// `a_plain_tcp_idempotent_checkout_skips_the_gate_when_no_fin_is_queued`
+    /// below: its probe says `Alive`, so a GET goes out at once and a POST
+    /// still waits.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_just_parked_entry_delays_the_checkout_by_the_fresh_gate() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -1714,7 +1750,10 @@ mod tests {
         let mut ages = Vec::new();
         for attempt in 0..3 {
             let started = Instant::now();
-            let mut young = pool.reuse_h1(&key, true).await;
+            // `may_resend = false` (a POST): the one kind of request that
+            // pays the gate whatever the socket probe says, so this test
+            // keeps measuring the time gate itself after the probe landed.
+            let mut young = pool.reuse_h1(&key, false).await;
             let waited = started.elapsed();
             let age = young
                 .as_ref()
@@ -2466,6 +2505,108 @@ mod tests {
             "an unproven origin's just-parked entry must enter the gate wait"
         );
         drop(checkout);
+    }
+
+    /// A real dialled plain-TCP connection carries a socket probe: an
+    /// idempotent checkout of a just-parked entry whose socket has nothing
+    /// queued goes out at once (no gate wait), while a request that may not
+    /// be resent (a POST) still takes the gate.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_plain_tcp_idempotent_checkout_skips_the_gate_when_no_fin_is_queued() {
+        use std::task::{Context, Poll, Waker};
+        fn poll_once<F: Future + ?Sized>(fut: std::pin::Pin<&mut F>) -> Poll<F::Output> {
+            fut.poll(&mut Context::from_waker(Waker::noop()))
+        }
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 4096];
+                    loop {
+                        let mut head = Vec::new();
+                        while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                            let Ok(n) = stream.read(&mut buf).await else {
+                                return;
+                            };
+                            if n == 0 {
+                                return;
+                            }
+                            head.extend_from_slice(&buf[..n]);
+                            if head.len() > 64 * 1024 {
+                                return;
+                            }
+                        }
+                        if stream
+                            .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        let pool = test_pool(Some(Duration::from_secs(90)));
+        let dial = || Dial {
+            connect_timeout: None,
+            alpn: Alpn::default(),
+            attempt_timeout: Duration::from_millis(250),
+            pin: None,
+            dns_order: crate::dns::ResultOrder::Verbatim,
+            tls_range: super::super::TlsRange::Both,
+        };
+        let uri: Uri = format!("http://127.0.0.1:{port}/").parse().unwrap();
+        let mut req = Request::new(super::super::transport::empty_body());
+        *req.uri_mut() = uri.clone();
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            pool.request(req, false, dial(), None),
+        )
+        .await
+        .expect("the first request timed out")
+        .unwrap_or_else(|e| panic!("first request failed: {}", e.error));
+        let released = response.extensions().get::<Released>().cloned().unwrap();
+        http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap();
+        released.settled().await;
+        let key = pool_key(&uri, Alpn::default()).unwrap();
+
+        // Just parked, open peer: the probe says Alive, so a GET is handed
+        // out at once.
+        let mut get = Box::pin(pool.reuse_h1(&key, true));
+        let conn = match poll_once(get.as_mut()) {
+            Poll::Ready(conn) => conn.expect("the live entry is handed out"),
+            Poll::Pending => panic!("a plain-TCP GET with nothing queued must skip the gate"),
+        };
+        let (sender, stats) = match conn.proto {
+            Proto::H1(sender, stats) => (sender, stats),
+            _ => unreachable!("an h1 pop is an h1 Conn"),
+        };
+        // Re-park the same connection, fresh, and ask for a POST instead:
+        // that must still take the gate.
+        pool.inner
+            .idle
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(key.clone())
+            .or_default()
+            .push_back(IdleH1 {
+                sender,
+                stats,
+                info: ConnInfo::default(),
+                proxied: false,
+                parked_at: Instant::now(),
+            });
+        let mut post = Box::pin(pool.reuse_h1(&key, false));
+        assert!(
+            poll_once(post.as_mut()).is_pending(),
+            "a POST pays the gate whatever the socket probe says"
+        );
     }
 
     /// The pop-first invariant of [`Pool::reuse_h1`] (#155): the entry
