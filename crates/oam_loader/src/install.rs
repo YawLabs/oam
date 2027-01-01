@@ -2687,8 +2687,8 @@ fn resolved_url_names(url: &str, name: &str) -> bool {
 /// Run the lifecycle scripts collected from trusted packages, after the full
 /// tree and bin shims exist. Each script runs via the platform shell with
 /// cwd = the package dir and the `node_modules/.bin` directories from that
-/// directory up to the project root prepended to PATH (nearest first, as npm
-/// does; see [`script_bin_dirs`]). A failed
+/// directory up to the filesystem root prepended to PATH (nearest first, as
+/// npm does; see [`script_bin_dirs`]). A failed
 /// script is surfaced as an `OAM-PKG0009` error (the install becomes Partial)
 /// and skips that package's remaining phases (a failed `preinstall` means no
 /// `install` or `postinstall`, as in npm); execution continues with the next

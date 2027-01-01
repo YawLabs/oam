@@ -32,9 +32,9 @@
 //! The caller hashes each tarball ONCE per install path: a [`get_in`] hit is
 //! hashed by `get_in` and returned without a second check, and a download is
 //! hashed once by the caller, which then stores the verified bytes through
-//! [`put_verified`] (no second hash on the way into the cache). [`put_in`]
-//! keeps the verify-then-store contract for callers that have not hashed the
-//! bytes yet.
+//! [`put_verified`] (no second hash on the way into the cache). `put_in` (a
+//! test-only helper now) keeps the verify-then-store contract for a caller
+//! that has not hashed the bytes yet.
 //!
 //! # What is NOT here
 //!
@@ -208,11 +208,10 @@ pub(crate) fn has_in(dir: &Path, integrity: &str) -> bool {
 /// bytes (the installer's download path) calls [`put_verified`] directly and
 /// saves the second hash.
 ///
-/// Since the installer moved to verify-once + `put_verified`, nothing outside
-/// tests calls this; it stays as the module's safe-by-default store (a future
-/// caller that has not hashed its bytes yet should use this, not
-/// `put_verified`).
-#[allow(dead_code)]
+/// Since the installer moved to verify-once + `put_verified`, this is the
+/// tests' verify-then-store helper (a future production caller that has not
+/// hashed its bytes yet should use this, not `put_verified`).
+#[cfg(test)]
 pub(crate) fn put_in(
     dir: &Path,
     integrity: &str,

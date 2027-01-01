@@ -70,7 +70,7 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
   the root `node_modules/.bin`; within one `.bin` the first package in lockfile-key order wins a
   command-name collision, and one directory's create/canonicalize failure no longer suppresses
   the others. A lifecycle script runs with its package's `node_modules/.bin` directories on
-  `PATH` up to the project root, nearest first. `oam remove` sweeps stale shims from the root
+  `PATH` up to the filesystem root, nearest first. `oam remove` sweeps stale shims from the root
   and nested `.bin` directories alike. `oam install` still does not prune stale shims as it
   runs.
 - **A tarball is integrity-hashed once per install path (performance only).** A cache hit was
