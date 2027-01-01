@@ -100,8 +100,10 @@ pub(crate) struct ConnStats {
 /// `MSG_PEEK` on a duplicate handle to the connection's socket.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PeerProbe {
-    /// Nothing is queued to read: no FIN has reached the socket, so there
-    /// is no close already waiting to be read.
+    /// Nothing is queued to read: no FIN has reached the socket YET. That is
+    /// not proof no close is in flight -- a server that answers and closes
+    /// in one callback leaves its FIN on the way -- so the pool keeps its
+    /// time gate for this answer.
     Alive,
     /// A FIN (`MSG_PEEK` returns 0) or a reset is already on the socket: the
     /// peer has closed, and the connection must not be handed out.
@@ -109,9 +111,41 @@ pub(crate) enum PeerProbe {
     /// Unexpected unread bytes on a connection that should be idle: let the
     /// dispatcher deal with them (the pool falls back to its time gate).
     Pending,
-    /// No probe handle (TLS, or a hand-built entry): only the time gate is
-    /// available.
+    /// The probe could not tell (no probe handle: TLS, or a hand-built
+    /// entry; or a socket error that says nothing about the peer, such as
+    /// EINTR): only the time gate is available.
     Unknown,
+}
+
+/// Classify one `MSG_PEEK` result into a [`PeerProbe`]. Pure, so every arm
+/// is unit-testable without a socket:
+///
+/// - `Ok(0)`: EOF -- a FIN is queued, the peer has closed. `Closed`.
+/// - `Ok(n)`, `n > 0`: unread bytes on an idle connection, let the
+///   dispatcher handle them. `Pending`.
+/// - `WouldBlock`: nothing queued, the usual answer on an idle socket.
+///   `Alive` -- it says no FIN has REACHED the socket, NOT that none is
+///   coming (the pool keeps its time gate for this answer).
+/// - `ConnectionReset` / `ConnectionAborted` / `BrokenPipe` /
+///   `NotConnected`: the peer's reset is here (or the socket is gone).
+///   `Closed`.
+/// - any other error (EINTR / `Interrupted`, ENOBUFS, ...): says nothing
+///   about the peer, so `Unknown` -- the pool falls back to its time gate
+///   instead of dropping a healthy connection and marking its origin.
+fn classify_peek(result: std::io::Result<usize>) -> PeerProbe {
+    use std::io::ErrorKind;
+    match result {
+        Ok(0) => PeerProbe::Closed,
+        Ok(_) => PeerProbe::Pending,
+        Err(e) => match e.kind() {
+            ErrorKind::WouldBlock => PeerProbe::Alive,
+            ErrorKind::ConnectionReset
+            | ErrorKind::ConnectionAborted
+            | ErrorKind::BrokenPipe
+            | ErrorKind::NotConnected => PeerProbe::Closed,
+            _ => PeerProbe::Unknown,
+        },
+    }
 }
 
 #[derive(Debug, Default)]
@@ -152,10 +186,14 @@ impl ConnStats {
     /// What the kernel says about the peer right now, for a plain-TCP
     /// connection: one non-blocking `MSG_PEEK` on the duplicated socket
     /// handle, the same check `EagerTcp::poll_read` makes before a read.
-    /// `Alive` means nothing is queued, so no FIN has reached the socket;
-    /// `Closed` means a FIN or a reset is already there and the dispatcher
-    /// has not processed it yet. Non-destructive either way (`MSG_PEEK`
-    /// consumes nothing). TLS has no handle ([`PeerProbe::Unknown`]):
+    /// `Alive` means nothing is queued: no FIN has REACHED the socket yet,
+    /// which is not proof no close is in flight; `Closed` means a FIN or a
+    /// reset is already there and the dispatcher has not processed it yet.
+    /// Non-destructive either way (`MSG_PEEK` consumes nothing). The
+    /// classification is [`classify_peek`]: an error that says nothing about
+    /// the peer (EINTR, ENOBUFS, ...) is `Unknown`, never `Closed`, so a
+    /// healthy connection is not dropped and its origin not marked for a
+    /// transient syscall failure. TLS has no handle ([`PeerProbe::Unknown`]):
     /// the socket holds ciphertext, so the time gate stays its only
     /// evidence.
     pub(crate) fn peer_probe(&self) -> PeerProbe {
@@ -163,16 +201,7 @@ impl ConnStats {
             return PeerProbe::Unknown;
         };
         let mut probe = [MaybeUninit::<u8>::uninit()];
-        match socket.peek(&mut probe) {
-            // Nothing queued: the peer has not closed at the kernel level.
-            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => PeerProbe::Alive,
-            // A FIN (or a reset) is already on the socket.
-            Ok(0) => PeerProbe::Closed,
-            // Unexpected unread bytes on an idle connection: let the gate's
-            // wait give the dispatcher a turn to deal with them.
-            Ok(_) => PeerProbe::Pending,
-            Err(_) => PeerProbe::Closed,
-        }
+        classify_peek(socket.peek(&mut probe))
     }
 
     /// The peer has said it is closing: its close_notify has been read.
@@ -1750,6 +1779,121 @@ mod tests {
             PeerProbe::Unknown,
             "no handle means the time gate is the only evidence"
         );
+    }
+
+    /// A real peer RESET (SO_LINGER 0, then drop) reads `Closed` on the pool
+    /// probe, the same as a FIN: the kernel hands the peeking socket a
+    /// connection-reset error, classified `Closed` by [`classify_peek`]. A
+    /// reset can take a tick to surface on Windows, so the probe is polled in
+    /// a short bounded loop; it must never read `Alive` or `Unknown` by the
+    /// end.
+    #[tokio::test]
+    async fn a_plain_tcp_connection_probes_a_peer_reset_as_closed() {
+        let opts = ConnectOptions {
+            attempt_timeout: Duration::from_millis(250),
+            ..ConnectOptions::default()
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept = tokio::spawn(async move { listener.accept().await.unwrap() });
+        let tcp = dial("127.0.0.1", addr.port(), &opts, &AttemptLog::default())
+            .await
+            .unwrap();
+        let (peer, _) = accept.await.unwrap();
+        let conn = OamConn::new_tcp(tcp, false, false, ConnInfo::default());
+        let stats = conn.pool_stats();
+        assert_eq!(
+            stats.peer_probe(),
+            PeerProbe::Alive,
+            "a freshly dialled connection with an open peer has nothing queued"
+        );
+        // SO_LINGER 0 makes the peer's drop send a RST instead of a FIN.
+        let socket = socket2::SockRef::from(&peer);
+        socket.set_linger(Some(Duration::ZERO)).unwrap();
+        drop(peer);
+        let deadline = std::time::Instant::now() + Duration::from_millis(500);
+        let probe;
+        loop {
+            let now = stats.peer_probe();
+            if now == PeerProbe::Closed || std::time::Instant::now() >= deadline {
+                probe = now;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(
+            probe,
+            PeerProbe::Closed,
+            "a reset on the socket reads Closed"
+        );
+        drop(conn);
+    }
+
+    /// The `MSG_PEEK` result classification, every arm with synthetic errors:
+    /// EOF and a peer reset are `Closed`, queued bytes are `Pending`,
+    /// `WouldBlock` is `Alive`, and any other error (EINTR, ENOBUFS, ...) is
+    /// `Unknown` -- the pool falls back to its time gate rather than dropping
+    /// a healthy connection and marking its origin for a transient syscall
+    /// failure.
+    #[test]
+    fn a_peek_result_is_classified_without_marking_transient_errors_closed() {
+        use std::io::{Error, ErrorKind};
+        // Ok(0): the peer's FIN is queued.
+        assert_eq!(classify_peek(Ok(0)), PeerProbe::Closed, "EOF is Closed");
+        // Ok(n): unread bytes on an idle connection.
+        assert_eq!(
+            classify_peek(Ok(1)),
+            PeerProbe::Pending,
+            "queued bytes are Pending"
+        );
+        assert_eq!(
+            classify_peek(Ok(4096)),
+            PeerProbe::Pending,
+            "queued bytes are Pending"
+        );
+        // WouldBlock: nothing queued -- Alive, though not proof of no close.
+        assert_eq!(
+            classify_peek(Err(Error::from(ErrorKind::WouldBlock))),
+            PeerProbe::Alive,
+            "WouldBlock is Alive"
+        );
+        // Reset-family errors: the peer's close is here.
+        for kind in [
+            ErrorKind::ConnectionReset,
+            ErrorKind::ConnectionAborted,
+            ErrorKind::BrokenPipe,
+            ErrorKind::NotConnected,
+        ] {
+            assert_eq!(
+                classify_peek(Err(Error::from(kind))),
+                PeerProbe::Closed,
+                "{kind:?} is Closed"
+            );
+        }
+        // The OS reset code (ECONNRESET / WSAECONNRESET) classifies the same.
+        #[cfg(unix)]
+        let reset = libc::ECONNRESET;
+        #[cfg(windows)]
+        let reset = 10054; // WSAECONNRESET
+        assert_eq!(
+            classify_peek(Err(Error::from_raw_os_error(reset))),
+            PeerProbe::Closed,
+            "a raw OS reset is Closed"
+        );
+        // Anything else says nothing about the peer: Unknown, so the pool
+        // keeps its time gate instead of dropping and marking.
+        for kind in [
+            ErrorKind::Interrupted,
+            ErrorKind::Other,
+            ErrorKind::OutOfMemory,
+            ErrorKind::TimedOut,
+        ] {
+            assert_eq!(
+                classify_peek(Err(Error::from(kind))),
+                PeerProbe::Unknown,
+                "{kind:?} is Unknown"
+            );
+        }
     }
 
     /// A dialled connection and a peer that reads it to the end on a thread

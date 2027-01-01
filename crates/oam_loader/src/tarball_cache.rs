@@ -33,9 +33,11 @@
 //!
 //! No eviction by age or size (`oam cache clean` removes the whole root, and
 //! a `.tmp-<pid>-<seq>` orphan from an interrupted write is swept on the next
-//! store in the same directory). No packument/ETag cache. No
-//! bounded-concurrency fetch: the install loop is still serial. Each is a
-//! named gap, not an approximation.
+//! store in the same directory). No packument/ETag cache. Tarballs are
+//! prefetched with bounded concurrency: a bounded lookahead window of
+//! `PREFETCH_CONCURRENCY` in `install.rs` keeps downloads overlapping while
+//! buffered bytes stay bounded. Each remaining omission is a named gap, not an
+//! approximation.
 
 use std::path::{Path, PathBuf};
 

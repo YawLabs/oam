@@ -24,6 +24,37 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
 
 ## [Unreleased]
 
+### Added
+
+- **`oam ci`.** A real `ci` subcommand = `oam install --frozen-lockfile` spelled the npm way:
+  install exactly the committed lockfile and never resolve or rewrite it. Takes `--precompile`,
+  `--allow-scripts`, `--strict-scripts` and `--registry`, and reports the same OAM-PKG0019 /
+  OAM-PKG0020 diagnostics; the diagnostics and the summary line name `oam ci` (never a
+  `--frozen-lockfile` the user did not type), and a frozen run in a directory without a
+  lockfile is refused with OAM-PKG0019 even when there is no package.json.
+
+### Changed
+
+- **A parked plain-TCP connection's socket is peeked at checkout (performance only).** One
+  non-blocking `MSG_PEEK` (`ConnStats::peer_probe` on a `Weak` socket handle the connection
+  owns) fast-drops a just-parked plain-TCP h1 entry whose FIN or reset is already queued and
+  marks the origin, on every checkout and whatever the method; transient `MSG_PEEK` errors
+  classify as `Unknown` and fall back to the time gate. It does NOT skip the 250 us
+  `FRESH_GATE`: `Alive` only means no close has reached the kernel yet, so an unproven origin
+  still waits; a proven origin's resendable request skips only the wait, and a `Closed` probe
+  still drops the entry and takes the proof back. POST and TLS keep the gate.
+- **`new URL()` parses one component per getter instead of all eleven at once (performance
+  only).** A new native `urlPart` op returns a single component; the component cache and the
+  `searchParams` handle live in private fields (`#c`, `#params`) so `util.isDeepStrictEqual`
+  depends only on the href, not on which getters have run. Debug-build probe: `new URL(u).hostname`
+  131 ms -> 32 ms per 10k. No behavior change.
+- **`oam install` prefetches tarballs with bounded concurrency.** A bounded lookahead window
+  of 8 downloads (`Prefetch`, in flight plus completed-but-unconsumed) is refilled as the
+  serial extract loop asks for each lockfile entry in plan order, verifying and caching each
+  tarball; peak memory stays bounded by the window. Cache hits and warm entries stay on the
+  serial path, and prefetch failures are carried to their entry with the same diagnostics and
+  optional-package rule as before.
+
 ## [0.29.0] - 2026-12-22
 
 ### Fixed

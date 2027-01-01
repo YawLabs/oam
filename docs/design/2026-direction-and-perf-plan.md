@@ -1,8 +1,8 @@
 # Design: 2026 direction and performance plan
 
 Status: PROPOSED 2026-12-23; **P1, P2, P3 and the `oam ci` half of P5 landed
-2026-12-31** on branch `perf/http-pool-peer-probe` (one commit each). P4's
-cold-start levers and the rest of P5 are still open.
+2026-12-31** (PR #551, one commit each, plus the review follow-up).
+P4's cold-start levers and the rest of P5 are still open.
 
 Grounding. Measured on the bench box (windows-aarch64, Snapdragon X Elite):
 `BENCHMARKS.md` at commit `f94e5115` (oam 0.29.0 vs node v26.13.1, bun 1.4.5);
@@ -14,25 +14,45 @@ probe deltas, **assumed** = neither.
 
 ## 0. Status (what landed 2026-12-31)
 
-- **P1 (D1) -- HTTP pool peer probe** (`b5353e79`, tightened `292293ad`):
-  `ConnStats::peer_probe` (one non-blocking `MSG_PEEK` on a `Weak` socket
-  handle the connection owns) lets a just-parked plain-TCP idempotent
-  request skip the 250 us `FRESH_GATE` when no FIN is queued; `Closed`
-  drops the entry and marks the origin; POST and TLS keep the gate.
-  `cargo test -p oam_core --lib http_client` 90 passed, the three #155 e2e
-  tests pass, fmt+clippy clean.
+- **P1 (D1) -- HTTP pool peer probe** (`b5353e79`, tightened `292293ad`,
+  corrected after review): `ConnStats::peer_probe` (one non-blocking
+  `MSG_PEEK` on a `Weak` socket handle the connection owns) fast-drops a
+  just-parked plain-TCP entry whose FIN/reset is already queued on the
+  socket and marks the origin (`Closed`), on every checkout (proven origin
+  or not, any method). It does NOT skip the 250 us
+  `FRESH_GATE`: `Alive` only means no close has reached the kernel yet, not
+  that none is in flight, so the gate still applies to unproven origins.
+  Proven origins (two settled parks, `FRESH_PROOFS`) skip only the WAIT for
+  resendable requests as before (the probe still runs and a `Closed` still
+  drops the entry and takes the proof back); POST and TLS keep the gate.
+  Transient
+  `MSG_PEEK` errors (EINTR, ENOBUFS, ...) classify as `Unknown` and fall
+  back to the time gate instead of dropping the connection. The three #155
+  e2e tests pass; `cargo test -p oam_core --lib http_client` green, fmt
+  clean.
 - **P2 (D3) -- lazy URL components** (`f3c4515d`): new `urlPart` op (one
-  component per getter, cached in `_c`) replaces the eager 11-string
-  `urlParse` object build. Debug-build measurement: `new URL(u).hostname`
-  131 ms -> 32 ms per 10k; 15 URL e2e tests pass.
-- **P3 (D4, first half) -- bounded-concurrent tarball prefetch** (`4eb9b7ce`):
-  `prefetch_tarballs` downloads up to 8 wanted tarballs at once before the
-  serial extract loop (`JoinSet` + `Semaphore`), verifying and caching each;
-  the serial loop is unchanged in order/diagnostics. New prefetch unit test
-  + 50 install tests + 2 live-registry tests pass.
-- **P5 (part) -- `oam ci`** (`ff3d21a9`): a real `Command::Ci` subcommand =
+  component per getter, cached in the private `#c` field; the searchParams
+  handle is `#params`, so `util.isDeepStrictEqual` never sees which getters
+  ran) replaces the eager 11-string `urlParse` object build. Debug-build
+  measurement: `new URL(u).hostname` 131 ms -> 32 ms per 10k; URL e2e tests
+  pass (the duplicated `url_parity_portable` was removed: its parent
+  `url_parity_fleet_regressions` runs on every platform).
+- **P3 (D4, first half) -- bounded-concurrent tarball prefetch** (`4eb9b7ce`,
+  reworked after review): `Prefetch` keeps a bounded lookahead window of
+  `PREFETCH_CONCURRENCY` (8) downloads outstanding (in flight plus
+  completed-but-unconsumed; `JoinSet` keyed by task id), refilled as the
+  serial extract loop asks for each plan index in order; a `JoinError` falls
+  back to the serial `fetch_and_extract`. Peak memory is bounded by the
+  window, not the whole tree's tarballs. Cache hits and warm entries stay on
+  the serial path. Prefetch unit tests (window refill, cache-hit skip,
+  integrity mismatch, mid-plan isolation, optional-package warning) pass.
+- **P5 (part) -- `oam ci`** (`ff3d21a9`, refused-message wording in the
+  follow-up commit): a real `Command::Ci` subcommand =
   `oam install --frozen-lockfile` (a clap alias would leave `frozen_lockfile`
-  false). Three subcommand lists updated; drift + parse tests pass.
+  false). Diagnostics and the summary line name the command the user typed
+  (`oam ci` never mentions `--frozen-lockfile`); a frozen run in a directory
+  with no lockfile reports OAM-PKG0019 even without a package.json. Three
+  subcommand lists updated; drift + parse + ci e2e tests pass.
 - **Still open**: P4 (lazy `CoreRuntime`, lazy op binding), P5's other items
   (ETag packument cache, skip packument fetch on a pin, workspaces, nested
   `.bin`, proxy), and D5 (V8 build flags). The P1/P2/P3 exit-gate numbers on
@@ -145,8 +165,9 @@ the bench box, `mcp-cold-start` and `mcp-idle-rss` do not regress. Order:
 -> lazy ops binding -> PGO/LTO last.
 
 **P5 -- V8 flags (D5) and the install-adjacent gaps.** Workspaces, nested
-`.bin`, proxy/cafile, `oam ci` alias, release-age cooldown (`minimumReleaseAge`
-is absent today) -- product work, after P1-P3 are measured.
+`.bin`, proxy/cafile, release-age cooldown (`minimumReleaseAge` is absent
+today) -- product work, after P1-P3 are measured (`oam ci` itself landed
+above).
 
 ## 4. Out of scope for this plan
 
