@@ -55164,6 +55164,149 @@ fn npmrc_supplies_the_registry_and_the_token() {
     );
 }
 
+/// The ETag packument cache end to end: two `oam add --no-install` runs of
+/// the same package, sharing an `OAM_CACHE_DIR`, leave the first request a
+/// fresh 200 and the second a revalidation (`If-None-Match`) answered 304.
+/// The document is served from the disk cache on the second run; the
+/// `--no-install` flag keeps the test off the tarball path.
+///
+/// The fake registry has the `ETag` behaviour on, so a 304 is only possible
+/// when the client stored the validator and sent it back.
+#[test]
+fn add_revalidates_a_cached_packument_with_if_none_match() {
+    use oam_test_registry::{Behaviors, Registry as FakeRegistry, Route};
+    let fake = FakeRegistry::start_with(npmrc_universe(), Behaviors::new().etag(Route::Packuments))
+        .expect("start the fake registry");
+    let cache_dir = scratch_dir("packument-etag-cache");
+    let registry_url = fake.url();
+
+    let first_dir = write_temp(
+        "packument-etag-first/package.json",
+        r#"{"name":"packument-etag-first","version":"1.0.0"}"#,
+    );
+    let first_dir = first_dir.parent().unwrap().to_path_buf();
+    let mut cmd = oam_command(&[
+        "add",
+        "left-pad",
+        "--registry",
+        &registry_url,
+        "--no-install",
+    ]);
+    cmd.current_dir(&first_dir).env("OAM_CACHE_DIR", &cache_dir);
+    let first = bounded_output(&mut cmd);
+    assert!(
+        first.status.success(),
+        "the first add must succeed: {}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    let after_first = fake.requests_matching(&Route::Packuments);
+    assert_eq!(after_first.len(), 1, "one fresh packument request");
+    assert_eq!(after_first[0].status, 200, "the first response is a body");
+    assert!(
+        after_first[0].if_none_match().is_none(),
+        "nothing was cached yet"
+    );
+    assert!(
+        cache_dir.join("packuments").is_dir(),
+        "the packument cache dir was created: {}",
+        cache_dir.join("packuments").display()
+    );
+
+    // A second project, same cache dir: the same package resolves from the
+    // stored document after a 304.
+    let second_dir = write_temp(
+        "packument-etag-second/package.json",
+        r#"{"name":"packument-etag-second","version":"1.0.0"}"#,
+    );
+    let second_dir = second_dir.parent().unwrap().to_path_buf();
+    let mut cmd = oam_command(&[
+        "add",
+        "left-pad",
+        "--registry",
+        &registry_url,
+        "--no-install",
+    ]);
+    cmd.current_dir(&second_dir)
+        .env("OAM_CACHE_DIR", &cache_dir);
+    let second = bounded_output(&mut cmd);
+    assert!(
+        second.status.success(),
+        "the second add must succeed from the cached packument: {}",
+        String::from_utf8_lossy(&second.stderr)
+    );
+    let after_second = fake.requests_matching(&Route::Packuments);
+    assert_eq!(after_second.len(), 2, "the second add still revalidated");
+    assert!(
+        after_second[1].if_none_match().is_some(),
+        "the second request carried If-None-Match"
+    );
+    assert_eq!(
+        after_second[1].status, 304,
+        "the registry answered Not Modified"
+    );
+    let lock = std::fs::read_to_string(second_dir.join("package-lock.json"))
+        .expect("the second add wrote a lockfile");
+    assert!(
+        lock.contains("node_modules/left-pad"),
+        "the 304-served packument resolved left-pad: {lock}"
+    );
+    let _ = std::fs::remove_dir_all(&cache_dir);
+}
+
+/// The ETag packument cache is inert when `OAM_PACKUMENT_CACHE` is off: two
+/// `oam add --no-install` runs then both send a fresh request with no
+/// validator and get a 200, even with a cache dir supplied.
+#[test]
+fn add_skips_the_packument_cache_when_the_switch_is_off() {
+    use oam_test_registry::{Behaviors, Registry as FakeRegistry, Route};
+    let fake = FakeRegistry::start_with(npmrc_universe(), Behaviors::new().etag(Route::Packuments))
+        .expect("start the fake registry");
+    let cache_dir = scratch_dir("packument-etag-off");
+    let registry_url = fake.url();
+
+    let dir = scratch_dir("packument-etag-off-project");
+    std::fs::write(
+        dir.join("package.json"),
+        r#"{"name":"packument-etag-off","version":"1.0.0"}"#,
+    )
+    .unwrap();
+    for _ in 0..2 {
+        let mut cmd = oam_command(&[
+            "add",
+            "left-pad",
+            "--registry",
+            &registry_url,
+            "--no-install",
+        ]);
+        cmd.current_dir(&dir)
+            .env("OAM_CACHE_DIR", &cache_dir)
+            .env("OAM_PACKUMENT_CACHE", "0");
+        let out = bounded_output(&mut cmd);
+        assert!(
+            out.status.success(),
+            "an add with the packument cache off must succeed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        // Reset the project between runs so the second add resolves again.
+        let _ = std::fs::remove_file(dir.join("package-lock.json"));
+        let _ = std::fs::remove_file(dir.join("node_modules/.package-lock.json"));
+        std::fs::write(
+            dir.join("package.json"),
+            r#"{"name":"packument-etag-off","version":"1.0.0"}"#,
+        )
+        .unwrap();
+    }
+    let requests = fake.requests_matching(&Route::Packuments);
+    assert_eq!(requests.len(), 2, "two fresh requests");
+    assert!(
+        requests.iter().all(|r| r.if_none_match().is_none()),
+        "no validator was sent with the cache off"
+    );
+    assert!(requests.iter().all(|r| r.status == 200));
+    let _ = std::fs::remove_dir_all(&cache_dir);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The security property `Npmrc::credential_for` exists for: a token keyed to
 /// one host is NEVER sent to another, even when the project's registry is
 /// that other host. Here the registry requires a token, so the mismatch shows
@@ -55498,6 +55641,17 @@ fn cache_info_reports_the_tarball_cache() {
     std::fs::create_dir_all(cache.join("tarballs")).unwrap();
     let entry = cache.join("tarballs/sha512-fixture%2Bentry");
     std::fs::write(&entry, b"seeded tarball bytes").unwrap();
+    // The packument cache beside it (`<cache dir>/packuments`), seeded the
+    // same way: `oam_pkg::packument_cache::stats` reaches it through the same
+    // cache root the CLI resolved from `OAM_CACHE_DIR`.
+    std::fs::create_dir_all(cache.join("packuments")).unwrap();
+    std::fs::write(
+        cache.join(
+            "packuments/0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef.json",
+        ),
+        b"seeded packument entry",
+    )
+    .unwrap();
 
     let mut cmd = oam_command(&["--json", "cache", "info"]);
     cmd.current_dir(&dir).env("OAM_CACHE_DIR", &cache);
@@ -55533,6 +55687,36 @@ fn cache_info_reports_the_tarball_cache() {
         tarballs.get("bytes").and_then(|v| v.as_u64()),
         Some(20),
         "the reported byte total is the seeded file's size: {stdout}"
+    );
+    let packuments = parsed
+        .get("packuments")
+        .unwrap_or_else(|| panic!("cache info must report packuments: {stdout}"));
+    assert_eq!(
+        packuments.get("entries").and_then(|v| v.as_u64()),
+        Some(1),
+        "the seeded packument file must be counted: {stdout}"
+    );
+    assert_eq!(
+        packuments
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(std::path::Path::new),
+        Some(cache.join("packuments").as_path()),
+        "the report must name the packument cache dir the CLI resolved: {stdout}"
+    );
+
+    // `cache clean` removes the packument cache too.
+    let mut clean = oam_command(&["cache", "clean"]);
+    clean.current_dir(&dir).env("OAM_CACHE_DIR", &cache);
+    let cleaned = bounded_output(&mut clean);
+    assert!(
+        cleaned.status.success(),
+        "cache clean must succeed: {}",
+        String::from_utf8_lossy(&cleaned.stderr)
+    );
+    assert!(
+        !cache.join("packuments").exists(),
+        "cache clean must remove the packument cache dir"
     );
 
     let _ = std::fs::remove_dir_all(&dir);

@@ -53,6 +53,16 @@ probe deltas, **assumed** = neither.
   (`oam ci` never mentions `--frozen-lockfile`); a frozen run in a directory
   with no lockfile reports OAM-PKG0019 even without a package.json. Three
   subcommand lists updated; drift + parse + ci e2e tests pass.
+- **P5 (part) -- ETag packument disk cache** (2027-01-01): `oam_pkg::packument_cache`
+  stores a packument with the `ETag` the registry sent under
+  `<cache dir>/packuments/<sha256>.json`; `Registry::packument` revalidates with
+  `If-None-Match` and serves the stored document on `304 Not Modified` (a
+  changed document replaces it; a `200` with no validator removes the entry).
+  A credentialed registry never uses the disk cache, and every filesystem
+  failure is a silent miss. `OAM_PACKUMENT_CACHE=0|off|false|no` disables it;
+  `oam cache info` / `clean` cover it. Unit tests, live-registry tests (304,
+  change, credential, no-cache-dir) and an e2e that asserts the second
+  `oam add` revalidates with a 304 (red-checked by disabling the wiring).
 - **P5 (part) -- a lockfile pin skips its packument fetch** (2027-01-01):
   `plan::lockfile_pins` now returns `resolve::Pin`s that, for a complete
   registry entry (`resolved` + `integrity`), carry the manifest rebuilt from
@@ -64,7 +74,7 @@ probe deltas, **assumed** = neither.
   in `plan.rs`/`resolve.rs`, live-registry request-count tests, and an e2e
   that asserts the pinned package's packument route is never hit.
 - **Still open**: P4 (lazy `CoreRuntime`, lazy op binding), P5's other items
-  (ETag packument cache, workspaces, nested
+  (workspaces, nested
   `.bin`, proxy), and D5 (V8 build flags). The P1/P2/P3 exit-gate numbers on
   the bench box have NOT been re-measured yet -- they were verified by
   unit/e2e tests and local debug-build probes only.
@@ -120,8 +130,10 @@ Each decision is a yes/no with a default recommendation and the evidence.
 - **D4 -- oam_pkg perf set.** Default: yes, after the install benchmark row
   exists. Bounded-concurrent tarball fetch (`install.rs:639`, currently one
   `block_on` per package, current-thread runtime at `:517`); ETag packument
-  disk cache (`registry.rs:37`); [done: a lockfile pin with a rebuilt
-  manifest is reused before any packument fetch, see the status section];
+  disk cache (`registry.rs:37`) [done, see the status section]; check the
+  existing pin before fetching a packument (`resolve.rs:1229` vs `:1242`)
+  [done: a lockfile pin with a rebuilt manifest is reused before any
+  packument fetch, see the status section];
   drop the redundant second SRI hash
   on cache hits (`install.rs:1179`); extract files from a streamed file and
   link from the tarball cache instead of copy (`install.rs:1509`). Measured

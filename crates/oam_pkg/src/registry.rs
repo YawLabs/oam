@@ -32,10 +32,15 @@
 //! arrives encoded anyway is decoded when the header says gzip and refused
 //! with a clear error otherwise -- never passed through silently.
 //!
-//! # What is not here
+//! # The ETag packument cache
 //!
-//! An ETag packument cache and a packument cache. Each is a named gap rather
-//! than an approximation: a request that needs them re-fetches.
+//! When a cache directory is supplied ([`Registry::with_cache_dir`]) and the
+//! registry has no credential, a successful packument with an `ETag` is kept
+//! in [`crate::packument_cache`] and the next fetch sends `If-None-Match`:
+//! `304 Not Modified` serves the stored document (no body), `200` replaces
+//! it. A registry with a credential is never cached on disk. A registry with
+//! no cache dir (the default, and every test that does not ask for one)
+//! fetches fresh every time.
 //!
 //! `.npmrc` IS handled, in [`crate::npmrc`]: a private registry, a scoped
 //! registry, and a `//host/:_authToken` credential are read there and the
@@ -106,6 +111,15 @@ pub enum RegistryClientError {
     },
 }
 
+/// What one packument request answered with.
+enum Fetched {
+    /// A `200` body (decoded) and the `ETag` header it carried, if any.
+    Body { value: Value, etag: Option<String> },
+    /// A `304 Not Modified`: the cached document the request validated
+    /// against is still current.
+    NotModified,
+}
+
 /// A registry, with the client and base URL a fetch needs.
 ///
 /// The client is **injected**, not built here: oam has exactly one place that
@@ -133,6 +147,12 @@ pub struct Registry {
     /// would invite a future change that read the credential for a URL it was
     /// not built for.
     credential: Option<crate::npmrc::Credential>,
+    /// Where the ETag packument cache lives, when one was supplied.
+    ///
+    /// `None` (the default) disables the disk cache entirely: every fetch is
+    /// a fresh `GET`, exactly as before the cache existed. A registry with a
+    /// credential never uses the cache even when a directory is set.
+    packument_cache: Option<std::path::PathBuf>,
 }
 
 impl Registry {
@@ -162,7 +182,18 @@ impl Registry {
             client,
             base: trimmed,
             credential: None,
+            packument_cache: None,
         })
+    }
+
+    /// The same registry, using `dir` as its ETag packument disk cache.
+    ///
+    /// `None` keeps the cache off. The directory itself is resolved by the
+    /// caller (`oam_cli` puts it beside the tarball cache); this crate does
+    /// not own the platform cache-root derivation.
+    pub fn with_cache_dir(mut self, dir: Option<std::path::PathBuf>) -> Registry {
+        self.packument_cache = dir;
+        self
     }
 
     /// The same registry, sending `credential` on every request.
@@ -227,7 +258,9 @@ impl Registry {
     ///
     /// # Errors
     ///
-    /// See [`RegistryClientError`]. Nothing is cached, so every call is one
+    /// See [`RegistryClientError`]. With a cache dir set (and no credential)
+    /// a fetch the cache already holds revalidates with `If-None-Match` and
+    /// can answer `304` with the stored document; otherwise every call is one
     /// (or two) requests.
     pub fn packument(
         &self,
@@ -235,24 +268,73 @@ impl Registry {
         name: &str,
         retries: usize,
     ) -> Result<Value, RegistryClientError> {
-        match self.packument_with(rt, name, PACKUMENT_ACCEPT, retries) {
+        match self.packument_cached(rt, name, PACKUMENT_ACCEPT, retries) {
             Err(RegistryClientError::NotFound { .. }) => {
                 // Maybe the registry does not serve corgis. Ask for full
                 // JSON once before calling the package missing.
-                self.packument_with(rt, name, "application/json", 0)
+                self.packument_cached(rt, name, "application/json", 0)
             }
             other => other,
         }
     }
 
-    /// One packument request with an explicit `Accept`.
-    fn packument_with(
+    /// The cache directory this registry may use, or `None` when the cache is
+    /// off or a credential is configured (a token grants access to documents
+    /// an anonymous cache entry never saw, so credentialed fetches are never
+    /// read from or written to the disk cache).
+    fn usable_cache_dir(&self) -> Option<&std::path::Path> {
+        if self.credential.is_some() {
+            return None;
+        }
+        self.packument_cache.as_deref()
+    }
+
+    /// One packument fetch with an explicit `Accept`, through the ETag cache
+    /// when one is usable.
+    fn packument_cached(
         &self,
         rt: &tokio::runtime::Runtime,
         name: &str,
         accept: &str,
         retries: usize,
     ) -> Result<Value, RegistryClientError> {
+        let cache_dir = self.usable_cache_dir();
+        let key = cache_dir.map(|_| crate::packument_cache::key(&self.base, name, accept));
+        let cached = match (cache_dir, &key) {
+            (Some(dir), Some(key)) => crate::packument_cache::load(dir, key),
+            _ => None,
+        };
+        let sent_validator = cached.as_ref().map(|entry| entry.etag.clone());
+        match self.packument_with(rt, name, accept, retries, sent_validator.as_deref())? {
+            Fetched::NotModified => Ok(cached
+                .expect("a 304 is only honoured when a validator was sent")
+                .packument),
+            Fetched::Body { value, etag } => {
+                if let (Some(dir), Some(key)) = (cache_dir, &key) {
+                    match etag {
+                        Some(etag) => crate::packument_cache::store(dir, key, &etag, &value),
+                        // A fresh body with no validator: the old entry is
+                        // stale, so it must not be revalidated again.
+                        None => crate::packument_cache::remove(dir, key),
+                    }
+                }
+                Ok(value)
+            }
+        }
+    }
+
+    /// One packument request with an explicit `Accept`.
+    ///
+    /// `validator` is the cached `ETag` to send as `If-None-Match`, when one
+    /// is being revalidated.
+    fn packument_with(
+        &self,
+        rt: &tokio::runtime::Runtime,
+        name: &str,
+        accept: &str,
+        retries: usize,
+        validator: Option<&str>,
+    ) -> Result<Fetched, RegistryClientError> {
         let url = self.packument_url(name)?;
         let mut last: Option<RegistryClientError> = None;
         // How long to wait before the NEXT attempt, from the previous error:
@@ -283,6 +365,12 @@ impl Registry {
                 if let Some(credential) = &self.credential {
                     request = request.header(reqwest::header::AUTHORIZATION, credential.header());
                 }
+                // Revalidate against the cached document when there is one:
+                // the `ETag` came from this registry's own earlier response
+                // for this exact URL and Accept variant.
+                if let Some(etag) = validator {
+                    request = request.header(reqwest::header::IF_NONE_MATCH, etag);
+                }
                 let resp = request.send().await.map_err(|e| {
                     (
                         RegistryClientError::Http {
@@ -293,6 +381,9 @@ impl Registry {
                     )
                 })?;
                 let status = resp.status();
+                if status == reqwest::StatusCode::NOT_MODIFIED && validator.is_some() {
+                    return Ok(Fetched::NotModified);
+                }
                 if status == reqwest::StatusCode::NOT_FOUND {
                     return Err((
                         RegistryClientError::NotFound {
@@ -303,7 +394,11 @@ impl Registry {
                     ));
                 }
                 if !status.is_success() {
-                    let transient = status_is_transient(status);
+                    // A `304` is only a valid answer to a request that offered
+                    // a validator: one with no `If-None-Match` sent is a
+                    // registry mistake, and final (retrying cannot fix it).
+                    let transient =
+                        status != reqwest::StatusCode::NOT_MODIFIED && status_is_transient(status);
                     // A transient status honours `Retry-After` (whole seconds)
                     // when the registry sends one; otherwise the default pause.
                     let pause = transient
@@ -325,6 +420,13 @@ impl Registry {
                     .get(reqwest::header::CONTENT_ENCODING)
                     .and_then(|v| v.to_str().ok())
                     .map(|v| v.trim().to_ascii_lowercase());
+                // Read the validator BEFORE the body consumes the response:
+                // it is what a future run revalidates against.
+                let etag = resp
+                    .headers()
+                    .get(reqwest::header::ETAG)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
                 let bytes = resp.bytes().await.map_err(|e| {
                     (
                         RegistryClientError::Decode {
@@ -344,10 +446,13 @@ impl Registry {
                 // configured retries before the real error surfaces.
                 let decoded = decode_body(name, &bytes, encoding.as_deref())
                     .map_err(|e| (e, Some(DEFAULT_RETRY_WAIT)))?;
-                Ok(decoded)
+                Ok(Fetched::Body {
+                    value: decoded,
+                    etag,
+                })
             });
             match outcome {
-                Ok(value) => return Ok(value),
+                Ok(fetched) => return Ok(fetched),
                 Err((e, pause)) => {
                     if pause.is_none() {
                         return Err(e);
