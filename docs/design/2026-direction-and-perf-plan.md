@@ -33,11 +33,20 @@ probe deltas, **assumed** = neither.
 - **P5 (part) -- `oam ci`** (`ff3d21a9`): a real `Command::Ci` subcommand =
   `oam install --frozen-lockfile` (a clap alias would leave `frozen_lockfile`
   false). Three subcommand lists updated; drift + parse tests pass.
-- **Still open**: P4 (lazy `CoreRuntime`, snapshot mode experiment, lazy op
-  binding), P5's other items (ETag packument cache, skip packument fetch on
-  a pin, workspaces, nested `.bin`, proxy), and D5 (V8 build flags). The
-  P1/P2/P3 exit-gate numbers on the bench box have NOT been re-measured yet
-  -- they were verified by unit/e2e tests and local debug-build probes only.
+- **Still open**: P4 (lazy `CoreRuntime`, lazy op binding), P5's other items
+  (ETag packument cache, skip packument fetch on a pin, workspaces, nested
+  `.bin`, proxy), and D5 (V8 build flags). The P1/P2/P3 exit-gate numbers on
+  the bench box have NOT been re-measured yet -- they were verified by
+  unit/e2e tests and local debug-build probes only.
+- **P4 experiment tried and rejected (2026-12-31)**: snapshot
+  `FunctionCodeHandling::Clear` instead of `Keep` (`build.rs:784`). Measured
+  on a debug 0.29.0 build, 20 spawns of `console.log('ok')`: Keep median
+  43.1-44.1 ms vs Clear 45.3-48.1 ms (min 41.4 vs 42.2) -- Clear recompiles
+  the snapshotted functions on first use and is slightly SLOWER. Keep stays.
+  The `extract_embedded()` argv guard was also dropped: a compiled binary's
+  argv has no subcommand (it takes the user's args directly), so an
+  argv-shape guard would risk skipping a real embedded payload, and the
+  exe-tail read it would save is one seek+read (~0.1-0.3 ms, inferred).
 
 
 ## 1. Direction decision
