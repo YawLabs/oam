@@ -176,6 +176,14 @@ pub(crate) fn get_in(
     }
 }
 
+/// Whether `dir` holds an entry for `integrity`, by file name alone: a stat,
+/// no read and no hashing. For the installer's prefetch pre-check, which only
+/// needs to know whether the serial path would hit the cache (a corrupt entry
+/// is still caught there, by [`get_in`]'s verify).
+pub(crate) fn has_in(dir: &Path, integrity: &str) -> bool {
+    file_name_for(integrity).is_some_and(|name| dir.join(name).is_file())
+}
+
 /// Stores `data` under `integrity` in `dir`, for a later [`get_in`].
 ///
 /// Best-effort by design: any failure (an unwritable directory, a `verify`
