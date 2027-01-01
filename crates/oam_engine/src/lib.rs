@@ -3427,6 +3427,458 @@ mod tests {
             "reset_run_slots must remove the previous CoreRuntime"
         );
     }
+
+    /// A run that ends with an async core op still in flight (a fetch to a
+    /// loopback listener that never answers), then reset_run_slots and a
+    /// second run: the slot is empty before run 2's first core op, nothing
+    /// from run 1 ever settles into run 2 (no callback, no unhandled
+    /// rejection), and run 2's first core op builds a fresh runtime and
+    /// completes without waiting on run 1's op.
+    #[test]
+    fn previous_runs_inflight_op_never_settles_into_a_second_run() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("loopback binds");
+        let port = listener.local_addr().expect("bound address").port();
+        let mut rt = JsRuntime::new();
+        assert!(
+            !has_core_runtime(&rt),
+            "fresh runtime must have no CoreRuntime"
+        );
+        // Run 1: the fetch is spawned onto the CoreRuntime's tokio runtime
+        // and is still pending (the listener never accepts) when the script
+        // returns. AfterScript::Nothing leaves the loop un-run, so the op is
+        // in flight at the end of the run.
+        let started = rt
+            .execute_script_draining(
+                "run1.js",
+                &format!(
+                    r#"
+                    globalThis.__run1_settled = false;
+                    globalThis.__unhandled = 0;
+                    process.on('unhandledRejection', () => {{ globalThis.__unhandled++; }});
+                    const p = __oam.fetch(JSON.stringify({{ url: 'http://127.0.0.1:{port}/' }}));
+                    globalThis.__run1_op = p;
+                    p.then(
+                        () => {{ globalThis.__run1_settled = 'resolved'; }},
+                        () => {{ globalThis.__run1_settled = 'rejected'; }},
+                    );
+                    'started'
+                    "#
+                ),
+                AfterScript::Nothing,
+            )
+            .expect("run 1 starts the fetch");
+        assert_eq!(started, "started");
+        assert!(
+            has_core_runtime(&rt),
+            "the fetch must have built run 1's CoreRuntime"
+        );
+        assert!(
+            rt.isolate
+                .get_slot::<oam_core::CoreRuntime>()
+                .is_some_and(oam_core::CoreRuntime::has_inflight),
+            "the stalled fetch must still be in flight when run 1 ends"
+        );
+
+        rt.reset_run_slots().expect("run slots");
+        assert!(
+            !has_core_runtime(&rt),
+            "reset_run_slots must drop run 1's CoreRuntime (cancelling its op)"
+        );
+
+        // Run 2a: a plain module (no core-runtime op) starts and ends with no
+        // runtime, and run 1's op never settled.
+        run_inline_module(
+            &mut rt,
+            "globalThis.__run2_plain = String(globalThis.__run1_settled);",
+        )
+        .unwrap();
+        assert!(
+            !has_core_runtime(&rt),
+            "a second run that touches no core-runtime op must not build CoreRuntime"
+        );
+        let plain = rt
+            .execute_script_draining("read.js", "globalThis.__run2_plain", AfterScript::Nothing)
+            .unwrap();
+        assert_eq!(plain, "false", "run 1's op settled into run 2: {plain}");
+
+        // Run 2b: its first core op (oam.sleep) builds a fresh runtime and
+        // completes promptly -- run 1's cancelled fetch never arrives.
+        let run2_started = std::time::Instant::now();
+        run_inline_module(
+            &mut rt,
+            r#"
+            const t0 = Date.now();
+            await oam.sleep(1);
+            globalThis.__run2_after = String(globalThis.__run1_settled);
+            globalThis.__run2_op_ms = Date.now() - t0;
+            "#,
+        )
+        .unwrap();
+        let run2_elapsed = run2_started.elapsed();
+        assert!(
+            has_core_runtime(&rt),
+            "run 2's first core op must build a fresh CoreRuntime"
+        );
+        let after = rt
+            .execute_script_draining(
+                "read.js",
+                "globalThis.__run2_after + ':' + globalThis.__run1_settled + ':' + \
+                 globalThis.__unhandled",
+                AfterScript::Nothing,
+            )
+            .unwrap();
+        assert_eq!(
+            after, "false:false:0",
+            "run 1's op must never settle into run 2 (no callback, no unhandled rejection): {after}"
+        );
+        assert!(
+            run2_elapsed < std::time::Duration::from_secs(2),
+            "run 2 waited on run 1's work ({run2_elapsed:?})"
+        );
+        drop(listener);
+    }
+
+    /// `__oam.forkSpawn` reaches the CoreRuntime through a direct slot read:
+    /// on a fresh runtime (and again on a second run after reset_run_slots)
+    /// it builds the runtime lazily and returns a worker id, not a
+    /// runtime-not-initialized error.
+    #[test]
+    fn fork_spawn_builds_core_runtime_lazily_and_again_after_reset() {
+        let child = temp_path("lazy-fork-child.cjs");
+        std::fs::write(&child, "// lazy CoreRuntime fork child\n").expect("write child");
+        let js_child = js_path(&child);
+        let mut rt = JsRuntime::new();
+        for round in 0..2 {
+            assert!(
+                !has_core_runtime(&rt),
+                "round {round}: must start with no CoreRuntime"
+            );
+            let result = rt
+                .execute_script_draining(
+                    "lazy_fork.js",
+                    &format!(
+                        r#"
+                        try {{
+                            const id = __oam.forkSpawn('{js_child}', null);
+                            'id:' + typeof id + ':' + id
+                        }} catch (e) {{
+                            'err:' + e.message
+                        }}
+                        "#
+                    ),
+                    AfterScript::Nothing,
+                )
+                .unwrap();
+            assert!(
+                !result.contains("runtime not initialized"),
+                "round {round}: forkSpawn hit the runtime-not-initialized fallback: {result}"
+            );
+            let id = result.strip_prefix("id:number:").unwrap_or_else(|| {
+                panic!("round {round}: forkSpawn must return a handle, got: {result}")
+            });
+            let id: u64 = id.parse().unwrap_or_else(|_| {
+                panic!("round {round}: forkSpawn id is not an integer: {result}")
+            });
+            assert!(id >= 1, "round {round}: worker ids start at 1, got {id}");
+            assert!(
+                has_core_runtime(&rt),
+                "round {round}: forkSpawn must have built the CoreRuntime"
+            );
+            rt.reset_run_slots().expect("run slots");
+        }
+        let _ = std::fs::remove_file(&child);
+    }
+
+    /// `tcpConnect`'s ticket spec (`connect_pin_arg`) reaches the CoreRuntime
+    /// through a direct slot read: on a fresh runtime it builds the runtime
+    /// lazily and then refuses the unknown ticket, not with "runtime not
+    /// initialized".
+    #[test]
+    fn tcp_connect_ticket_spec_builds_core_runtime_lazily() {
+        let mut rt = JsRuntime::new();
+        assert!(
+            !has_core_runtime(&rt),
+            "fresh runtime must have no CoreRuntime"
+        );
+        run_inline_module(
+            &mut rt,
+            r#"
+            try {
+                await __oam.node.tcpConnect('localhost', 1, 50, JSON.stringify({ ticket: 1 }));
+                globalThis.__ticket_result = 'resolved';
+            } catch (e) {
+                globalThis.__ticket_result = 'err:' + e.message;
+            }
+            "#,
+        )
+        .unwrap();
+        assert!(
+            has_core_runtime(&rt),
+            "the ticket branch of connect_pin_arg must have built the CoreRuntime"
+        );
+        let result = rt
+            .execute_script_draining(
+                "read.js",
+                "globalThis.__ticket_result",
+                AfterScript::Nothing,
+            )
+            .unwrap();
+        assert!(
+            result.contains("resolve ticket 1 is gone"),
+            "expected the ticket-gone error, got: {result}"
+        );
+        assert!(
+            !result.contains("runtime not initialized"),
+            "got the runtime-not-initialized fallback: {result}"
+        );
+    }
+
+    /// The zstd handle ops reach the CoreRuntime through `zstd_engine`'s
+    /// direct slot read: on a fresh runtime each builds the runtime lazily
+    /// and then reports the unknown handle as closed, not a
+    /// runtime-not-initialized error.
+    #[test]
+    fn zstd_handle_ops_build_core_runtime_lazily_and_report_closed_handle() {
+        let cases = [
+            (
+                "zstdHandleWriteSync",
+                "__oam.node.zstdHandleWriteSync(1, 0, undefined, 0)",
+            ),
+            (
+                "zstdHandleWrite",
+                "__oam.node.zstdHandleWrite(1, 0, undefined, 0)",
+            ),
+            ("zstdHandleReset", "__oam.node.zstdHandleReset(1)"),
+        ];
+        let mut rt = JsRuntime::new();
+        for (name, call) in cases {
+            rt.reset_run_slots().expect("run slots");
+            assert!(
+                !has_core_runtime(&rt),
+                "{name}: must start with no CoreRuntime"
+            );
+            let result = rt
+                .execute_script_draining(
+                    "zstd_lazy.js",
+                    &format!(
+                        r#"
+                        try {{
+                            const v = {call};
+                            'no-throw:' + typeof v
+                        }} catch (e) {{
+                            'err:' + e.message
+                        }}
+                        "#
+                    ),
+                    AfterScript::Nothing,
+                )
+                .unwrap();
+            assert!(
+                has_core_runtime(&rt),
+                "{name}: must have built the CoreRuntime"
+            );
+            assert_eq!(
+                result, "err:zstd handle 1 is closed",
+                "{name}: got: {result}"
+            );
+        }
+    }
+
+    /// An async `WebAssembly.compile` at top level with NO timers keeps the
+    /// loop alive through the no-CoreRuntime DRAIN_SLICE path (a plain sleep
+    /// between polls), settles, and leaves the CoreRuntime unbuilt.
+    #[test]
+    fn wasm_async_compile_completes_without_building_core_runtime() {
+        let mut rt = JsRuntime::new();
+        let started = std::time::Instant::now();
+        run_inline_module(
+            &mut rt,
+            r#"
+            // The 8-byte wasm header compiles as an empty module.
+            const bytes = new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]);
+            const mod = await WebAssembly.compile(bytes);
+            globalThis.__wasm_compiled = mod instanceof WebAssembly.Module;
+            "#,
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            !has_core_runtime(&rt),
+            "a WebAssembly.compile-only script must not build CoreRuntime"
+        );
+        let compiled = rt
+            .execute_script_draining(
+                "read.js",
+                "String(globalThis.__wasm_compiled)",
+                AfterScript::Nothing,
+            )
+            .unwrap();
+        assert_eq!(compiled, "true", "the compile promise must have settled");
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "wasm compile took far too long ({elapsed:?}); possible spin/missed wake"
+        );
+    }
+
+    /// With no CoreRuntime, a timer plus V8 platform work (an
+    /// `Atomics.waitAsync` timeout task, posted delayed) takes the chunk-wait
+    /// early-wake path: the loop leaves its timer-deadline wait when the
+    /// platform task falls due, runs it, and still builds no CoreRuntime.
+    #[test]
+    fn platform_task_wakes_a_timer_only_chunk_wait_without_building_core_runtime() {
+        let mut rt = JsRuntime::new();
+        let started = std::time::Instant::now();
+        run_inline_module(
+            &mut rt,
+            r#"
+            globalThis.__chunk_waiter = false;
+            globalThis.__chunk_timer = false;
+            setTimeout(() => { globalThis.__chunk_timer = true; }, 150);
+            const sab = new Int32Array(new SharedArrayBuffer(4));
+            const { async, value } = Atomics.waitAsync(sab, 0, 0, 40);
+            if (!async) throw new Error('waitAsync settled synchronously');
+            value.then(() => { globalThis.__chunk_waiter = true; });
+            "#,
+        )
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            !has_core_runtime(&rt),
+            "a timer plus platform work must not build CoreRuntime"
+        );
+        let flags = rt
+            .execute_script_draining(
+                "read.js",
+                "String(globalThis.__chunk_waiter) + ':' + String(globalThis.__chunk_timer)",
+                AfterScript::Nothing,
+            )
+            .unwrap();
+        assert_eq!(
+            flags, "true:true",
+            "the platform task and the timer must both have run"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(140),
+            "returned before the timer was due: {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(5),
+            "wait took far too long ({elapsed:?}); possible spin/missed wake"
+        );
+    }
+
+    /// `tick` on a runtime with no CoreRuntime: a due-soon timer is waited
+    /// for by sleeping (not returning at the timer, not spinning), a posted
+    /// V8 platform task runs, the timer fires, and the CoreRuntime stays
+    /// unbuilt.
+    #[test]
+    fn tick_without_core_runtime_runs_platform_tasks_and_waits_for_its_timer() {
+        let mut rt = JsRuntime::new();
+        assert!(
+            !has_core_runtime(&rt),
+            "fresh runtime must have no CoreRuntime"
+        );
+        rt.execute_script_draining(
+            "arm.js",
+            r#"
+            globalThis.__tick_fired = false;
+            globalThis.__tick_waiter = false;
+            setTimeout(() => { globalThis.__tick_fired = true; }, 30);
+            globalThis.__sab = new Int32Array(new SharedArrayBuffer(4));
+            const { async, value } = Atomics.waitAsync(globalThis.__sab, 0, 0, 10000);
+            if (!async) throw new Error('waitAsync settled synchronously');
+            value.then(() => { globalThis.__tick_waiter = true; });
+            'armed'
+            "#,
+            AfterScript::Nothing,
+        )
+        .expect("arm script runs");
+        rt.execute_script_draining(
+            "notify.js",
+            "Atomics.notify(globalThis.__sab, 0); 'notified'",
+            AfterScript::Nothing,
+        )
+        .expect("notify script runs");
+        assert!(
+            !has_core_runtime(&rt),
+            "arming a timer and platform tasks must not build CoreRuntime"
+        );
+
+        let started = std::time::Instant::now();
+        rt.tick(std::time::Duration::from_millis(200))
+            .expect("tick returns");
+        let elapsed = started.elapsed();
+        assert!(!has_core_runtime(&rt), "tick must not build CoreRuntime");
+        let flags = rt
+            .execute_script_draining(
+                "read.js",
+                "String(globalThis.__tick_waiter) + ':' + String(globalThis.__tick_fired)",
+                AfterScript::Nothing,
+            )
+            .unwrap();
+        assert_eq!(
+            flags, "true:true",
+            "the platform task and the timer must both have run"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(180),
+            "tick returned before its budget (its idle wait was skipped): {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "tick took far too long ({elapsed:?}); possible spin"
+        );
+    }
+
+    /// `tick` with no CoreRuntime and a delayed V8 platform task (no JS
+    /// timer): the idle sleep wakes at the task's due time (the early-wake
+    /// `continue`), the task runs, and the tick still serves its budget
+    /// without building the CoreRuntime.
+    #[test]
+    fn tick_without_core_runtime_early_wakes_for_a_delayed_platform_task() {
+        let mut rt = JsRuntime::new();
+        rt.execute_script_draining(
+            "arm.js",
+            r#"
+            globalThis.__tick_delayed = false;
+            const sab = new Int32Array(new SharedArrayBuffer(4));
+            const { async, value } = Atomics.waitAsync(sab, 0, 0, 40);
+            if (!async) throw new Error('waitAsync settled synchronously');
+            value.then(() => { globalThis.__tick_delayed = true; });
+            'armed'
+            "#,
+            AfterScript::Nothing,
+        )
+        .expect("arm script runs");
+        assert!(
+            !has_core_runtime(&rt),
+            "arming a platform task must not build CoreRuntime"
+        );
+        let started = std::time::Instant::now();
+        rt.tick(std::time::Duration::from_millis(200))
+            .expect("tick returns");
+        let elapsed = started.elapsed();
+        assert!(!has_core_runtime(&rt), "tick must not build CoreRuntime");
+        let ran = rt
+            .execute_script_draining(
+                "read.js",
+                "String(globalThis.__tick_delayed)",
+                AfterScript::Nothing,
+            )
+            .unwrap();
+        assert_eq!(
+            ran, "true",
+            "the delayed platform task must have run during the tick"
+        );
+        assert!(
+            elapsed >= std::time::Duration::from_millis(180),
+            "tick did not serve its budget: {elapsed:?}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "tick took far too long ({elapsed:?}); possible spin"
+        );
+    }
 }
 
 /// What [`JsRuntime::execute_script_draining`] runs after the script.
