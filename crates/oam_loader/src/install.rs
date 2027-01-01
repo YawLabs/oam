@@ -47,7 +47,7 @@
 //! order, so network round trips overlap while buffered bytes stay bounded by
 //! the window.
 
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -2039,8 +2039,21 @@ pub(crate) fn prune_stale_bin_shims(
         }
     }
 
+    // The walk above descends only the `node_modules` structure, so a
+    // workspace-prefixed key (`packages/a/node_modules/x`, which `link_bins`
+    // DOES write a shim for) names a `.bin` outside it. Add every `.bin`
+    // directory the lockfile's wanted map names when the walk did not already
+    // return it -- a BTreeSet so each directory is swept exactly once and the
+    // order stays deterministic.
+    let mut bin_dirs: BTreeSet<PathBuf> = nested_bin_dirs(node_modules).into_iter().collect();
+    for bin_dir in wanted.keys() {
+        if bin_dir.is_dir() {
+            bin_dirs.insert(bin_dir.clone());
+        }
+    }
+
     let mut removed = Vec::new();
-    for bin_dir in nested_bin_dirs(node_modules) {
+    for bin_dir in bin_dirs {
         let Ok(read) = std::fs::read_dir(&bin_dir) else {
             continue;
         };
@@ -4545,6 +4558,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    // The Windows nested half of the sweep: a `.cmd` shim under
+    // `node_modules/zeta/node_modules/.bin` that no nested lockfile package
+    // declares is removed, while one a nested package still declares survives.
+    #[cfg(windows)]
+    #[test]
+    fn prune_stale_bins_removes_an_undeclared_nested_cmd_shim_on_windows() {
+        let tmp = fresh_dir("stale-bins-nested-win");
+        let nm = tmp.join("node_modules");
+        let nested_bin = nm.join("zeta/node_modules/.bin");
+        std::fs::create_dir_all(&nested_bin).unwrap();
+        std::fs::write(nested_bin.join("ghost.cmd"), "@ECHO off\r\n").unwrap();
+        std::fs::write(nested_bin.join("keeper.cmd"), "@ECHO off\r\n").unwrap();
+        let lockfile = r#"{
+            "name": "nested-bins-win",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "packages": {
+                "": {"name": "nested-bins-win", "version": "1.0.0"},
+                "node_modules/zeta": { "version": "1.0.0" },
+                "node_modules/zeta/node_modules/keeper": {
+                    "version": "1.0.0",
+                    "bin": { "keeper": "cli.js" }
+                }
+            }
+        }"#;
+        std::fs::write(tmp.join("package-lock.json"), lockfile).unwrap();
+        let removed = prune_stale_bins(&tmp);
+        assert_eq!(
+            removed,
+            ["ghost"],
+            "only the undeclared nested .cmd shim is stale"
+        );
+        assert!(!nested_bin.join("ghost.cmd").exists());
+        assert!(
+            nested_bin.join("keeper.cmd").exists(),
+            "a nested package's declared .cmd shim is kept"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     // A key that is not a package path is refused before anything is joined
     // to the project directory, and the directory it points at is untouched.
     #[test]
@@ -4869,6 +4922,172 @@ mod tests {
         assert!(
             std::fs::symlink_metadata(root_bin.join("semver")).is_err(),
             "the root shim is not claimed by a nested package's bin"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The sweep descends ONLY the `node_modules` structure: a dangling shim
+    /// inside a package's source tree (`test/fixtures/node_modules/.bin`) is
+    /// not one oam wrote and must survive the prune untouched.
+    #[cfg(unix)]
+    #[test]
+    fn prune_stale_bin_shims_never_descends_a_packages_source_tree() {
+        let tmp = fresh_dir("stale-bins-fixture");
+        let nm = tmp.join("node_modules");
+        let decoy_dir = nm.join("zeta/test/fixtures/node_modules/.bin");
+        std::fs::create_dir_all(&decoy_dir).unwrap();
+        let decoy = decoy_dir.join("decoy");
+        std::os::unix::fs::symlink("../does-not-exist/decoy.js", &decoy).unwrap();
+        let packages: &[(&str, &LockfileEntry)] = &[];
+        let removed = prune_stale_bin_shims(&nm, packages);
+        assert!(
+            removed.is_empty(),
+            "a fixture .bin under a package's source tree is not swept: {removed:?}"
+        );
+        assert!(
+            std::fs::symlink_metadata(&decoy).is_ok(),
+            "the fixture's dangling shim survives"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A scoped package's nested `node_modules/.bin` is descended (the scope
+    /// directory is not a package itself): a dangling shim there is removed
+    /// and a command the nested package still declares is kept.
+    #[cfg(unix)]
+    #[test]
+    fn prune_stale_bin_shims_descends_scoped_packages() {
+        let tmp = fresh_dir("stale-bins-scoped");
+        let nm = tmp.join("node_modules");
+        let nested_bin = nm.join("@scope/name/node_modules/.bin");
+        std::fs::create_dir_all(&nested_bin).unwrap();
+        let keeper = nm.join("@scope/name/node_modules/keep/bin/keep.js");
+        std::fs::create_dir_all(keeper.parent().unwrap()).unwrap();
+        std::fs::write(&keeper, "#!/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink("../keep/bin/keep.js", nested_bin.join("keep")).unwrap();
+        std::os::unix::fs::symlink("../gone/bin/gone.js", nested_bin.join("gone")).unwrap();
+
+        let entries = [(
+            "node_modules/@scope/name/node_modules/keep",
+            LockfileEntry {
+                bin: Some(serde_json::json!({ "keep": "bin/keep.js" })),
+                ..Default::default()
+            },
+        )];
+        let packages: Vec<(&str, &LockfileEntry)> = entries.iter().map(|(k, e)| (*k, e)).collect();
+        let removed = prune_stale_bin_shims(&nm, &packages);
+        assert_eq!(removed, ["gone"], "{removed:?}");
+        assert!(
+            std::fs::symlink_metadata(nested_bin.join("keep")).is_ok(),
+            "the declared nested scoped command survives"
+        );
+        assert!(std::fs::symlink_metadata(nested_bin.join("gone")).is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The walk skips symlinked package directories and a symlinked nested
+    /// `node_modules`: a dangling shim inside either is not touched, and a
+    /// self-referential link does not loop or hang the sweep.
+    #[cfg(unix)]
+    #[test]
+    fn prune_stale_bin_shims_skips_symlinked_dirs_and_does_not_loop() {
+        let tmp = fresh_dir("stale-bins-symlinked");
+        let nm = tmp.join("node_modules");
+        std::fs::create_dir_all(&nm).unwrap();
+
+        // A real package OUTSIDE node_modules whose .bin holds a dangling shim,
+        // linked into node_modules as a package directory.
+        let external_pkg = tmp.join("external-pkg");
+        let external_bin = external_pkg.join("node_modules/.bin");
+        std::fs::create_dir_all(&external_bin).unwrap();
+        let external_decoy = external_bin.join("decoy");
+        std::os::unix::fs::symlink("../missing/decoy.js", &external_decoy).unwrap();
+        std::os::unix::fs::symlink(&external_pkg, nm.join("linked-pkg")).unwrap();
+
+        // `zeta/node_modules` is itself a symlink to a directory elsewhere.
+        let zeta = nm.join("zeta");
+        std::fs::create_dir_all(&zeta).unwrap();
+        let external_nm = tmp.join("external-nm");
+        let external_nm_bin = external_nm.join(".bin");
+        std::fs::create_dir_all(&external_nm_bin).unwrap();
+        let external_nm_decoy = external_nm_bin.join("decoy");
+        std::os::unix::fs::symlink("../missing/decoy.js", &external_nm_decoy).unwrap();
+        std::os::unix::fs::symlink(&external_nm, zeta.join("node_modules")).unwrap();
+
+        // A package symlink that would loop the walk if followed.
+        std::os::unix::fs::symlink(&nm, nm.join("loop")).unwrap();
+
+        let removed = prune_stale_bin_shims(&nm, &[]);
+        assert!(
+            removed.is_empty(),
+            "nothing behind a symlink is swept: {removed:?}"
+        );
+        assert!(
+            std::fs::symlink_metadata(&external_decoy).is_ok(),
+            "the symlinked package's dangling shim is untouched"
+        );
+        assert!(
+            std::fs::symlink_metadata(&external_nm_decoy).is_ok(),
+            "the symlinked nested node_modules' dangling shim is untouched"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// The walk covers only the `node_modules` structure, so a lockfile key
+    /// under a workspace prefix (`packages/a/node_modules/x`, which `link_bins`
+    /// DOES write a shim for) is swept too: its dangling shim is removed and a
+    /// shim the lockfile still declares there is kept.
+    #[cfg(unix)]
+    #[test]
+    fn prune_stale_bin_shims_sweeps_workspace_prefixed_bin_dirs() {
+        let tmp = fresh_dir("stale-bins-workspace");
+        let bin = tmp.join("packages/a/node_modules/.bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let keeper = tmp.join("packages/a/node_modules/keep/bin/keep.js");
+        std::fs::create_dir_all(keeper.parent().unwrap()).unwrap();
+        std::fs::write(&keeper, "#!/bin/sh\n").unwrap();
+        std::os::unix::fs::symlink("../keep/bin/keep.js", bin.join("keep")).unwrap();
+        std::os::unix::fs::symlink("../gone/bin/gone.js", bin.join("gone")).unwrap();
+
+        let entries = [(
+            "packages/a/node_modules/keep",
+            LockfileEntry {
+                bin: Some(serde_json::json!({ "keep": "bin/keep.js" })),
+                ..Default::default()
+            },
+        )];
+        let packages: Vec<(&str, &LockfileEntry)> = entries.iter().map(|(k, e)| (*k, e)).collect();
+        let removed = prune_stale_bin_shims(&tmp.join("node_modules"), &packages);
+        assert_eq!(removed, ["gone"], "{removed:?}");
+        assert!(
+            std::fs::symlink_metadata(bin.join("keep")).is_ok(),
+            "the declared command survives"
+        );
+        assert!(std::fs::symlink_metadata(bin.join("gone")).is_err());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// When the root `node_modules/.bin` does not exist, a nested `.bin`
+    /// directory is still found on disk and its stale shims swept.
+    #[cfg(unix)]
+    #[test]
+    fn prune_stale_bin_shims_sweeps_a_nested_bin_without_a_root_bin() {
+        let tmp = fresh_dir("stale-bins-no-root-bin");
+        let nm = tmp.join("node_modules");
+        let nested_bin = nm.join("zeta/node_modules/.bin");
+        std::fs::create_dir_all(&nested_bin).unwrap();
+        std::os::unix::fs::symlink("../gone/bin/gone.js", nested_bin.join("gone")).unwrap();
+        assert!(
+            !nm.join(".bin").exists(),
+            "the root .bin is absent on purpose"
+        );
+
+        let removed = prune_stale_bin_shims(&nm, &[]);
+        assert_eq!(removed, ["gone"], "{removed:?}");
+        assert!(std::fs::symlink_metadata(nested_bin.join("gone")).is_err());
+        assert!(
+            !nm.join(".bin").exists(),
+            "the sweep must not create a root .bin"
         );
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -5259,6 +5478,58 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    // Each `.bin` directory is handled on its own: when one directory's
+    // create_dir_all fails (a plain FILE sits where the nested `node_modules`
+    // dir would be), that directory warns and its shims are skipped, but the
+    // root `.bin` shims are still created.
+    #[test]
+    fn link_bins_isolates_a_failing_bin_dir_from_the_others() {
+        let tmp = fresh_dir("linkbins-isolated");
+        let nm = tmp.join("node_modules");
+        // A package nested under zeta needs `zeta/node_modules/.bin`, but
+        // `zeta/node_modules` is a plain FILE, so create_dir_all fails there.
+        std::fs::create_dir_all(nm.join("zeta")).unwrap();
+        std::fs::write(nm.join("zeta/node_modules"), "not a directory").unwrap();
+        // The root package's bin target is a real file; the nested package's
+        // target cannot be created under a file.
+        let alpha_bin = nm.join("alpha/bin/alpha.js");
+        std::fs::create_dir_all(alpha_bin.parent().unwrap()).unwrap();
+        std::fs::write(&alpha_bin, "#!/bin/sh\n").unwrap();
+        let alpha = LockfileEntry {
+            bin: Some(serde_json::json!({"alpha": "bin/alpha.js"})),
+            ..Default::default()
+        };
+        let child = LockfileEntry {
+            bin: Some(serde_json::json!({"child": "bin/child.js"})),
+            ..Default::default()
+        };
+        let packages: Vec<(&str, &LockfileEntry)> = vec![
+            ("node_modules/alpha", &alpha),
+            ("node_modules/zeta/node_modules/child", &child),
+        ];
+        let mut errors: Vec<Diagnostic> = Vec::new();
+        link_bins(&nm, &packages, &mut errors);
+
+        let root_shim = nm
+            .join(".bin")
+            .join(if cfg!(windows) { "alpha.cmd" } else { "alpha" });
+        assert!(
+            root_shim.is_file(),
+            "a failing nested .bin must not suppress the root .bin: {errors:?}"
+        );
+        assert!(
+            errors.iter().any(|d| d.code == "OAM-PKG0005"
+                && d.severity == Severity::Warning
+                && d.message.contains("could not create")),
+            "the failing .bin dir warns: {errors:?}"
+        );
+        assert!(
+            !errors.iter().any(|d| d.message.contains("bin shim for")),
+            "no per-shim warning for the skipped dir: {errors:?}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     // Trust names a package: scripts run only when the directory's lockfile
     // name, the manifest's own name and a registry URL's path all agree.
     #[test]
@@ -5522,6 +5793,132 @@ mod tests {
         let joined = std::env::join_paths(&paths).unwrap();
         let back: Vec<PathBuf> = std::env::split_paths(&joined).collect();
         assert_eq!(back, paths);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// A nested package's lifecycle script that invokes a command present in
+    /// BOTH the nested and the root `.bin` runs the NESTED one: the nearest
+    /// directory on PATH wins, as npm's set-path.js order gives it.
+    #[test]
+    fn lifecycle_script_prefers_the_nearest_bin_over_the_root_bin() {
+        let tmp = fresh_dir("nested-shadow");
+        let nm = tmp.join("node_modules");
+        // Two `tool` packages: one nested under zeta, one at the root. Each
+        // writes a different marker into the script's cwd when run.
+        let marker_script = |which: &str| {
+            format!("#!/usr/bin/env node\nrequire('fs').writeFileSync('which.txt', '{which}');\n")
+        };
+        let nested_tool = nm.join("zeta/node_modules/tool");
+        std::fs::create_dir_all(nested_tool.join("bin")).unwrap();
+        std::fs::write(
+            nested_tool.join("package.json"),
+            r#"{"name":"tool","version":"2.0.0","bin":{"tool":"bin/tool.js"}}"#,
+        )
+        .unwrap();
+        std::fs::write(nested_tool.join("bin/tool.js"), marker_script("nested")).unwrap();
+        let root_tool = nm.join("tool");
+        std::fs::create_dir_all(root_tool.join("bin")).unwrap();
+        std::fs::write(
+            root_tool.join("package.json"),
+            r#"{"name":"tool","version":"1.0.0","bin":{"tool":"bin/tool.js"}}"#,
+        )
+        .unwrap();
+        std::fs::write(root_tool.join("bin/tool.js"), marker_script("root")).unwrap();
+        let zeta_pkg = nm.join("zeta");
+        std::fs::write(
+            zeta_pkg.join("package.json"),
+            r#"{"name":"zeta","version":"1.0.0","scripts":{"postinstall":"tool"}}"#,
+        )
+        .unwrap();
+
+        let nested_entry = LockfileEntry {
+            bin: Some(serde_json::json!({"tool": "bin/tool.js"})),
+            ..Default::default()
+        };
+        let root_entry = LockfileEntry {
+            bin: Some(serde_json::json!({"tool": "bin/tool.js"})),
+            ..Default::default()
+        };
+        let zeta = LockfileEntry::default();
+        let packages: Vec<(&str, &LockfileEntry)> = vec![
+            ("node_modules/zeta", &zeta),
+            ("node_modules/zeta/node_modules/tool", &nested_entry),
+            ("node_modules/tool", &root_entry),
+        ];
+        let mut errors: Vec<Diagnostic> = Vec::new();
+        link_bins(&nm, &packages, &mut errors);
+        assert!(errors.is_empty(), "{errors:?}");
+        let shim_name = |n: &str| {
+            if cfg!(windows) {
+                format!("{n}.cmd")
+            } else {
+                n.to_string()
+            }
+        };
+        assert!(nm.join(".bin").join(shim_name("tool")).is_file());
+        assert!(
+            nm.join("zeta/node_modules/.bin")
+                .join(shim_name("tool"))
+                .is_file()
+        );
+
+        let scripts_ran = nm.join(".oam/scripts-ran");
+        let pending = vec![PendingScripts {
+            pkg_dir: zeta_pkg.clone(),
+            pkg_name: "zeta".to_string(),
+            scripts: vec![("postinstall", "tool".to_string())],
+            marker_path: script_marker_path(&scripts_ran, "node_modules/zeta"),
+            is_optional: false,
+        }];
+        let mut errors = Vec::new();
+        run_lifecycle_scripts(&pending, false, &mut errors);
+        if errors.is_empty() {
+            let which = std::fs::read_to_string(zeta_pkg.join("which.txt")).unwrap();
+            assert_eq!(which, "nested", "the nearest .bin's command must win");
+        } else {
+            // Same environment caveat as the nested-PATH test: a host without
+            // `node` on PATH is not a PATH-ordering failure.
+            let msg = &errors[0].message;
+            assert!(
+                !msg.contains("tool: not found") && !msg.contains("'tool' is not recognized"),
+                "the nested bin must be found on PATH; got: {msg}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    /// `script_bin_dirs` does not stop at the project root: a `.bin` in an
+    /// outer `node_modules` above the project still lands on the list, after
+    /// the project's own directories.
+    #[test]
+    fn script_bin_dirs_includes_an_ancestor_bin_above_the_project_root() {
+        let tmp = fresh_dir("script-ancestor-bin");
+        let outer_bin = tmp.join("outer/node_modules/.bin");
+        std::fs::create_dir_all(&outer_bin).unwrap();
+        let project = tmp.join("outer/proj");
+        let pkg = project.join("node_modules/a");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let project_bin = project.join("node_modules/.bin");
+        std::fs::create_dir_all(&project_bin).unwrap();
+
+        let dirs = script_bin_dirs(&pkg);
+        assert_eq!(
+            dirs,
+            vec![project_bin.clone(), outer_bin.clone()],
+            "{dirs:?}"
+        );
+        let outer_pos = dirs
+            .iter()
+            .position(|d| d == &outer_bin)
+            .expect("the ancestor .bin is on the list");
+        let project_pos = dirs
+            .iter()
+            .position(|d| d == &project_bin)
+            .expect("the project's .bin is on the list");
+        assert!(
+            outer_pos > project_pos,
+            "the ancestor .bin comes AFTER the project ones: {dirs:?}"
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
@@ -6470,6 +6867,84 @@ mod tests {
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
+    /// The FULL install path wires nested `.bin` shims: a lockfile with a
+    /// nested package declaring a `bin` installs from a loopback registry and
+    /// lands the shim in `node_modules/zeta/node_modules/.bin`.
+    #[test]
+    fn install_wires_a_nested_packages_bin_shim() {
+        let zeta_tgz = tarball_of(&[
+            (
+                "package/package.json",
+                r#"{"name":"zeta","version":"1.0.0","dependencies":{"semver":"1.0.0"}}"#,
+            ),
+            ("package/index.js", "module.exports = 'zeta';\n"),
+        ]);
+        let semver_tgz = tarball_of(&[
+            (
+                "package/package.json",
+                r#"{"name":"semver","version":"1.0.0","bin":{"semver-cli":"bin/semver.js"}}"#,
+            ),
+            ("package/bin/semver.js", "#!/usr/bin/env node\n"),
+        ]);
+        let zeta_integrity = sri_of(&zeta_tgz);
+        let semver_integrity = sri_of(&semver_tgz);
+        let zeta_srv = zeta_tgz.clone();
+        let semver_srv = semver_tgz.clone();
+        let mut server = Loopback::start(move |path, _n| match path {
+            "/zeta" => (200, zeta_srv.clone()),
+            "/semver" => (200, semver_srv.clone()),
+            _ => (404, Vec::new()),
+        });
+        let tmp = fresh_dir("install-nested-bin");
+        let lockfile = serde_json::json!({
+            "name": "nested-bin-project",
+            "version": "1.0.0",
+            "lockfileVersion": 3,
+            "packages": {
+                "": {
+                    "name": "nested-bin-project",
+                    "version": "1.0.0",
+                    "dependencies": { "zeta": "1.0.0" }
+                },
+                "node_modules/zeta": {
+                    "version": "1.0.0",
+                    "resolved": server.url("/zeta"),
+                    "integrity": zeta_integrity
+                },
+                "node_modules/zeta/node_modules/semver": {
+                    "version": "1.0.0",
+                    "resolved": server.url("/semver"),
+                    "integrity": semver_integrity,
+                    "bin": { "semver-cli": "bin/semver.js" }
+                }
+            }
+        });
+        std::fs::write(tmp.join("package-lock.json"), format!("{lockfile:#}\n")).unwrap();
+
+        match install(&tmp, true, false) {
+            Ok(InstallOutcome::Complete(summary)) => assert_eq!(summary.packages_installed, 2),
+            other => panic!("expected Ok(Complete(_)); got {other:?}"),
+        }
+        server.stop();
+        let nested_shim = tmp
+            .join("node_modules/zeta/node_modules/.bin")
+            .join(if cfg!(windows) {
+                "semver-cli.cmd"
+            } else {
+                "semver-cli"
+            });
+        assert!(
+            nested_shim.is_file(),
+            "install() must wire the nested package's .bin shim: {nested_shim:?}"
+        );
+        assert!(
+            tmp.join("node_modules/zeta/node_modules/semver/bin/semver.js")
+                .is_file(),
+            "the nested package's bin target was extracted"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[test]
     fn prefetch_new_skips_a_cached_tarball_and_serial_path_serves_it_with_no_network() {
         let body = tarball_of(&[
@@ -6677,6 +7152,150 @@ mod tests {
         ));
         assert!(got.is_ok());
         assert_eq!(counting.count(), 0);
+
+        server.stop();
+    }
+
+    /// A POISONED cache entry on the install path: the right file name with
+    /// the wrong bytes is deleted by `get_in`, the real tarball is downloaded
+    /// and verified ONCE, the re-stored entry is valid, and a second call is a
+    /// cache hit that never touches the server.
+    #[test]
+    fn a_poisoned_cache_entry_is_replaced_by_one_verified_download() {
+        let body = tarball_of(&[
+            ("package/package.json", r#"{"name":"p","version":"1.0.0"}"#),
+            ("package/index.js", "exports.p = true;\n"),
+        ]);
+        let integrity = sri_of(&body);
+        let body_srv = body.clone();
+        let mut server = Loopback::start(move |_path, _n| (200, body_srv.clone()));
+        let cache = fresh_dir("verify-count-poisoned").join("tarballs");
+        // Store the genuine entry, then poison its bytes in place: the right
+        // file name with the wrong contents.
+        crate::tarball_cache::put_verified(&cache, &integrity, &body);
+        let entry_path = std::fs::read_dir(&cache)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.is_file())
+            .expect("the stored entry exists");
+        std::fs::write(&entry_path, b"poisoned bytes").unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = http_client_builder().no_proxy().build().unwrap();
+        let counting = CountingVerify::new();
+        let verify = |d: &[u8], i: &str| counting.verify(d, i);
+        let url = server.url("/p/-/p-1.0.0.tgz");
+
+        let got =
+            tarball_bytes_with_verify(verify, Some(&cache), &rt, &client, &url, Some(&integrity))
+                .expect("the poisoned entry falls through to a verified download");
+        assert_eq!(got, body);
+        assert_eq!(
+            server.count("/p/-/p-1.0.0.tgz"),
+            1,
+            "exactly one download for the poisoned entry"
+        );
+        assert_eq!(
+            counting.count(),
+            2,
+            "one hash to reject the poisoned entry, one to verify the download"
+        );
+        assert_eq!(
+            std::fs::read(&entry_path).unwrap(),
+            body,
+            "the entry was re-stored with the verified bytes"
+        );
+
+        // Second call: a cache hit. One hash (by get_in), no server request.
+        counting.reset();
+        let hit = tarball_bytes_with_verify(
+            verify,
+            Some(&cache),
+            &rt,
+            &client,
+            "http://127.0.0.1:1/never",
+            Some(&integrity),
+        )
+        .expect("the re-stored entry is a cache hit");
+        assert_eq!(hit, body);
+        assert_eq!(counting.count(), 1, "the cache hit hashes once");
+        assert_eq!(server.total(), 1, "the server saw only the one download");
+
+        server.stop();
+        let _ = std::fs::remove_dir_all(cache.parent().unwrap());
+    }
+
+    /// `prefetch_one_with` with an integrity but NO cache: downloads, verifies
+    /// exactly once, and returns the bytes without storing anything.
+    #[test]
+    fn prefetch_one_without_a_cache_verifies_once_and_stores_nothing() {
+        let body = tarball_of(&[
+            ("package/package.json", r#"{"name":"p","version":"1.0.0"}"#),
+            ("package/index.js", "exports.p = true;\n"),
+        ]);
+        let integrity = sri_of(&body);
+        let body_srv = body.clone();
+        let mut server = Loopback::start(move |_path, _n| (200, body_srv.clone()));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = http_client_builder().no_proxy().build().unwrap();
+        let counting = CountingVerify::new();
+
+        let got = rt.block_on(prefetch_one_with(
+            |d, i| counting.verify(d, i),
+            &client,
+            None,
+            &server.url("/p/-/p-1.0.0.tgz"),
+            Some(&integrity),
+        ));
+        assert!(got.as_ref().is_ok_and(|b| b == &body), "{got:?}");
+        assert_eq!(counting.count(), 1, "one download verifies exactly once");
+        assert_eq!(server.total(), 1, "exactly one fetch");
+        server.stop();
+    }
+
+    /// `tarball_bytes_with_verify` with an integrity but NO cache: verifies
+    /// exactly once, and with no cache directory passed there is nothing to
+    /// create -- no entry lands anywhere.
+    #[test]
+    fn tarball_bytes_without_a_cache_verifies_once_and_stores_nothing() {
+        let body = tarball_of(&[
+            ("package/package.json", r#"{"name":"p","version":"1.0.0"}"#),
+            ("package/index.js", "exports.p = true;\n"),
+        ]);
+        let integrity = sri_of(&body);
+        let body_srv = body.clone();
+        let mut server = Loopback::start(move |_path, _n| (200, body_srv.clone()));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let client = http_client_builder().no_proxy().build().unwrap();
+        let counting = CountingVerify::new();
+        let verify = |d: &[u8], i: &str| counting.verify(d, i);
+
+        let got = tarball_bytes_with_verify(
+            verify,
+            None,
+            &rt,
+            &client,
+            &server.url("/p/-/p-1.0.0.tgz"),
+            Some(&integrity),
+        )
+        .expect("an un-cached download verifies");
+        assert_eq!(got, body);
+        assert_eq!(counting.count(), 1, "one hash, no cache");
+        assert!(
+            !crate::tarball_cache::dir()
+                .is_some_and(|d| crate::tarball_cache::has_in(&d, &integrity)),
+            "the cache-less path stores nothing"
+        );
 
         server.stop();
     }

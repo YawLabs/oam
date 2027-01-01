@@ -644,6 +644,29 @@ mod tests {
         );
     }
 
+    /// `put_verified` with an UNUSABLE integrity (one `file_name_for` refuses)
+    /// stores nothing: no file lands in the directory.
+    #[test]
+    fn put_verified_with_an_unusable_integrity_stores_nothing() {
+        let dir = test_dir("unusable-integrity");
+        // `not-an-integrity` is a legal file name, so it IS storable -- the
+        // unusable shapes are the ones `file_name_for` returns None for: the
+        // empty string, and whitespace-only or over-length strings.
+        for integrity in ["", "   ", &"x".repeat(300)] {
+            put_verified(&dir, integrity, b"bytes that must not land");
+            let files: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .flatten()
+                .map(|e| e.file_name())
+                .collect();
+            assert!(
+                files.is_empty(),
+                "unusable integrity {integrity:?} must store nothing, found {files:?}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A fresh temp dir per test, removed by the caller.
     fn test_dir(name: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!(
