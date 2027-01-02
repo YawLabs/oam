@@ -769,6 +769,113 @@ mod tests {
         assert!(!tasks.has_ready(), "take_ready cleared it");
     }
 
+    /// A task that became ready while no waker was attached still gets its
+    /// wake when one is attached: a second run's CoreRuntime is built lazily
+    /// and `set_waker` on an already-ready queue must wake the op channel
+    /// once (and, with nothing ready, must not).
+    #[test]
+    fn set_waker_wakes_for_a_task_that_became_ready_before_it_was_attached() {
+        let (_rt, tasks, _delayed, ready) = runtime_with_delayed_and_ready_tasks();
+        assert!(
+            lock(&tasks.state).waker.is_none(),
+            "a fresh runtime attaches no waker until a CoreRuntime exists"
+        );
+        tasks.post(ready);
+        assert!(tasks.has_ready(), "the posted task is ready");
+        let mut core = oam_core::CoreRuntime::new().expect("core runtime builds");
+        assert!(
+            core.try_recv().is_none(),
+            "nothing reached the op channel before a waker was attached"
+        );
+        tasks.set_waker(core.loop_waker());
+        let completion = core
+            .try_recv()
+            .expect("attaching the waker wakes for the already-ready task");
+        assert_eq!(completion.id, oam_core::PLATFORM_TASK_OP_ID);
+        assert_eq!(tasks.take_ready().len(), 1);
+        // Nothing is ready any more: attaching the waker again sends nothing.
+        tasks.set_waker(core.loop_waker());
+        assert!(
+            core.try_recv().is_none(),
+            "an idle queue must not wake the op channel when a waker attaches"
+        );
+    }
+
+    /// A zero or non-finite delay posts ready at once (V8 clamps to >= 0; the
+    /// bridge passes 0.0 for anything <= 0), and a closed queue refuses both
+    /// a ready and a delayed post without running or panicking: the task is
+    /// dropped on the spot.
+    #[test]
+    fn zero_delay_lands_ready_and_a_closed_queue_refuses_posts() {
+        let (_rt, tasks, delayed, ready) = runtime_with_delayed_and_ready_tasks();
+        IsolateTasks::post_delayed(&tasks, ready, 0.0);
+        assert!(
+            tasks.has_ready(),
+            "a zero-delay post lands in the ready queue"
+        );
+        let ready_task = tasks.take_ready().pop_front().expect("the zero-delay task");
+        IsolateTasks::post_delayed(&tasks, delayed, f64::NAN);
+        assert!(tasks.has_ready(), "a NaN delay posts ready at once");
+        let delayed_task = tasks.take_ready().pop_front().expect("the NaN-delay task");
+        assert!(
+            lock(&tasks.state).delayed.is_empty(),
+            "neither post left a delayed entry behind"
+        );
+
+        tasks.close();
+        assert!(tasks.is_closed(), "the queue is closed");
+        tasks.post(ready_task);
+        IsolateTasks::post_delayed(&tasks, delayed_task, 30.0);
+        assert!(!tasks.has_ready(), "a closed queue never becomes ready");
+        let state = lock(&tasks.state);
+        assert!(state.queue.is_empty(), "the ready post was dropped");
+        assert!(state.delayed.is_empty(), "the delayed post was dropped");
+    }
+
+    /// The one timer thread keeps promoting live isolates after a scheduled
+    /// deadline whose isolate was dropped first: it holds only Weak handles,
+    /// so an upgrade to None is skipped, not a panic. Both deadlines are put
+    /// into ONE timer pass (under the timer's lock, nothing can pop between
+    /// them) with the dead target due first, so a thread that stopped at the
+    /// dead one would leave the live task unpromoted.
+    #[test]
+    fn the_timer_thread_skips_a_dead_target_and_keeps_promoting_live_ones() {
+        timer();
+        // A deadline whose queue is already gone (no strong handle survives).
+        let gone_weak = {
+            let gone = Arc::new(IsolateTasks::default());
+            Arc::downgrade(&gone)
+        };
+        let (_rt, live, task) = runtime_with_delayed_task();
+        lock(&live.state).delayed.push(Delayed {
+            due: Instant::now() - Duration::from_millis(1),
+            seq: u64::MAX,
+            task,
+        });
+        let now = Instant::now();
+        {
+            let mut wakes = lock(&timer().wakes);
+            wakes.push(TimerEntry {
+                due: now - Duration::from_millis(2),
+                target: gone_weak,
+            });
+            wakes.push(TimerEntry {
+                due: now - Duration::from_millis(1),
+                target: Arc::downgrade(&live),
+            });
+            timer().changed.notify_all();
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !live.has_ready() {
+            assert!(
+                Instant::now() < deadline,
+                "the timer thread stopped promoting live isolates after a dead target"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(live.take_ready().len(), 1);
+    }
+
     /// A LoopWaker whose CoreRuntime (and so op channel) is gone ignores
     /// wakes instead of panicking.
     #[test]

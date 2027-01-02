@@ -8305,6 +8305,76 @@ fn open_as_blob_cancel_during_open_closes_the_fd() {
     );
 }
 
+/// An `fs.openAsBlob` stream reader that is simply dropped while its fd is
+/// open -- one chunk read, never cancelled, never read to the end -- closes
+/// that fd once the reader is collected: node_compat registers the opened fd
+/// with a `FinalizationRegistry`. The cancel test beside this one covers a
+/// cancel during the open; this covers the abandoned-reader path, which
+/// leaked the same kind of descriptor until collection. The 256 KiB file
+/// leaves the rest unconsumed (the stream's mark is 0), so the stream stalls
+/// with its fd open rather than draining to EOF. Needs `--expose-gc` to
+/// collect deterministically. The blob is warmed first so the lazy
+/// CoreRuntime's own descriptors are in the baseline.
+///
+/// The readers are made inside `abandonAll()`: a `const` in the top-level
+/// module frame stays reachable for the life of the module, and V8 then
+/// never collects the LAST reader, so its fd is never closed (measured: the
+/// FinalizationRegistry callbacks fired for 9 of 10 readers and the rename
+/// stayed EPERM). Scoped to the function, all ten are collectible.
+#[test]
+fn open_as_blob_abandoned_reader_closes_its_fd_on_gc() {
+    let main = write_temp(
+        "open_as_blob_abandoned_fd.mjs",
+        r#"import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oam-blob-abandon-'));
+const file = path.join(dir, 'a.bin');
+fs.writeFileSync(file, Buffer.alloc(256 * 1024, 1));
+const blob = await fs.openAsBlob(file);
+await blob.arrayBuffer();
+const fds = () => fs.readdirSync('/dev/fd').length;
+const before = process.platform === 'win32' ? 0 : fds();
+let moved = dir;
+const closed = () => {
+  if (process.platform !== 'win32') return fds() <= before;
+  try { fs.renameSync(dir, dir + '-moved'); moved = dir + '-moved'; return true; }
+  catch { return false; }
+};
+async function abandonAll() {
+  for (let i = 0; i < 10; i++) {
+    const stream = blob.stream();
+    const reader = stream.getReader();
+    const first = await reader.read();
+    if (first.value.length !== 65536) throw new Error('unexpected first chunk ' + first.value.length);
+    // Drop the reader and the stream with the fd still open: no cancel, no EOF.
+  }
+}
+await abandonAll();
+for (let i = 0; i < 20; i++) {
+  globalThis.gc();
+  await new Promise((r) => setImmediate(r));
+}
+let ok = false;
+for (let t = 0; t < 100 && !(ok = closed()); t++) await new Promise((r) => setTimeout(r, 50));
+console.log('fds closed:', ok ? 'ok' : 'leaked');
+fs.rmSync(moved, { recursive: true });
+"#,
+    );
+    let out = oam(&["--expose-gc", "run", main.to_str().unwrap(), "--no-check"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success(),
+        "exit {:?}\nstdout:\n{stdout}\nstderr:\n{}",
+        out.status,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        stdout.contains("fds closed: ok"),
+        "an abandoned blob reader's fd must close once it is collected: {stdout}"
+    );
+}
+
 /// `fetch()` sends a Blob or File as its bytes, with its `type` as the
 /// Content-Type unless the caller set one or it is empty; a URLSearchParams
 /// as its serialization, `application/x-www-form-urlencoded;charset=UTF-8`

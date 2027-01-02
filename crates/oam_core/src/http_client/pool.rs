@@ -2870,6 +2870,229 @@ mod tests {
         );
     }
 
+    /// A probe-`Closed` drop of a connection THIS side closed (`closed_here`
+    /// set, the flag JS's socket.destroy() sets) drops the entry without
+    /// marking the origin or taking its proof back: our own close says
+    /// nothing about how the origin behaves. Same dialled plain-TCP setup as
+    /// `a_probe_closed_entry_drops_on_the_first_poll_without_a_gate_wait`.
+    #[tokio::test]
+    async fn a_probe_closed_entry_closed_here_drops_without_marking_the_origin() {
+        use std::task::{Context, Poll, Waker};
+        fn poll_once<F: Future + ?Sized>(fut: std::pin::Pin<&mut F>) -> Poll<F::Output> {
+            fut.poll(&mut Context::from_waker(Waker::noop()))
+        }
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (close_tx, close_rx) = std::sync::mpsc::channel::<()>();
+        let (dropped_tx, dropped_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let mut head = Vec::new();
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                head.extend_from_slice(&buf[..n]);
+                if head.len() > 64 * 1024 {
+                    return;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                .unwrap();
+            let _ = close_rx.recv();
+            drop(stream);
+            let _ = dropped_tx.send(());
+        });
+        let pool = test_pool(Some(Duration::from_secs(90)));
+        let dial = Dial {
+            connect_timeout: None,
+            alpn: Alpn::default(),
+            attempt_timeout: Duration::from_millis(250),
+            pin: None,
+            dns_order: crate::dns::ResultOrder::Verbatim,
+            tls_range: super::super::TlsRange::Both,
+        };
+        let uri: Uri = format!("http://127.0.0.1:{port}/").parse().unwrap();
+        let key = pool_key(&uri, Alpn::default()).unwrap();
+        let mut req = Request::new(super::super::transport::empty_body());
+        *req.uri_mut() = uri.clone();
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            pool.request(req, false, dial, None),
+        )
+        .await
+        .expect("the first request timed out")
+        .unwrap_or_else(|e| panic!("first request failed: {}", e.error));
+        let released = response.extensions().get::<Released>().cloned().unwrap();
+        http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap();
+        released.settled().await;
+        assert_eq!(idle_count(&pool, &key), 1, "the entry is parked");
+        // Prove the origin and mark the close as this side's, through the
+        // parked entry's own shared flag (the connection task's flag).
+        pool.inner.note_reuse_success(&key);
+        pool.inner.note_reuse_success(&key);
+        assert!(pool.inner.fresh_proven(&key), "the origin is proven");
+        {
+            let map = pool.inner.idle.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(&key)
+                .and_then(|deque| deque.front())
+                .expect("the parked entry")
+                .stats
+                .closed_here_flag()
+                .store(true, Ordering::Release);
+        }
+        close_tx.send(()).unwrap();
+        dropped_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the server never confirmed dropping its stream");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let probe = {
+                let stats = {
+                    let map = pool.inner.idle.lock().unwrap_or_else(|e| e.into_inner());
+                    map.get(&key)
+                        .and_then(|deque| deque.front())
+                        .map(|e| e.stats.clone())
+                };
+                stats.map(|s| s.peer_probe())
+            };
+            if probe == Some(PeerProbe::Closed) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the FIN never reached the client socket: probe read {probe:?}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let mut checkout = Box::pin(pool.reuse_h1(&key, true));
+        match poll_once(checkout.as_mut()) {
+            Poll::Ready(None) => {}
+            Poll::Ready(Some(_)) => panic!("a probe-Closed entry was handed out"),
+            Poll::Pending => panic!("a probe-Closed entry waited the gate instead of dropping"),
+        }
+        assert!(
+            !pool.inner.closes_early(&key, Instant::now()),
+            "a close that was ours (closed_here) must not mark the origin"
+        );
+        assert!(
+            pool.inner.fresh_proven(&key),
+            "a close that was ours must not take the origin's proof back"
+        );
+    }
+
+    /// Unread bytes sitting on a parked plain-TCP connection (the probe reads
+    /// `Pending`) are neither a close nor proof: the entry is not dropped and
+    /// an unproven origin's just-parked entry still enters the fresh gate
+    /// (the dispatcher is never polled to resolve the bytes before the poll).
+    #[tokio::test]
+    async fn a_pending_probe_entry_falls_through_to_the_gate_for_an_unproven_origin() {
+        use std::task::{Context, Poll, Waker};
+        fn poll_once<F: Future + ?Sized>(fut: std::pin::Pin<&mut F>) -> Poll<F::Output> {
+            fut.poll(&mut Context::from_waker(Waker::noop()))
+        }
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (garbage_tx, garbage_rx) = std::sync::mpsc::channel::<()>();
+        let (wrote_tx, wrote_rx) = std::sync::mpsc::channel::<()>();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let mut head = Vec::new();
+            while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = stream.read(&mut buf).unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                head.extend_from_slice(&buf[..n]);
+                if head.len() > 64 * 1024 {
+                    return;
+                }
+            }
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\nok")
+                .unwrap();
+            let _ = garbage_rx.recv();
+            // Unread bytes on the now-idle link: the peek answers Pending.
+            stream.write_all(b"garbage").unwrap();
+            stream.flush().unwrap();
+            let _ = wrote_tx.send(());
+        });
+        let pool = test_pool(Some(Duration::from_secs(90)));
+        let dial = Dial {
+            connect_timeout: None,
+            alpn: Alpn::default(),
+            attempt_timeout: Duration::from_millis(250),
+            pin: None,
+            dns_order: crate::dns::ResultOrder::Verbatim,
+            tls_range: super::super::TlsRange::Both,
+        };
+        let uri: Uri = format!("http://127.0.0.1:{port}/").parse().unwrap();
+        let key = pool_key(&uri, Alpn::default()).unwrap();
+        let mut req = Request::new(super::super::transport::empty_body());
+        *req.uri_mut() = uri.clone();
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            pool.request(req, false, dial, None),
+        )
+        .await
+        .expect("the first request timed out")
+        .unwrap_or_else(|e| panic!("first request failed: {}", e.error));
+        let released = response.extensions().get::<Released>().cloned().unwrap();
+        http_body_util::BodyExt::collect(response.into_body())
+            .await
+            .unwrap();
+        released.settled().await;
+        assert_eq!(idle_count(&pool, &key), 1, "the entry is parked");
+        // Block the runtime thread while the server writes: the dispatcher
+        // cannot consume the bytes, so the peek keeps answering Pending.
+        garbage_tx.send(()).unwrap();
+        wrote_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("the server never confirmed writing its bytes");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let probe = {
+                let stats = {
+                    let map = pool.inner.idle.lock().unwrap_or_else(|e| e.into_inner());
+                    map.get(&key)
+                        .and_then(|deque| deque.front())
+                        .map(|e| e.stats.clone())
+                };
+                stats.map(|s| s.peer_probe())
+            };
+            if probe == Some(PeerProbe::Pending) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the bytes never reached the client socket: probe read {probe:?}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Re-stamp the parked entry fresh so the gate is armed at the pop.
+        {
+            let mut map = pool.inner.idle.lock().unwrap_or_else(|e| e.into_inner());
+            map.get_mut(&key)
+                .and_then(|deque| deque.front_mut())
+                .expect("the parked entry")
+                .parked_at = Instant::now();
+        }
+        let mut checkout = Box::pin(pool.reuse_h1(&key, true));
+        assert!(
+            poll_once(checkout.as_mut()).is_pending(),
+            "unread bytes on an unproven origin's just-parked entry must still wait the gate"
+        );
+        drop(checkout);
+    }
+
     /// The post-gate `is_dead()` drop does NOT mark the origin when the close
     /// was ours (`closed_here` set): the same FIN-during-the-gate-wait flow as
     /// `a_fin_landing_during_the_gate_wait_drops_the_entry`, plus the
