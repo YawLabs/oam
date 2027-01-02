@@ -578,6 +578,17 @@ mod tests {
     }
 
     /// Nothing pending is `None` -- the loop may block to its timer deadline.
+    ///
+    /// A fresh runtime is NOT necessarily an empty queue: V8 itself can arm a
+    /// delayed foreground task during boot. On the Linux build it does -- the
+    /// heap memory reducer's start timer (`gc_memory_reducer_start_delay_ms`
+    /// 30 s + 100 ms slack, posted from `MemoryReducer::ScheduleTimer` when
+    /// old-generation expansion crosses its bootstrap size), measured in the
+    /// release container as one delayed entry due ~30.05 s out right after
+    /// `JsRuntime::new()`. Windows armed nothing. What oam arms is nothing,
+    /// so a fresh runtime must never report a READY wake (the loop would spin
+    /// on it), any wake it reports is a delayed deadline in the future, and
+    /// once the queues are emptied there is no wake at all.
     #[test]
     fn next_wake_is_none_when_nothing_is_pending() {
         assert!(
@@ -594,8 +605,25 @@ mod tests {
             .0
             .clone();
         assert!(
+            !tasks.has_ready(),
+            "a fresh runtime has no ready task: oam arms none, and no V8 task runs yet"
+        );
+        if let Some(wake) = tasks.next_wake() {
+            assert!(
+                wake > Instant::now(),
+                "a fresh runtime with nothing armed must not wake now, got {wake:?}"
+            );
+            assert!(
+                lock(&tasks.state).delayed.peek().is_some(),
+                "the only wake a fresh runtime may report is a queued delayed task"
+            );
+        }
+        // Empty both queues: with nothing pending there is no wake.
+        drop(tasks.take_ready());
+        drop(std::mem::take(&mut lock(&tasks.state).delayed));
+        assert!(
             tasks.next_wake().is_none(),
-            "a fresh runtime with nothing armed has nothing to wake for"
+            "an emptied runtime queue has nothing to wake for"
         );
     }
 
