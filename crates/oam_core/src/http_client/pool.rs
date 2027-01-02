@@ -2825,6 +2825,30 @@ mod tests {
         dropped_rx
             .recv_timeout(Duration::from_secs(10))
             .expect("the server never confirmed dropping its stream");
+        // The server's drop only QUEUES the FIN: on loopback it can still be
+        // on its way when the drop returns (measured on macOS: the probe read
+        // `Alive` here and the entry was handed out). Wait for the probe
+        // itself to see `Closed` -- a direct non-blocking MSG_PEEK, so this
+        // waits without polling the runtime, and the dispatcher still has not
+        // run when the poll below happens.
+        let probe = || {
+            let map = pool.inner.idle.lock().unwrap_or_else(|e| e.into_inner());
+            map.get(&key)
+                .and_then(|deque| deque.front())
+                .map(|e| e.stats.peer_probe())
+        };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            let seen = probe();
+            if seen == Some(PeerProbe::Closed) {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the FIN never reached the client socket: probe read {seen:?}"
+            );
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let mut checkout = Box::pin(pool.reuse_h1(&key, true));
         match poll_once(checkout.as_mut()) {
             Poll::Ready(None) => {}
