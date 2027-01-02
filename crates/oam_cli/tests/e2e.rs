@@ -8260,6 +8260,12 @@ cl-late-end-silent finalized=false"##;
 /// directory must become renamable; elsewhere the /dev/fd entries must come
 /// back to their count before the loop. Either is polled for up to 5 s, the
 /// time the in-flight opens need to land and close.
+///
+/// The blob is read once before the baseline is taken: the CoreRuntime is
+/// built lazily on the first async fs op (PR #555), and its own descriptors
+/// (tokio's kqueue/epoll and wakeup sockets) stay open for the life of the
+/// process. Without the warm read, those land after the baseline and the
+/// loop's count can never come back down to it.
 #[test]
 fn open_as_blob_cancel_during_open_closes_the_fd() {
     let stdout = run_ok(
@@ -8271,6 +8277,7 @@ fn open_as_blob_cancel_during_open_closes_the_fd() {
          const file = path.join(dir, 'a.bin');\n\
          fs.writeFileSync(file, Buffer.alloc(1000, 1));\n\
          const blob = await fs.openAsBlob(file);\n\
+         await blob.arrayBuffer();\n\
          const fds = () => fs.readdirSync('/dev/fd').length;\n\
          const before = process.platform === 'win32' ? 0 : fds();\n\
          let moved = dir;\n\
