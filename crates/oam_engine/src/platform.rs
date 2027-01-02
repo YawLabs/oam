@@ -608,19 +608,29 @@ mod tests {
             !tasks.has_ready(),
             "a fresh runtime has no ready task: oam arms none, and no V8 task runs yet"
         );
+        let t0 = Instant::now();
         if let Some(wake) = tasks.next_wake() {
+            // `next_wake` clamps a past-due entry to now+1ms, so compare with
+            // the instant taken BEFORE the call: a host hiccup longer than
+            // the clamp must not make the readback look like a wake-now.
             assert!(
-                wake > Instant::now(),
-                "a fresh runtime with nothing armed must not wake now, got {wake:?}"
+                wake > t0,
+                "a fresh runtime with nothing armed must not wake now, got {wake:?} (call at {t0:?})"
             );
             assert!(
                 lock(&tasks.state).delayed.peek().is_some(),
                 "the only wake a fresh runtime may report is a queued delayed task"
             );
         }
-        // Empty both queues: with nothing pending there is no wake.
+        // Empty both queues: with nothing pending there is no wake. A V8
+        // task's destructor is V8 code, so drop the taken tasks with no lock
+        // held (as `IsolateTasks::close` does).
         drop(tasks.take_ready());
-        drop(std::mem::take(&mut lock(&tasks.state).delayed));
+        let delayed = {
+            let mut state = lock(&tasks.state);
+            std::mem::take(&mut state.delayed)
+        };
+        drop(delayed);
         assert!(
             tasks.next_wake().is_none(),
             "an emptied runtime queue has nothing to wake for"

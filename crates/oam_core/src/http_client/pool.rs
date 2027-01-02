@@ -2832,10 +2832,15 @@ mod tests {
         // waits without polling the runtime, and the dispatcher still has not
         // run when the poll below happens.
         let probe = || {
-            let map = pool.inner.idle.lock().unwrap_or_else(|e| e.into_inner());
-            map.get(&key)
-                .and_then(|deque| deque.front())
-                .map(|e| e.stats.peer_probe())
+            // Clone the stats out of the lock and peek outside it: the map
+            // lock is held only for the lookup, not across the syscall.
+            let stats = {
+                let map = pool.inner.idle.lock().unwrap_or_else(|e| e.into_inner());
+                map.get(&key)
+                    .and_then(|deque| deque.front())
+                    .map(|e| e.stats.clone())
+            };
+            stats.map(|stats| stats.peer_probe())
         };
         let deadline = Instant::now() + Duration::from_secs(10);
         loop {
