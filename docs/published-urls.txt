@@ -64,6 +64,7 @@ localhost            # the bench URL corpus
 mimesniff.spec.whatwg.org  # js/node_compat.js util.MIMEType: the @see spec link in the code ported from node's lib/internal/mime.js; a comment, never printed
 nodejs.org           # js/node_compat.js: node's own mkdtemp "templates ending with X" warning, reproduced word for word; a page node publishes, not oam
 r                    # oam_pkg lockdoc.rs: a one-letter placeholder for a `resolved` tarball URL in lockfile fixtures; not a host, never dialled
+r.test               # oam_cli src/main.rs unit tests: placeholder `--registry` value for `oam ci` flag parsing (`https://r.test`); never printed or dialled
 registry.npmjs.org   # oam_pkg registry.rs DEFAULT_REGISTRY: the default registry `oam add` fetches packuments from (a data endpoint, not a page oam publishes); also the `resolved` field of lockfile fixtures
 www.ecma-international.org  # js/node_compat.js querystring: the @see ES5.1 encodeURIComponent link in the code ported from node's lib/querystring.js; a comment, never printed
 www.gitlab.com       # oam_pkg spec/hosted.rs: a git-host unit-test fixture proving the `www.` spelling resolves to GitHost::Gitlab; never printed
