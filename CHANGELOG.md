@@ -24,6 +24,8 @@ one, so `install.sh`, which resolves the latest Release, never handed them out.
 
 ## [Unreleased]
 
+## [0.30.0] - 2027-01-01
+
 ### Added
 
 - **`oam ci`.** A real `ci` subcommand = `oam install --frozen-lockfile` spelled the npm way:
@@ -7614,7 +7616,8 @@ releases.
 - The `fork` prewarm pool warms lazily, on first `fork()`.
 - `io_uring` read chunks grow from 64 KiB to 4 MiB, fixing large-file reads.
 
-[Unreleased]: https://github.com/YawLabs/oam/compare/v0.29.0...HEAD
+[Unreleased]: https://github.com/YawLabs/oam/compare/v0.30.0...HEAD
+[0.30.0]: https://github.com/YawLabs/oam/compare/v0.29.0...v0.30.0
 [0.29.0]: https://github.com/YawLabs/oam/compare/v0.28.0...v0.29.0
 [0.28.0]: https://github.com/YawLabs/oam/compare/v0.27.0...v0.28.0
 [0.27.0]: https://github.com/YawLabs/oam/compare/v0.26.0...v0.27.0
